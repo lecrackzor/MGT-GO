@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"market-terminal/internal/config"
+	"market-terminal/internal/platform"
 	"market-terminal/internal/utils"
 )
 
@@ -133,7 +134,7 @@ func (a *App) syncAutoStart(settings *config.Settings) {
 		return
 	}
 	a.autoStartLock.Unlock()
-	if err := syncAutoStartTask(enabled); err != nil {
+	if err := platform.SyncAutoStart(enabled); err != nil {
 		utils.Logf("[system] start before the open: %v", err)
 		return
 	}
@@ -157,7 +158,7 @@ func (a *App) syncArchiveTask(settings *config.Settings) {
 		return
 	}
 	a.archiveTaskLock.Unlock()
-	if err := syncArchiveTask(enabled, timeStr); err != nil {
+	if err := platform.SyncArchive(enabled, timeStr); err != nil {
 		utils.Logf("[system] scheduled archive run: %v", err)
 		return
 	}

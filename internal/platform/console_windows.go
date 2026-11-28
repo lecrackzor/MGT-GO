@@ -1,12 +1,12 @@
 //go:build windows
 
-package main
+package platform
 
 import "syscall"
 
-// hideConsoleWindow closes the console that Windows attaches to a console-subsystem
-// process. The session log stays in the log file and opens from the Log button.
-func hideConsoleWindow() {
+// Hide closes the console that Windows attaches to a console-subsystem process.
+// The session log stays in the log file and opens from the Log button.
+func Hide() {
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
 	hwnd, _, _ := kernel32.NewProc("GetConsoleWindow").Call()
 	if hwnd != 0 {

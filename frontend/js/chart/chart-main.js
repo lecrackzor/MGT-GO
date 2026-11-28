@@ -1931,7 +1931,7 @@ function captureWindow() {
                         pinBtn.classList.toggle('active', on);
                         pinBtn.title = on ? 'Unpin (always on top)' : 'Keep this window on top';
                         try {
-                            const mod = await import('/bindings/market-terminal/app.js');
+                            const mod = await import('/bindings/market-terminal/internal/app/app.js');
                             if (typeof mod.SetAlwaysOnTop === 'function') await mod.SetAlwaysOnTop(ticker, on);
                         } catch (err) {
                             console.warn('[Chart] SetAlwaysOnTop failed:', err);

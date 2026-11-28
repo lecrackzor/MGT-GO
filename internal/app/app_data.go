@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -307,7 +307,9 @@ func (a *App) GetProfile(ticker string, dateStr string, atStr string, endpointsS
 	return snap, nil
 }
 
-func seriesLen(v interface{}) int {
+// SeriesLen reports how many points a chart column holds. main.go uses it for
+// debug logging of a chart-data response.
+func SeriesLen(v interface{}) int {
 	switch s := v.(type) {
 	case database.ChartSeries:
 		return len(s)

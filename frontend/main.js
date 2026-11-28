@@ -54,7 +54,7 @@ async function loadAppBindings() {
     try {
         
         // Wait for Wails runtime (should be ready since window is created after backend init)
-        const appModule = await import('./bindings/market-terminal/app.js');
+        const appModule = await import('./bindings/market-terminal/internal/app/app.js');
         
         App = appModule;
         

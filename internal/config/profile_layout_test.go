@@ -1,4 +1,4 @@
-package main
+package config
 
 import "testing"
 
@@ -8,7 +8,7 @@ func TestMergeProfileLayout(t *testing.T) {
 		"profile_side":       "right",
 		"side_width_percent": 28.0,
 	}
-	mergeProfileLayout(profile, map[string]interface{}{
+	MergeProfileLayout(profile, map[string]interface{}{
 		"profile_side":       "left",
 		"side_width_percent": 80.0,
 		"bar_width_percent":  4.0,
@@ -30,7 +30,7 @@ func TestMergeProfileLayout(t *testing.T) {
 	if profile["enabled"] != true {
 		t.Fatalf("enabled should stay untouched, got %v", profile["enabled"])
 	}
-	mergeProfileLayout(profile, map[string]interface{}{"profile_side": "middle"})
+	MergeProfileLayout(profile, map[string]interface{}{"profile_side": "middle"})
 	if profile["profile_side"] != "left" {
 		t.Fatalf("bad side was stored: %v", profile["profile_side"])
 	}

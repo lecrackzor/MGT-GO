@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"fmt"
@@ -324,8 +324,8 @@ func (a *App) profileWindowSize() (int, int) {
 	widthPct := 28.0
 	if a.settingsManager != nil {
 		if settings := a.settingsManager.GetSettings(); settings != nil {
-			if v, ok := layoutNumber(settings.ProfileSettings["side_width_percent"]); ok && v > 0 {
-				widthPct = clampLayout(v, 12, 50)
+			if v, ok := config.LayoutNumber(settings.ProfileSettings["side_width_percent"]); ok && v > 0 {
+				widthPct = config.ClampLayout(v, 12, 50)
 			}
 		}
 	}

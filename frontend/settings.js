@@ -24,7 +24,7 @@ async function loadAppBindings() {
     // The Wails runtime shim routes binding calls over fetch to /wails/runtime,
     // so there is no injected window._wails to wait for. Import directly like
     // main.js does instead of polling for up to 10 seconds.
-    const mod = await import('./bindings/market-terminal/app.js');
+    const mod = await import('./bindings/market-terminal/internal/app/app.js');
     App = mod;
     return App;
 }

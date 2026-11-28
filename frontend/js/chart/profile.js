@@ -1472,7 +1472,7 @@ export function installProfile(live) {
     }
 
     async function profileApi() {
-        return import('/bindings/market-terminal/app.js');
+        return import('/bindings/market-terminal/internal/app/app.js');
     }
 
     async function attachProfile() {
@@ -4271,7 +4271,7 @@ export function installStandaloneProfile() {
                 channel.close();
             } catch (err) {}
             try {
-                const mod = await import('/bindings/market-terminal/app.js');
+                const mod = await import('/bindings/market-terminal/internal/app/app.js');
                 await mod.AttachProfileToChart(ticker, profileDate());
                 await mod.CloseProfileWindow(ticker);
             } catch (err) {

@@ -1,4 +1,6 @@
-package main
+// Package archiverun implements the --archive-run entry point: a windowless
+// pass that recovers the latest session from the end-of-day archive.
+package archiverun
 
 import (
 	"context"
@@ -8,16 +10,17 @@ import (
 	"market-terminal/internal/backfill"
 	"market-terminal/internal/config"
 	"market-terminal/internal/database"
+	"market-terminal/internal/platform"
 	"market-terminal/internal/utils"
 )
 
-// runArchiveAndExit is the --archive-run entry point. It runs with no window:
-// it recovers the latest session from the end-of-day archive for every enabled
-// ticker, retrying until the archive is published or the 19:00 ET cutoff, then
-// shuts down. The scheduled task invokes it so a machine that is normally off
-// after hours still gathers the day's data.
-func runArchiveAndExit() {
-	hideConsoleWindow()
+// Run is the --archive-run entry point. It runs with no window: it recovers the
+// latest session from the end-of-day archive for every enabled ticker, retrying
+// until the archive is published or the 19:00 ET cutoff, then shuts down. The
+// scheduled task invokes it so a machine that is normally off after hours still
+// gathers the day's data.
+func Run() {
+	platform.Hide()
 
 	if err := utils.InitLogger("./logs"); err == nil {
 		utils.Logf("[archive-run] File logger initialized")

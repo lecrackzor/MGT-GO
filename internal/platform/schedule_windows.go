@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package platform
 
 import (
 	"fmt"
@@ -16,7 +16,9 @@ import (
 
 const autoStartTaskName = "Market Terminal Gexbot"
 
-func syncAutoStartTask(enabled bool) error {
+// SyncAutoStart registers or removes the logon task that launches the app
+// before the open. It returns nil on the platforms where that task exists.
+func SyncAutoStart(enabled bool) error {
 	// This process is the running task. Replacing the task stops that run,
 	// which closes the window a moment after it appears.
 	if launchedByScheduler() {
@@ -162,10 +164,10 @@ func containsTaskMissing(text string) bool {
 
 const archiveTaskName = "Market Terminal Gexbot Archive"
 
-// syncArchiveTask registers or removes the headless archive task. It starts the
+// SyncArchive registers or removes the headless archive task. It starts the
 // executable with --archive-run at the configured ET time on weekdays, and the
 // process downloads the day's archive for every enabled ticker then exits.
-func syncArchiveTask(enabled bool, timeStr string) error {
+func SyncArchive(enabled bool, timeStr string) error {
 	if !enabled {
 		cmd := hiddenCommand("schtasks", "/Delete", "/TN", archiveTaskName, "/F")
 		out, err := cmd.CombinedOutput()

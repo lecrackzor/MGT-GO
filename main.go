@@ -12,7 +12,10 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"market-terminal/internal/app"
+	"market-terminal/internal/archiverun"
 	"market-terminal/internal/config"
+	"market-terminal/internal/platform"
 	"market-terminal/internal/utils"
 )
 
@@ -39,13 +42,13 @@ func archiveRunRequested(args []string) bool {
 
 func main() {
 	if archiveRunRequested(os.Args[1:]) {
-		runArchiveAndExit()
+		archiverun.Run()
 		return
 	}
 	if scheduledStartShouldExit(os.Args[1:]) {
 		return
 	}
-	hideConsoleWindow()
+	platform.Hide()
 
 	// Load settings first to check EnableLogging
 	settingsManager := config.NewSettingsManager("")
@@ -67,7 +70,7 @@ func main() {
 	}
 
 	// Create app instance
-	appInstance := NewApp()
+	appInstance := app.NewApp()
 
 	// Create custom handler that serves assets and API routes
 	assetHandler := application.AssetFileServerFS(frontend)
@@ -299,7 +302,7 @@ func main() {
 				}
 
 				if httpDebug {
-					utils.Logf("[HTTP] GetChartData succeeded for %s: %d timestamps", ticker, seriesLen(data["timestamp"]))
+					utils.Logf("[HTTP] GetChartData succeeded for %s: %d timestamps", ticker, app.SeriesLen(data["timestamp"]))
 				}
 
 				// Return JSON
@@ -321,7 +324,7 @@ func main() {
 	})
 
 	// Create application
-	app := application.New(application.Options{
+	wailsApp := application.New(application.Options{
 		Name:        "Market Terminal Gexbot",
 		Description: "Market data terminal for GEXBot API",
 		Assets: application.AssetOptions{
@@ -345,17 +348,17 @@ func main() {
 	})
 
 	// Set function to create windows in appInstance
-	SetCreateWindowFunc(func(options application.WebviewWindowOptions) *application.WebviewWindow {
-		return app.Window.NewWithOptions(options)
+	app.SetCreateWindowFunc(func(options application.WebviewWindowOptions) *application.WebviewWindow {
+		return wailsApp.Window.NewWithOptions(options)
 	})
-	appInstance.SetApp(app)
+	appInstance.SetApp(wailsApp)
 
 	utils.Logf("Application created, services registered")
 	utils.Logf("Starting app - window will be created in ServiceStartup after backend initialization")
 
-	// app.Run() will start the Wails runtime and call ServiceStartup
+	// wailsApp.Run() will start the Wails runtime and call ServiceStartup
 	// ServiceStartup will create the main window after backend is ready
-	if err := app.Run(); err != nil {
+	if err := wailsApp.Run(); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -277,7 +277,7 @@ export class Settings {
              * @member
              * @type {boolean}
              */
-            this["IntradayBackfillEnabled"] = true;
+            this["IntradayBackfillEnabled"] = false;
         }
         if (!("IntradayBackfillIntervalMinutes" in $$source)) {
             /**

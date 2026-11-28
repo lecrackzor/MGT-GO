@@ -1,7 +1,7 @@
 # Market Terminal
 
 <div align="center">
-  <img src="MGT.png" alt="Market Terminal main window">
+  <img src="docs/screenshots/main.png" alt="Market Terminal main window">
 </div>
 
 Desktop market-data terminal for the Gexbot API. Go backend, web frontend, SQLite storage, scheduled collection. It keeps a local history of every session so charts and option profiles can be replayed later without calling the API again.
@@ -45,7 +45,7 @@ task dev                # go run . with a console attached
 
 `go-winres` comes from `go install github.com/tc-hib/go-winres@latest`; the icon and version metadata live in `winres/winres.json` and `gex2.ico`. Run `go generate`-free `go-winres make` before a release build, or use `task windows:build`, which does it for you.
 
-The Wails v3 CLI is only needed for `wails3 dev` / `wails3 build`; plain `go build` produces the same program:
+The Wails v3 CLI is only needed for `wails3 dev` / `wails3 build`; plain `go build` produces the same program. It also generates the committed frontend bindings, so run `wails3 generate bindings` after adding or renaming an exported `App` method — `internal/app/bindings_test.go` fails if the committed bindings no longer match the Go methods.
 
 ```powershell
 go install github.com/wailsapp/wails/v3/cmd/wails3@latest
@@ -132,7 +132,7 @@ A recovery pass records each session it settles in a small ledger next to the da
 
 - `401` / `403` - the key is wrong or your plan does not include the endpoint. Disabled layers in the chart mean the same thing.
 - `429` - the app backs off and pauses that request wave. The request counter in the header shows how much a session is spending.
-- Empty chart on a non-trading day - holidays and 1:00 PM early closes are treated as closed, so no session folder is created.
+- Empty chart on a non-trading day - weekends and holidays are treated as closed, so no session folder is created. A 1:00 PM early close is still a session and is collected through 1:00 PM ET.
 - Nothing collects - check the API key in Settings, then the `Log` button in the main header. File logging can be turned off in Settings.
 - Settings will not open - only one instance runs. A second launch focuses the first window.
 
@@ -150,12 +150,15 @@ CI runs those on Linux and builds for Windows on every push and pull request, in
 | Path | Contents |
 | --- | --- |
 | `main.go` | process entry, HTTP asset handler, single-instance guard |
-| `app*.go` | Wails app, windows, market clock, backfill wiring |
+| `internal/app` | Wails app, windows, market clock, backfill wiring |
+| `internal/archiverun` | headless `--archive-run` pass |
 | `internal/api` | HTTP client, query planning, history routes, and the Gexbot endpoint reference (`README.md`) |
+| `internal/config` | settings, ticker catalog, saved profile layout |
 | `internal/coordinator` | collection and merging |
 | `internal/database` | chart rows, profile ladders, retention, trimming |
 | `internal/scheduler` | per-ticker polling and rate limiting |
 | `internal/backfill` | intraday gap fill and end-of-day archive recovery |
+| `internal/platform` | console hiding and the Windows scheduled tasks |
 | `frontend/` | window UI (main, chart, profile, settings) |
 | `cmd/trimprofiles` | offline compaction tool |
 

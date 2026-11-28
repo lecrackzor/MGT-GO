@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -740,7 +740,7 @@ func (a *App) UpdateProfileLayout(body map[string]interface{}) error {
 	if current.ProfileSettings == nil {
 		current.ProfileSettings = map[string]interface{}{}
 	}
-	mergeProfileLayout(current.ProfileSettings, body)
+	config.MergeProfileLayout(current.ProfileSettings, body)
 	if err := a.SaveSettings(current); err != nil {
 		return err
 	}

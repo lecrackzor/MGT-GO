@@ -138,7 +138,7 @@ This build is meant to be left running through a normal session.
 
 - A chart or profile opened on Today follows the trading day. After the 8:30 AM ET rollover it moves to the new session instead of staying on yesterday.
 - The 8:30 rollover still saves the previous day. It does not start a round of API calls while the market is closed.
-- NYSE holidays and 1:00 PM early closes for 2026 through 2028 are treated as closed. A holiday uses the previous trading day, so the app does not open an empty session folder or poll until 4:00 PM.
+- NYSE holidays for 2026 through 2028 are treated as closed, and a holiday uses the previous trading day, so the app does not open an empty session folder or poll until 4:00 PM. A 1:00 PM early close is still a session and is collected through 1:00 PM ET instead of 4:00 PM.
 - A custom poll interval shows up on the main window. ES and NQ set to 1 second update about that often, instead of the last-update time jumping forward every few seconds.
 - If Gexbot answers with a rate limit, the rest of that request wave stops. Later polls wait out the backoff.
 
