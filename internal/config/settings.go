@@ -248,6 +248,12 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 		}
 	}
 
+	// A 0 or negative ladder cap used to mean "unlimited", which let a recovered
+	// ticker-day add hundreds of MB. Treat it as the explicit default instead.
+	if settings.EODMaxLadderMB <= 0 {
+		settings.EODMaxLadderMB = DefaultEODMaxLadderMB
+	}
+
 	// Load API key from environment variable first, fallback to config file
 	apiKey := os.Getenv(APIKeyEnvVar)
 	if apiKey == "" {

@@ -32,6 +32,15 @@ const (
 	APIBaseURL = "https://api.gexbot.com/v2"
 )
 
+// Archive Recovery Limits
+const (
+	// DefaultEODMaxLadderMB caps how much ladder data one recovered ticker-day
+	// may add. A configured 0 or negative value means "use this default", not
+	// "unlimited": unbounded full-ladder recovery is what grew the archive by
+	// gigabytes per session. Unlimited is opt-in with a positive override.
+	DefaultEODMaxLadderMB = 200
+)
+
 // Config Directory and Environment Variables
 const (
 	// ConfigDirName is the name of the config directory in user's home/config directory

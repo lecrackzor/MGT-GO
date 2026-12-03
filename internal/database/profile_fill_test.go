@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,12 +40,12 @@ func TestWriteFillLaddersIsAtomicAndIdempotent(t *testing.T) {
 		})
 	}
 
-	written, bytes, err := dw.WriteFillLadders("SPX", date, fills, 0)
+	res, err := dw.WriteFillLadders("SPX", date, fills, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if written != n || bytes == 0 {
-		t.Fatalf("first write: written=%d bytes=%d, want %d rows", written, bytes, n)
+	if res.Written != n || res.Bytes == 0 {
+		t.Fatalf("first write: written=%d bytes=%d, want %d rows", res.Written, res.Bytes, n)
 	}
 
 	path := ProfileDBPath(dw.getDBPath("SPX", date))
@@ -62,12 +63,12 @@ func TestWriteFillLaddersIsAtomicAndIdempotent(t *testing.T) {
 	}
 
 	// A retry with the same fills must add nothing.
-	again, _, err := dw.WriteFillLadders("SPX", date, fills, 0)
+	again, err := dw.WriteFillLadders("SPX", date, fills, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again != 0 {
-		t.Fatalf("retry wrote %d rows, want 0", again)
+	if again.Written != 0 {
+		t.Fatalf("retry wrote %d rows, want 0", again.Written)
 	}
 	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill`).Scan(&rows); err != nil {
 		t.Fatal(err)
@@ -90,12 +91,52 @@ func TestWriteFillLaddersSkipsNonLadder(t *testing.T) {
 		{Timestamp: base, Endpoint: "classic_zero", Payload: json.RawMessage(`{"spot":6000}`)},
 		{Timestamp: base + 1, Endpoint: "classic_zero", Payload: json.RawMessage(`{"strikes":[[6000,1,0,[1,2,3,4,5]]]}`)},
 	}
-	written, _, err := dw.WriteFillLadders("SPX", date, fills, 0)
+	res, err := dw.WriteFillLadders("SPX", date, fills, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if written != 1 {
-		t.Fatalf("written = %d, want 1 (the non-ladder payload skipped)", written)
+	if res.Written != 1 {
+		t.Fatalf("written = %d, want 1 (the non-ladder payload skipped)", res.Written)
+	}
+}
+
+// MGT-011: a fill batch that would exceed the cap stops at it and says so,
+// rather than growing without limit or reporting a complete write.
+func TestWriteFillLaddersReportsCapHit(t *testing.T) {
+	settings := fillTestSettings(t)
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 10, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 9, 30, 0, 0, et).Unix())
+	// A cap of 1 MB with many large ladders so the batch cannot fit under it.
+	// Each row carries 400 strikes so its gzipped payload is a few KB.
+	strikes := make([]string, 0, 400)
+	for s := 0; s < 400; s++ {
+		strikes = append(strikes, fmt.Sprintf(`[%d,0,0,[1,2,3,4,5]]`, 5000+s))
+	}
+	strikesPayload := `{"strikes":[` + strings.Join(strikes, ",") + `]}`
+	fills := make([]LadderFill, 0, 2000)
+	for i := 0; i < 2000; i++ {
+		fills = append(fills, LadderFill{
+			Timestamp: base + float64(i),
+			Endpoint:  "classic_zero",
+			Payload:   []byte(strikesPayload),
+		})
+	}
+	res, err := dw.WriteFillLadders("SPX", date, fills, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.CapHit {
+		t.Fatal("CapHit false; the cap stopped the batch but was not reported")
+	}
+	if res.Written == 0 || res.Written >= len(fills) {
+		t.Fatalf("written = %d, want a partial batch under the cap", res.Written)
+	}
+	if res.Bytes > 1<<20 {
+		t.Fatalf("wrote %d bytes, over the 1 MB cap", res.Bytes)
 	}
 }
 
@@ -123,7 +164,7 @@ func BenchmarkWriteFillLadders(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		date := time.Date(2026, 11, 17, 10, 0, 0, 0, et).AddDate(0, 0, i)
-		if _, _, err := dw.WriteFillLadders("SPX", date, fills, 0); err != nil {
+		if _, err := dw.WriteFillLadders("SPX", date, fills, 0); err != nil {
 			b.Fatal(err)
 		}
 	}

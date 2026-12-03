@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"market-terminal/internal/config"
 )
 
 // endpoint_profile_fill holds full ladder snapshots recovered from the intraday
@@ -90,22 +92,37 @@ type LadderFill struct {
 	Payload   []byte
 }
 
+// FillWriteResult reports what a ladder fill batch wrote.
+type FillWriteResult struct {
+	Written int
+	Bytes   int64
+	// CapHit is true when the per-day byte cap stopped the batch before every
+	// fill was written. The rows already written are kept; the rest are dropped
+	// and the caller is told, so a truncated day is not mistaken for a complete one.
+	CapHit bool
+}
+
 // WriteFillLadders writes recovered snapshots into the additive fill table.
 // They are normalised to the current storage shape and gzipped like live rows.
-// maxBytes caps how much one ticker-day may add (0 means no cap).
-func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []LadderFill, maxBytes int) (int, int64, error) {
+// maxBytes caps how much one ticker-day may add; a value <= 0 means the default
+// cap, not unlimited, so a misconfigured 0 cannot grow the archive without end.
+func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []LadderFill, maxBytes int) (FillWriteResult, error) {
+	var res FillWriteResult
 	if len(fills) == 0 {
-		return 0, 0, nil
+		return res, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultEODMaxLadderMB
 	}
 	path := ProfileDBPath(dw.getDBPath(ticker, date))
 	db, err := dw.pool.GetConnection(path, false)
 	if err != nil {
 		dw.pool.Discard(path)
-		return 0, 0, fmt.Errorf("failed to open profile database: %w", err)
+		return res, fmt.Errorf("failed to open profile database: %w", err)
 	}
 	if err := ensureProfileFillTable(db); err != nil {
 		dw.pool.Discard(path)
-		return 0, 0, fmt.Errorf("failed to ensure fill table: %w", err)
+		return res, fmt.Errorf("failed to ensure fill table: %w", err)
 	}
 	markProfileStoreReady(path)
 
@@ -115,7 +132,7 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 	// retry cannot duplicate a row.
 	tx, err := db.Begin()
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to begin fill transaction: %w", err)
+		return res, fmt.Errorf("failed to begin fill transaction: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -124,12 +141,11 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 		ON CONFLICT(timestamp, endpoint) DO NOTHING
 	`)
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to prepare fill insert: %w", err)
+		return res, fmt.Errorf("failed to prepare fill insert: %w", err)
 	}
 	defer stmt.Close()
 
-	written := 0
-	var bytesWritten int64
+	limit := int64(maxBytes) * 1024 * 1024
 	for _, fill := range fills {
 		normal := normalizeProfile(fill.Payload)
 		if !hasStrikeLadder(normal) {
@@ -137,23 +153,24 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 		}
 		payload, err := gzipJSON(json.RawMessage(normal))
 		if err != nil {
-			return written, bytesWritten, err
+			return res, err
 		}
-		if maxBytes > 0 && bytesWritten+int64(len(payload)) > int64(maxBytes)*1024*1024 {
+		if res.Bytes+int64(len(payload)) > limit {
+			res.CapHit = true
 			break
 		}
 		result, err := stmt.Exec(fill.Timestamp, fill.Endpoint, payload)
 		if err != nil {
-			return written, bytesWritten, fmt.Errorf("failed to insert filled ladder %s: %w", fill.Endpoint, err)
+			return res, fmt.Errorf("failed to insert filled ladder %s: %w", fill.Endpoint, err)
 		}
 		if rows, err := result.RowsAffected(); err == nil && rows > 0 {
-			written++
-			bytesWritten += int64(len(payload))
+			res.Written++
+			res.Bytes += int64(len(payload))
 		}
 	}
 	stmt.Close()
 	if err := tx.Commit(); err != nil {
-		return 0, 0, fmt.Errorf("failed to commit filled ladders: %w", err)
+		return res, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
-	return written, bytesWritten, nil
+	return res, nil
 }

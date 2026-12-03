@@ -131,7 +131,7 @@ func TestFilledLadderIsServed(t *testing.T) {
 	writer := database.NewDataWriter(settings, func(string, string) {})
 	defer writer.Close()
 	payload := []byte(`{"strikes":[[6000,11,0,[1,2,3,4,5]]]}`)
-	if _, _, err := writer.WriteFillLadders("SPX", date, []database.LadderFill{{
+	if _, err := writer.WriteFillLadders("SPX", date, []database.LadderFill{{
 		Timestamp: base,
 		Endpoint:  "classic_zero",
 		Payload:   payload,
