@@ -89,6 +89,7 @@ func (a *App) watchBackfill() {
 		a.backfillManager.FillMajorsCatchUp(a.ctx)
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+		nextIngestLog := time.Now().Add(time.Minute)
 		for {
 			select {
 			case <-a.ctx.Done():
@@ -96,6 +97,10 @@ func (a *App) watchBackfill() {
 			case now := <-ticker.C:
 				a.backfillManager.RunEODIfDue(a.ctx, now)
 				a.backfillManager.RunIntradayIfDue(a.ctx, now)
+				if !now.Before(nextIngestLog) {
+					nextIngestLog = now.Add(time.Minute)
+					a.logIngestStats()
+				}
 			}
 		}
 	}()
@@ -122,6 +127,39 @@ func (a *App) BackfillStatus() interface{} {
 		return nil
 	}
 	return a.backfillManager.Status()
+}
+
+// IngestStats is served to the UI and logged once a minute: how many samples
+// the ingest gate accepted and why it rejected the rest, per ticker. A large
+// RejectedOutOfSession for a ticker is the pre-open misfile showing up live.
+func (a *App) IngestStats() interface{} {
+	if a.coordinator == nil {
+		return nil
+	}
+	return a.coordinator.IngestSnapshot()
+}
+
+// logIngestStats writes one [INGEST] line when any reject or placeholder count
+// is non-zero, so the counters of any ticker with a problem are visible without
+// opening the report.
+func (a *App) logIngestStats() {
+	if a.coordinator == nil {
+		return
+	}
+	s := a.coordinator.IngestSnapshot()
+	sum := func(m map[string]int64) int64 {
+		var n int64
+		for _, v := range m {
+			n += v
+		}
+		return n
+	}
+	if sum(s.RejectedStale)+sum(s.RejectedOutOfSession)+sum(s.RejectedNoTimestamp)+sum(s.PlaceholderZero)+sum(s.OwnerMissing) == 0 {
+		return
+	}
+	utils.Logf("[INGEST] accepted=%d stale=%d out_of_session=%d no_ts=%d placeholder_zero=%d owner_missing=%d",
+		sum(s.Accepted), sum(s.RejectedStale), sum(s.RejectedOutOfSession),
+		sum(s.RejectedNoTimestamp), sum(s.PlaceholderZero), sum(s.OwnerMissing))
 }
 
 func (a *App) requestQuit(reason string) {

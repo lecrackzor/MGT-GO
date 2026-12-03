@@ -47,6 +47,77 @@ type DataCollectionCoordinator struct {
 	// ladder endpoint along with it.
 	ladderMu        sync.Mutex
 	lastLadderFetch map[string]time.Time
+
+	// ingest holds the per-ticker acceptance counters. The ingest gate in Chunk
+	// B decides whether a sample is written; every decision is counted here so
+	// "why is this day thin" is answerable from one object instead of a log dig.
+	ingestMu sync.Mutex
+	ingest   IngestStats
+}
+
+// IngestStats counts what the ingest gate did, keyed per ticker. Each map is
+// ticker -> count; a missing entry is zero.
+//
+//	Accepted             samples written
+//	RejectedStale        fetch time - vendor time exceeded MaxSampleAge
+//	RejectedOutOfSession vendor time outside [open-60s, close+60s]
+//	RejectedNoTimestamp  the payload carried no timestamp
+//	PlaceholderZero      a level field arrived as 0 and was nulled
+//	OwnerMissing         the owning endpoint did not answer this poll
+type IngestStats struct {
+	Accepted             map[string]int64
+	RejectedStale        map[string]int64
+	RejectedOutOfSession map[string]int64
+	RejectedNoTimestamp  map[string]int64
+	PlaceholderZero      map[string]int64
+	OwnerMissing         map[string]int64
+}
+
+// newIngestStats returns a stats object with every map allocated.
+func newIngestStats() IngestStats {
+	return IngestStats{
+		Accepted:             make(map[string]int64),
+		RejectedStale:        make(map[string]int64),
+		RejectedOutOfSession: make(map[string]int64),
+		RejectedNoTimestamp:  make(map[string]int64),
+		PlaceholderZero:      make(map[string]int64),
+		OwnerMissing:         make(map[string]int64),
+	}
+}
+
+// bumpIngest increments one counter for a ticker under the ingest lock. A
+// coordinator built with a zero value (a unit test of aggregateResults) has nil
+// maps, so the whole set is initialised on first use.
+func (dcc *DataCollectionCoordinator) bumpIngest(pick func(*IngestStats) map[string]int64, ticker string) {
+	dcc.ingestMu.Lock()
+	if dcc.ingest.Accepted == nil {
+		dcc.ingest = newIngestStats()
+	}
+	pick(&dcc.ingest)[ticker]++
+	dcc.ingestMu.Unlock()
+}
+
+// IngestSnapshot returns a copy of the counters so a caller can log or serve it
+// without holding the lock.
+func (dcc *DataCollectionCoordinator) IngestSnapshot() IngestStats {
+	dcc.ingestMu.Lock()
+	defer dcc.ingestMu.Unlock()
+	if dcc.ingest.Accepted == nil {
+		dcc.ingest = newIngestStats()
+	}
+	out := newIngestStats()
+	copyCounts := func(dst, src map[string]int64) {
+		for k, v := range src {
+			dst[k] = v
+		}
+	}
+	copyCounts(out.Accepted, dcc.ingest.Accepted)
+	copyCounts(out.RejectedStale, dcc.ingest.RejectedStale)
+	copyCounts(out.RejectedOutOfSession, dcc.ingest.RejectedOutOfSession)
+	copyCounts(out.RejectedNoTimestamp, dcc.ingest.RejectedNoTimestamp)
+	copyCounts(out.PlaceholderZero, dcc.ingest.PlaceholderZero)
+	copyCounts(out.OwnerMissing, dcc.ingest.OwnerMissing)
+	return out
 }
 
 // NewDataCollectionCoordinator creates a new data collection coordinator
@@ -73,6 +144,7 @@ func NewDataCollectionCoordinator(
 		currentMarketDate:   utils.GetMarketDate(),
 		dateMonitorStopChan: nil, // Will be created when monitor starts
 		lastLadderFetch:     make(map[string]time.Time),
+		ingest:              newIngestStats(),
 	}
 }
 
@@ -493,6 +565,18 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 			profs[query.Endpoint] = endpointPayload
 		}
 	}
+
+	// A chart column nobody supplied this poll: the owner endpoint failed or the
+	// account has no tier that carries it. Count per field so a growing
+	// OwnerMissing is visible before the strict-ownership gate lands.
+	for ticker, fields := range tickerData {
+		for _, field := range chartScalarFields() {
+			if _, ok := fields[field]; ok {
+				continue
+			}
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.OwnerMissing }, ticker+":"+field)
+		}
+	}
 	for ticker, data := range tickerData {
 		if haveTS[ticker] {
 			data["timestamp"] = newest[ticker]
@@ -538,6 +622,12 @@ func isProfileValue(v interface{}) bool {
 	}
 }
 
+// chartScalarFields are the level columns a chart reads and that at least one
+// endpoint must supply. A missing one is an OwnerMissing event.
+func chartScalarFields() []string {
+	return []string{"spot", "zero_gamma", "major_pos_vol", "major_neg_vol"}
+}
+
 func isBlank(v interface{}) bool {
 	if v == nil {
 		return true
@@ -555,14 +645,19 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 	// Calculate timestamp
 	currentTime := float64(time.Now().Unix())
 	var timestampSeconds float64
+	haveTimestamp := false
 	if apiTimestamp, ok := data["timestamp"].(float64); ok {
 		// Check if timestamp is in milliseconds (> 1e10)
+		haveTimestamp = true
 		if apiTimestamp > 1e10 {
 			timestampSeconds = apiTimestamp / 1000.0
 		} else {
 			timestampSeconds = apiTimestamp
 		}
 	} else {
+		// MGT-007 turns this into a drop; for now it is counted so the size of
+		// the time.Now()-stamped class is visible before the gate lands.
+		dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedNoTimestamp }, ticker)
 		timestampSeconds = currentTime
 	}
 
@@ -585,8 +680,16 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 	}
 
 	isActive := priority == 0
+	if haveTimestamp {
+		dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.Accepted }, ticker)
+	}
 	dcc.logf("coordinator", "Writing %s (timestamp: %.0f, fields: %d, priority: %d)",
 		ticker, timestampSeconds, len(data), priority)
+	if dcc.dataWriter == nil {
+		// A coordinator built without a writer (tests, or a failed startup)
+		// still counts the sample; there is simply nowhere to put it.
+		return
+	}
 	go func() {
 		if err := dcc.dataWriter.WriteDataEntry(ticker, timestampSeconds, data, isActive); err != nil {
 			dcc.logf("error", "Write failed for %s: %v", ticker, err)
