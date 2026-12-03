@@ -44,8 +44,10 @@ type DataWriter struct {
 	failNextProfileFlush atomic.Bool
 
 	// Background flusher
-	stopChan chan struct{}
-	wg       sync.WaitGroup
+	stopChan  chan struct{}
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // SetSettings replaces the settings used when deciding which ladders to keep.
@@ -1091,6 +1093,14 @@ func (dw *DataWriter) deduplicateWrites(writes []*PendingWrite, tolerance float6
 // Close stops the background flusher, flushes all pending writes, and closes
 // all connections. Ensures data is on disk and WAL files are cleaned up.
 func (dw *DataWriter) Close() error {
+	dw.closeOnce.Do(func() { dw.closeErr = dw.close() })
+	return dw.closeErr
+}
+
+// close does the actual shutdown, once. Close is idempotent so a test that also
+// closes via t.Cleanup, or a second call after an error path, cannot panic on a
+// closed stop channel.
+func (dw *DataWriter) close() error {
 	dw.debugPrint("DataWriter: Closing - flushing all pending writes", "writer")
 
 	// Stop the background flusher first so it doesn't race with final flushes

@@ -51,6 +51,7 @@ type ConnectionPool struct {
 	cleanupInterval time.Duration
 	cleanupTimer    *time.Timer
 	stopCleanup     chan struct{}
+	closeOnce       sync.Once
 }
 
 type pooledConnection struct {
@@ -293,6 +294,13 @@ func (p *ConnectionPool) CheckpointAll() {
 // Close closes all connections and stops cleanup
 // Ensures WAL checkpoint is performed before closing to clean up .db-wal and .db-shm files
 func (p *ConnectionPool) Close() error {
+	var err error
+	p.closeOnce.Do(func() { err = p.closeConnections() })
+	return err
+}
+
+// closeConnections does the one-time shutdown behind Close.
+func (p *ConnectionPool) closeConnections() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
