@@ -380,6 +380,17 @@ Rules for every task:
 - Never write to `C:\Users\dethrad\Desktop\dev\mgt-data`. Read it only with `file:<path>?immutable=1` or from copies.
 - Each task's acceptance is the merge gate.
 
+**Progress, reconciled 2026-12-03.** MGT-001 is implemented (`7c3abc0`, `b6b9842`) and merged to
+`revamp` at `d19f237`. `main` is still v1.3.0: none of the defects below are fixed on the released
+branch yet.
+
+**Namespace warning for the executor.** Commits `a3d05a9`, `7ef3aa3`, `d683454` and `6ff2287` on
+`work/mgt-chunk1` cite `MGT-021`…`MGT-025` but implement the *DeepSeek* tasks of those numbers
+(README correction, `.gitattributes`, NYSE calendar, no directory creation, NULL levels), not the
+tasks numbered the same here. In this document `MGT-021` is the rule-based NYSE calendar under
+Chunk E and `MGT-024` is golden-day fixtures under Chunk F. Treat those four commits as `DS-021`…
+`DS-025`; do not count them as progress on Chunk E/F.
+
 ### Chunk A — baseline and measurement (ship first)
 
 **MGT-001 — `cmd/mgt-audit`, a read-only data audit.** Size M.
