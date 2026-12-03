@@ -751,7 +751,13 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		// next scheduled pass retries.
 		return 0, 0, 0, 1, err
 	}
-	if archiveDate != "" && archiveDate != dateStr {
+	// Without a date from Content-Disposition the pass cannot prove the archive
+	// is for the session it asked for. Treat that as an error and do not settle,
+	// rather than accepting whatever rows came back as this day's.
+	if archiveDate == "" {
+		return 0, 0, 0, 1, fmt.Errorf("archive date unknown for %s", dateStr)
+	}
+	if archiveDate != dateStr {
 		want, wantErr := time.Parse("2006-01-02", dateStr)
 		got, gotErr := time.Parse("2006-01-02", archiveDate)
 		switch {

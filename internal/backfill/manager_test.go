@@ -315,6 +315,54 @@ func TestEODEmptyRecoveryDoesNotSettle(t *testing.T) {
 	}
 }
 
+// MGT-007: without a Content-Disposition date the pass cannot prove the archive
+// is for the requested session. It must error and leave the day unsettled.
+func TestEODMissingArchiveDateDoesNotSettle(t *testing.T) {
+	dir := t.TempDir()
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	open, _ := utils.MarketOpenCloseTimes(date)
+	archive := buildArchive(t, "SPX", "classic", "gex_zero", date, open.Unix())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hist/eod/SPX" {
+			http.NotFound(w, r)
+			return
+		}
+		// No Content-Disposition: the archive date is unknown.
+		w.Header().Set("Content-Type", "application/zip")
+		w.Write(archive)
+	}))
+	defer server.Close()
+
+	settings := &config.Settings{
+		DataDirectory:        filepath.Join(dir, "Tickers"),
+		APISubscriptionTiers: []string{"classic"},
+		CollectAllEndpoints:  true,
+		EODBackfillEnabled:   true,
+		EODMaxLadderMB:       200,
+		ProfileSampleSeconds: 1,
+		TickerConfigs:        map[string]config.TickerConfig{"SPX": {CollectionEnabled: true}},
+	}
+	client := api.NewClient("test-key", func(string, string) {})
+	client.SetBaseURL(server.URL)
+	defer client.Close()
+	writer := database.NewDataWriter(settings, func(string, string) {})
+	defer writer.Close()
+
+	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
+	report := manager.RunEOD(context.Background(), date)
+	if report.LastError == "" {
+		t.Fatal("missing archive date reported no error")
+	}
+	if !strings.Contains(report.LastError, "archive date unknown") {
+		t.Fatalf("last error = %q, want an archive-date-unknown error", report.LastError)
+	}
+	if _, ok := manager.state(settings).record("2026-11-17", "SPX"); ok {
+		t.Fatal("ledger settled a day with no known archive date")
+	}
+}
+
 // The ledger lives next to the day folders and survives a restart.
 func TestStateStoreRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "eod-state.json")
