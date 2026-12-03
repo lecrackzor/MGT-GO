@@ -647,25 +647,73 @@ func isBlank(v interface{}) bool {
 	return len(trimmed) == 0 || string(trimmed) == "null"
 }
 
+// sessionSlackSeconds is how far outside [open, close] a sample may be stamped
+// and still be in-session. The first poll after the open lands a second or two
+// before 09:30 by clock skew, and should not be rejected for it.
+const sessionSlackSeconds = 60
+
+// rejectSample decides whether a live sample must be dropped, and returns why:
+// "stale" (older than MaxSampleAgeSeconds) or "out_of_session" (its vendor time
+// is outside the current session). "" means accept. Recovery passes never call
+// this: they carry their own date and range.
+func (dcc *DataCollectionCoordinator) rejectSample(ticker string, vendorTS, fetchedAt float64) string {
+	settings := dcc.querySystem.Settings()
+	maxAge := config.DefaultMaxSampleAgeSeconds
+	if settings != nil && settings.MaxSampleAgeSeconds > 0 {
+		maxAge = settings.MaxSampleAgeSeconds
+	}
+	// A snapshot stamped in the future relative to fetch is as wrong as an old
+	// one; the age test below is one-sided on purpose (vendorTS <= fetchedAt).
+	if fetchedAt-vendorTS > float64(maxAge) {
+		return "stale"
+	}
+
+	// The session the sample belongs to is the market date at fetch time, with
+	// the 8:30 ET rollover already applied, so a 07:59 pre-open snapshot maps to
+	// the previous session rather than being compared against "today".
+	fetchedET := time.Unix(int64(fetchedAt), 0).In(utils.GetMarketTimezone())
+	openAt, closeAt := utils.MarketOpenCloseTimes(utils.GetMarketDateForDate(fetchedET))
+	lo := float64(openAt.Unix()) - sessionSlackSeconds
+	hi := float64(closeAt.Unix()) + sessionSlackSeconds
+	if vendorTS < lo || vendorTS > hi {
+		return "out_of_session"
+	}
+	return ""
+}
+
 // ProcessCompletedTickerData writes completed ticker data.
 func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, data map[string]interface{}) {
 	// Calculate timestamp
 	currentTime := float64(time.Now().Unix())
 	var timestampSeconds float64
-	haveTimestamp := false
 	if apiTimestamp, ok := data["timestamp"].(float64); ok {
 		// Check if timestamp is in milliseconds (> 1e10)
-		haveTimestamp = true
 		if apiTimestamp > 1e10 {
 			timestampSeconds = apiTimestamp / 1000.0
 		} else {
 			timestampSeconds = apiTimestamp
 		}
 	} else {
-		// MGT-007 turns this into a drop; for now it is counted so the size of
-		// the time.Now()-stamped class is visible before the gate lands.
+		// MGT-007: no vendor timestamp. Never stamp it with time.Now() — that
+		// fabricates a collection time the vendor did not give, and it silently
+		// files the sample wherever the fetch happened to run. Drop and count.
 		dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedNoTimestamp }, ticker)
-		timestampSeconds = currentTime
+		return
+	}
+
+	// MGT-006: session and age gate. A live poll's sample must be stamped inside
+	// the current session (a little slack for the first second) and must not be
+	// older than MaxSampleAgeSeconds. The opening poll otherwise receives the
+	// vendor's pre-open snapshot and files it 16 hours out of session.
+	if reason := dcc.rejectSample(ticker, timestampSeconds, currentTime); reason != "" {
+		switch reason {
+		case "stale":
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, ticker)
+		default:
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedOutOfSession }, ticker)
+		}
+		dcc.logf("coordinator", "Rejecting %s sample at %.0f: %s", ticker, timestampSeconds, reason)
+		return
 	}
 
 	// Check if shutting down
@@ -687,9 +735,8 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 	}
 
 	isActive := priority == 0
-	if haveTimestamp {
-		dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.Accepted }, ticker)
-	}
+	// Accepted: the sample has a vendor timestamp, is in session, and is fresh.
+	dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.Accepted }, ticker)
 	dcc.logf("coordinator", "Writing %s (timestamp: %.0f, fields: %d, priority: %d)",
 		ticker, timestampSeconds, len(data), priority)
 	if dcc.dataWriter == nil {

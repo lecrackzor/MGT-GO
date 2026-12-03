@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -8,29 +9,32 @@ import (
 	"market-terminal/internal/api"
 	"market-terminal/internal/config"
 	"market-terminal/internal/database"
+	"market-terminal/internal/utils"
 )
 
 // ingestTestCoordinator builds a coordinator with no writer or scheduler; the
 // counters and aggregateResults do not need them.
 func ingestTestCoordinator(t *testing.T) *DataCollectionCoordinator {
 	t.Helper()
-	settings := &config.Settings{CollectAllEndpoints: true, APISubscriptionTiers: []string{"classic"}}
+	// A generous sample age so a synthetic in-session timestamp is not rejected
+	// as stale by the wall clock the test happens to run at.
+	settings := &config.Settings{CollectAllEndpoints: true, APISubscriptionTiers: []string{"classic"}, MaxSampleAgeSeconds: 1 << 30}
 	qs := api.NewQuerySystem(settings, api.NewClient("k", func(string, string) {}))
 	return NewDataCollectionCoordinator(qs, nil, nil, []string{"SPX"}, func() bool { return false }, func() []interface{} { return nil }, func(string, string) {})
 }
 
 // MGT-003: the accepted and no-timestamp counters are driven by the ingest path.
+// The gate is on, so the accepted sample must be an in-session, fresh one.
 func TestIngestStatsCountsAcceptedAndNoTimestamp(t *testing.T) {
 	dcc := ingestTestCoordinator(t)
 
-	// A sample with a vendor timestamp is accepted and written (the writer is
-	// nil here, so the write path is not exercised, only the counting).
+	// A fresh in-session vendor timestamp is accepted.
 	dcc.ProcessCompletedTickerData("SPX", map[string]interface{}{
-		"timestamp":  float64(time.Now().Unix()),
+		"timestamp":  freshInSessionTimestamp(),
 		"spot":       7400.0,
 		"zero_gamma": 42.0,
 	})
-	// A sample with no timestamp is counted under RejectedNoTimestamp.
+	// A sample with no timestamp is counted under RejectedNoTimestamp and dropped.
 	dcc.ProcessCompletedTickerData("SPX", map[string]interface{}{
 		"spot":       7400.0,
 		"zero_gamma": 42.0,
@@ -43,6 +47,21 @@ func TestIngestStatsCountsAcceptedAndNoTimestamp(t *testing.T) {
 	if s.RejectedNoTimestamp["SPX"] != 1 {
 		t.Fatalf("no_timestamp = %d, want 1", s.RejectedNoTimestamp["SPX"])
 	}
+}
+
+// freshInSessionTimestamp returns a vendor timestamp that the session gate
+// accepts: within the last minute and inside today's cash session. Tests run on
+// a wall clock that may be at any hour, so this is not time.Now().
+func freshInSessionTimestamp() float64 {
+	loc := utils.GetMarketTimezone()
+	now := time.Now().In(loc)
+	openAt, closeAt := utils.MarketOpenCloseTimes(now)
+	// If now is inside the session use it; otherwise 10:00 ET of today.
+	if !now.Before(openAt.Add(time.Minute)) && !now.After(closeAt) {
+		return float64(now.Unix())
+	}
+	mid := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc)
+	return float64(mid.Unix())
 }
 
 // OwnerMissing counts a chart field no endpoint supplied this poll.
@@ -70,16 +89,24 @@ func TestIngestStatsCountsOwnerMissing(t *testing.T) {
 
 // MGT-004: placeholder level zeros dropped on the writer reach the ingest stats.
 func TestIngestStatsFoldWriterPlaceholderZeros(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "ingest-placeholder-*")
+	if err != nil {
+		t.Fatal(err)
+	}
 	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers"), CollectAllEndpoints: true}
 	dw := database.NewDataWriter(settings, func(string, string) {})
-	t.Cleanup(func() { _ = dw.Close() })
+	// Close before removing the dir: WriteDataEntry's first-write flush is async,
+	// and Close drains it, so the file handle is released.
+	t.Cleanup(func() {
+		_ = dw.Close()
+		_ = os.RemoveAll(dir)
+	})
 	dcc := NewDataCollectionCoordinator(
 		api.NewQuerySystem(settings, api.NewClient("k", func(string, string) {})),
 		dw, nil, []string{"SPX"}, func() bool { return false }, func() []interface{} { return nil }, func(string, string) {})
 
 	// A level field arriving as 0 is dropped and counted by the writer.
-	if err := dw.WriteDataEntry("SPX", 1000, map[string]interface{}{"spot": 7400.0, "zero_gamma": 0.0}, false); err != nil {
+	if err := dw.WriteDataEntry("SPX", freshInSessionTimestamp(), map[string]interface{}{"spot": 7400.0, "zero_gamma": 0.0}, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := dcc.IngestSnapshot().PlaceholderZero["SPX"]; got != 1 {

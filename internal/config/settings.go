@@ -60,9 +60,10 @@ type Settings struct {
 	ArchiveTaskEnabled                 bool                    `yaml:"archive_task_enabled"` // scheduled headless archive run that exits when done
 	ArchiveTaskTime                    string                  `yaml:"archive_task_time"`    // ET, when the headless archive run starts
 	EODMaxLadderMB                     int                     `yaml:"eod_max_ladder_mb"`
-	DataRetentionDays                  int                     `yaml:"data_retention_days"` // 0 keeps every day folder
-	MinFreeGB                          int                     `yaml:"min_free_gb"`              // below this free space the archive pass is held; 0 uses the default
-	AssumedLimitPerMin                 int                     `yaml:"assumed_limit_per_min"`    // request ceiling assumed when the API sends no rate-limit header; 0 uses the default
+	DataRetentionDays                  int                     `yaml:"data_retention_days"`    // 0 keeps every day folder
+	MinFreeGB                          int                     `yaml:"min_free_gb"`            // below this free space the archive pass is held; 0 uses the default
+	AssumedLimitPerMin                 int                     `yaml:"assumed_limit_per_min"`  // request ceiling assumed when the API sends no rate-limit header; 0 uses the default
+	MaxSampleAgeSeconds                int                     `yaml:"max_sample_age_seconds"` // reject a live sample whose vendor time is older than this; 0 uses the default
 	Classic                            map[string]interface{}  `yaml:"classic"`
 	State                              map[string]interface{}  `yaml:"state"`
 	Orderflow                          map[string]interface{}  `yaml:"orderflow"`
@@ -264,6 +265,10 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 	// sends no headers; use the default so a ceiling always exists.
 	if settings.AssumedLimitPerMin <= 0 {
 		settings.AssumedLimitPerMin = DefaultAssumedLimitPerMin
+	}
+	// A 0 sample-age limit would accept any staleness; use the default.
+	if settings.MaxSampleAgeSeconds <= 0 {
+		settings.MaxSampleAgeSeconds = DefaultMaxSampleAgeSeconds
 	}
 
 	// Load API key from environment variable first, fallback to config file
