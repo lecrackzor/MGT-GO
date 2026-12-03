@@ -37,19 +37,54 @@ const ladderScanLimit = 20000
 
 // FileReport is one database file's audit.
 type FileReport struct {
-	Ticker           string   `json:"ticker"`
-	Rows             int64    `json:"rows"`
-	ZeroGammaCount   int64    `json:"zero_gamma_count"`
-	MaxGapMs         int64    `json:"max_gap_ms"`
-	OutOfSession     int64    `json:"out_of_session"`
-	Duplicates       int64    `json:"duplicates"`
-	NonMonotonic     int64    `json:"non_monotonic"`
-	CrossDate        bool     `json:"cross_date"`
-	CrossDateRows    int64    `json:"cross_date_rows,omitempty"`
-	Endpoints        []string `json:"endpoints,omitempty"`
-	KeyframeMissing  int      `json:"keyframe_missing,omitempty"`
-	AllValuesNull    int64    `json:"all_values_null,omitempty"`
-	Error            string   `json:"error,omitempty"`
+	Ticker          string   `json:"ticker"`
+	Kind            string   `json:"kind"` // "chart" or "profiles"
+	Rows            int64    `json:"rows"`
+	RowsPerETHour   float64  `json:"rows_per_et_hour,omitempty"`
+	ZeroGammaCount  int64    `json:"zero_gamma_count"`
+	MajorZeroCount  int64    `json:"major_zero_count,omitempty"`
+	MaxGapMs        int64    `json:"max_gap_ms"`
+	OutOfSession    int64    `json:"out_of_session"`
+	Duplicates      int64    `json:"duplicates"`
+	NonMonotonic    int64    `json:"non_monotonic"`
+	CrossDate       bool     `json:"cross_date"`
+	CrossDateRows   int64    `json:"cross_date_rows,omitempty"`
+	NullCounts      map[string]int64 `json:"null_counts,omitempty"`
+	Endpoints       []string         `json:"endpoints,omitempty"`
+	EndpointRows    map[string]int64 `json:"endpoint_rows,omitempty"`
+	EndpointFill    map[string]int64 `json:"endpoint_fill_rows,omitempty"`
+	FirstEndpointTS float64          `json:"first_endpoint_ts,omitempty"`
+	LastEndpointTS  float64          `json:"last_endpoint_ts,omitempty"`
+	KeyframeMissing int              `json:"keyframe_missing,omitempty"`
+	AllValuesNull   int64            `json:"all_values_null,omitempty"`
+	Error           string           `json:"error,omitempty"`
+}
+
+// Summary is the whole-run roll-up: totals per ticker and the days with
+// warnings, so the report answers "what is wrong and where" without a scan of
+// every day object.
+type Summary struct {
+	Tickers      []TickerSummary `json:"tickers"`
+	DaysWarning  []string        `json:"days_with_warnings"`
+	FoldersNoDB  []string        `json:"folders_with_no_db"`
+}
+
+// TickerSummary is one ticker's totals across the run.
+type TickerSummary struct {
+	Ticker         string `json:"ticker"`
+	Files          int    `json:"files"`
+	Rows           int64  `json:"rows"`
+	ZeroGammaCount int64  `json:"zero_gamma_count"`
+	OutOfSession   int64  `json:"out_of_session"`
+	CrossDateFiles int    `json:"cross_date_files"`
+	KeyframeMissing int   `json:"keyframe_missing"`
+	ErrorFiles     int    `json:"error_files"`
+}
+
+// Report is the whole audit: the per-day objects plus the summary.
+type Report struct {
+	Summary Summary     `json:"summary"`
+	Days    []DayReport `json:"days"`
 }
 
 // DayReport groups the files of one day folder.
@@ -127,7 +162,8 @@ func main() {
 	close(jobs)
 	wg.Wait()
 
-	blob, err := json.MarshalIndent(reports, "", "  ")
+	report := Report{Summary: buildSummary(reports), Days: reports}
+	blob, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "encode:", err)
 		os.Exit(2)
@@ -138,10 +174,82 @@ func main() {
 			fmt.Fprintln(os.Stderr, "write report:", err)
 			os.Exit(2)
 		}
-		fmt.Fprintf(os.Stderr, "wrote %s: %d day folders\n", *out, len(reports))
+		fmt.Fprintf(os.Stderr, "wrote %s: %d day folders, %d tickers, %d days with warnings\n",
+			*out, len(reports), len(report.Summary.Tickers), len(report.Summary.DaysWarning))
 		return
 	}
 	os.Stdout.Write(blob)
+}
+
+// buildSummary rolls the day objects up per ticker and lists the days that need
+// a second look, plus day folders that hold no database at all.
+func buildSummary(days []DayReport) Summary {
+	type acc struct {
+		files, crossDateFiles, keyframeMissing, errorFiles int
+		rows, zeroGamma, outOfSession                     int64
+	}
+	byTicker := make(map[string]*acc)
+	warn := map[string]struct{}{}
+	noDB := make([]string, 0)
+
+	for _, day := range days {
+		if len(day.Files) == 0 {
+			noDB = append(noDB, day.Date)
+			continue
+		}
+		dayWarn := false
+		for _, f := range day.Files {
+			if f.Error != "" || f.CrossDate || f.OutOfSession > 0 || f.NonMonotonic > 0 ||
+				f.Duplicates > 0 || f.KeyframeMissing > 0 || f.AllValuesNull > 0 {
+				dayWarn = true
+			}
+			// Only chart files are the per-ticker session data. A profiles file
+			// shares the ticker name but holds ladders, so counting it here would
+			// double the ticker's file total. Its keyframe misses still surface
+			// through the day warning above.
+			if f.Kind != "chart" {
+				continue
+			}
+			a := byTicker[f.Ticker]
+			if a == nil {
+				a = &acc{}
+				byTicker[f.Ticker] = a
+			}
+			a.files++
+			a.rows += f.Rows
+			a.zeroGamma += f.ZeroGammaCount
+			a.outOfSession += f.OutOfSession
+			if f.CrossDate {
+				a.crossDateFiles++
+			}
+			if f.Error != "" {
+				a.errorFiles++
+			}
+		}
+		if dayWarn {
+			warn[day.Date] = struct{}{}
+		}
+	}
+
+	sum := Summary{FoldersNoDB: noDB}
+	for date := range warn {
+		sum.DaysWarning = append(sum.DaysWarning, date)
+	}
+	sort.Strings(sum.DaysWarning)
+	for ticker, a := range byTicker {
+		sum.Tickers = append(sum.Tickers, TickerSummary{
+			Ticker:          ticker,
+			Files:           a.files,
+			Rows:            a.rows,
+			ZeroGammaCount:  a.zeroGamma,
+			OutOfSession:    a.outOfSession,
+			CrossDateFiles:  a.crossDateFiles,
+			KeyframeMissing: a.keyframeMissing,
+			ErrorFiles:      a.errorFiles,
+		})
+	}
+	sort.Slice(sum.Tickers, func(i, j int) bool { return sum.Tickers[i].Ticker < sum.Tickers[j].Ticker })
+	return sum
 }
 
 func parseRange(fromStr, toStr string) (time.Time, time.Time, error) {
@@ -336,7 +444,7 @@ func columnsOf(db *sql.DB, table string) (map[string]bool, error) {
 
 // auditChart reads one <T>.db and measures it against the folder's session.
 func auditChart(path, ticker string, folder dayFolder) FileReport {
-	rep := FileReport{Ticker: ticker}
+	rep := FileReport{Ticker: ticker, Kind: "chart"}
 	db, err := database.NewDBConnection(path)
 	if err != nil {
 		rep.Error = err.Error()
@@ -380,6 +488,49 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 			rep.Error = err.Error()
 			return rep
 		}
+	}
+
+	// Rows per ET hour over the session, and how many major_* level fields are
+	// a literal 0 (the vendor placeholder, D1 in the review).
+	if sessionHours := (closeAt - openAt) / 3600; sessionHours > 0 {
+		rep.RowsPerETHour = float64(rep.Rows-rep.OutOfSession) / sessionHours
+	}
+	majorCols := make([]string, 0, 8)
+	for _, name := range []string{
+		"major_pos_vol", "major_neg_vol", "major_pos_oi", "major_neg_oi",
+		"major_long_gamma", "major_short_gamma", "major_positive", "major_negative",
+	} {
+		if cols[name] {
+			majorCols = append(majorCols, name)
+		}
+	}
+	if len(majorCols) > 0 {
+		orParts := make([]string, 0, len(majorCols))
+		for _, c := range majorCols {
+			orParts = append(orParts, c+" = 0")
+		}
+		q := "SELECT count(*) FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? AND (" +
+			strings.Join(orParts, " OR ") + ")"
+		if err := db.QueryRow(q, openAt, closeAt).Scan(&rep.MajorZeroCount); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+	}
+
+	// NULL counts for the columns a chart and the main window read, and for the
+	// two Ninja level columns.
+	nullCols := []string{"spot", "zero_gamma", "major_call_gamma", "major_put_gamma"}
+	rep.NullCounts = make(map[string]int64, len(nullCols))
+	for _, c := range nullCols {
+		if !cols[c] {
+			continue
+		}
+		var n int64
+		if err := db.QueryRow("SELECT count(*) FROM ticker_data WHERE "+c+" IS NULL").Scan(&n); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		rep.NullCounts[c] = n
 	}
 
 	// Rows where every value column but the timestamp is NULL: a hole that
@@ -467,9 +618,11 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 // cross-date whatever its count — 12.05.2025 holds just the 16:00 close bar and
 // one stray from 12-04 and is one of the three cross-date folders in the review.
 
-// auditProfiles reads one <T>.profiles.db and counts ladder coverage.
+// auditProfiles reads one <T>.profiles.db: rows per endpoint in the live and
+// fill tables, the min/max timestamp in the file, and whether a delta chain has
+// no keyframe in reach.
 func auditProfiles(path, ticker string) FileReport {
-	rep := FileReport{Ticker: ticker}
+	rep := FileReport{Ticker: ticker, Kind: "profiles"}
 	db, err := database.NewDBConnection(path)
 	if err != nil {
 		rep.Error = err.Error()
@@ -488,21 +641,49 @@ func auditProfiles(path, ticker string) FileReport {
 		rep.Error = err.Error()
 		return rep
 	}
+	rep.EndpointRows = make(map[string]int64)
+	rep.EndpointFill = make(map[string]int64)
+	first, last := 0.0, 0.0
+	haveTS := false
 	for _, t := range presentTables(live, fill) {
-		eps, err := endpointNames(db, t)
+		counts, err := rowsPerEndpoint(db, t)
 		if err != nil {
 			rep.Error = err.Error()
 			return rep
 		}
 		var n int64
-		if err := db.QueryRow("SELECT count(*) FROM " + t).Scan(&n); err != nil {
+		for ep, cnt := range counts {
+			n += cnt
+			endpoints[ep] = struct{}{}
+			if t == "endpoint_profile" {
+				rep.EndpointRows[ep] = cnt
+			} else {
+				rep.EndpointFill[ep] = cnt
+			}
+		}
+		rep.Rows += n
+
+		var mn, mx sql.NullFloat64
+		if err := db.QueryRow("SELECT min(timestamp), max(timestamp) FROM " + t).Scan(&mn, &mx); err != nil {
 			rep.Error = err.Error()
 			return rep
 		}
-		rep.Rows += n
-		for _, ep := range eps {
-			endpoints[ep] = struct{}{}
+		if mn.Valid && mx.Valid {
+			if !haveTS {
+				first, last, haveTS = mn.Float64, mx.Float64, true
+			} else {
+				if mn.Float64 < first {
+					first = mn.Float64
+				}
+				if mx.Float64 > last {
+					last = mx.Float64
+				}
+			}
 		}
+	}
+	if haveTS {
+		rep.FirstEndpointTS = first
+		rep.LastEndpointTS = last
 	}
 	for ep := range endpoints {
 		rep.Endpoints = append(rep.Endpoints, ep)
@@ -515,6 +696,25 @@ func auditProfiles(path, ticker string) FileReport {
 		}
 	}
 	return rep
+}
+
+// rowsPerEndpoint returns the row count for each endpoint in table.
+func rowsPerEndpoint(db *sql.DB, table string) (map[string]int64, error) {
+	rows, err := db.Query(`SELECT endpoint, count(*) FROM ` + table + ` GROUP BY endpoint`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var ep string
+		var n int64
+		if err := rows.Scan(&ep, &n); err != nil {
+			return nil, err
+		}
+		out[ep] = n
+	}
+	return out, rows.Err()
 }
 
 func presentTables(live, fill bool) []string {

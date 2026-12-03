@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,6 +163,40 @@ func TestAuditCleanDay(t *testing.T) {
 	}
 	if rep.MaxGapMs != 1000 {
 		t.Fatalf("max_gap_ms = %d, want 1000", rep.MaxGapMs)
+	}
+}
+
+// MGT-001 summary: per-ticker totals over chart files only, the days with
+// warnings, and the day folders that hold no database.
+func TestBuildSummary(t *testing.T) {
+	days := []DayReport{
+		{Date: "2026-01-08", Files: []FileReport{
+			{Ticker: "SPX", Kind: "chart", Rows: 10, ZeroGammaCount: 2, OutOfSession: 1, CrossDate: true},
+			{Ticker: "SPX", Kind: "profiles", Rows: 5, KeyframeMissing: 1},
+		}},
+		{Date: "2026-01-09", Files: []FileReport{
+			{Ticker: "SPX", Kind: "chart", Rows: 20, ZeroGammaCount: 0},
+		}},
+		{Date: "2026-01-10", Files: nil}, // no db
+	}
+	sum := buildSummary(days)
+	if len(sum.FoldersNoDB) != 1 || sum.FoldersNoDB[0] != "2026-01-10" {
+		t.Fatalf("folders_with_no_db = %v", sum.FoldersNoDB)
+	}
+	if len(sum.Tickers) != 1 {
+		t.Fatalf("tickers = %+v, want one", sum.Tickers)
+	}
+	ts := sum.Tickers[0]
+	if ts.Ticker != "SPX" || ts.Files != 2 || ts.Rows != 30 {
+		t.Fatalf("ticker summary = %+v, want SPX 2 files 30 rows (chart only)", ts)
+	}
+	if ts.ZeroGammaCount != 2 || ts.OutOfSession != 1 || ts.CrossDateFiles != 1 {
+		t.Fatalf("ticker summary counters = %+v", ts)
+	}
+	// 01-08 warns (cross-date, out-of-session, keyframe miss); 01-09 is clean.
+	warn := strings.Join(sum.DaysWarning, ",")
+	if warn != "2026-01-08" {
+		t.Fatalf("days_with_warnings = %q, want only 2026-01-08", warn)
 	}
 }
 
