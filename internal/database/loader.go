@@ -322,15 +322,17 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 	// Absent means every row is missing a level, so the fill adds the columns
 	// and populates them.
 	clause := "1=1"
+	// Only NULL is "missing". A stored 0 is a real level, so a bar that already
+	// holds 0 is not asked for again and a day of all-zero levels can settle.
 	switch {
 	case !columns["major_call_gamma"] && !columns["major_put_gamma"]:
 		clause = "1=1"
 	case columns["major_call_gamma"] && columns["major_put_gamma"]:
-		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0 OR major_put_gamma IS NULL OR major_put_gamma = 0)"
+		clause = "(major_call_gamma IS NULL OR major_put_gamma IS NULL)"
 	case columns["major_call_gamma"]:
-		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0)"
+		clause = "(major_call_gamma IS NULL)"
 	default:
-		clause = "(major_put_gamma IS NULL OR major_put_gamma = 0)"
+		clause = "(major_put_gamma IS NULL)"
 	}
 	rows, err := db.Query("SELECT timestamp FROM ticker_data WHERE " + clause + " ORDER BY timestamp ASC")
 	if err != nil {

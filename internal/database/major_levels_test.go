@@ -52,12 +52,18 @@ func TestFillMajorLevelsFillsOnlyEmptyColumns(t *testing.T) {
 	writeRows(t, dw, ticker, date, ts)
 
 	// The second bar already holds a call level and must not be replaced, and
-	// its missing put level must still be filled.
-	if _, err := dw.FillMajorLevels(ticker, date, []MajorLevel{
-		{Timestamp: base + 1, Call: 111},
-	}); err != nil {
+	// its put column is left NULL and must still be filled. Under MGT-025 a
+	// stored 0 is a real level, so "missing" is NULL: seed it directly.
+	path := dw.getDBPath(ticker, date)
+	seedDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("seed open: %v", err)
+	}
+	if _, err := seedDB.Exec(`UPDATE ticker_data SET major_call_gamma = 111 WHERE timestamp = ?`, base+1); err != nil {
+		seedDB.Close()
 		t.Fatalf("seed: %v", err)
 	}
+	seedDB.Close()
 	filled, err := dw.FillMajorLevels(ticker, date, []MajorLevel{
 		{Timestamp: base, Call: 10, Put: 20},
 		{Timestamp: base + 1, Call: 999, Put: 999},
@@ -166,6 +172,51 @@ func TestLoadBarsMissingMajorLevelsReportsOnlyEmptyBars(t *testing.T) {
 		if pending[i] != want[i] {
 			t.Fatalf("pending = %v, want %v", pending, want)
 		}
+	}
+}
+
+// MGT-025: a stored 0 is a real level, not "unknown". A bar that already holds
+// 0 must not be offered to the fill and must not be rewritten, so a day of
+// genuine zero levels can settle as complete.
+func TestStoredZeroMajorLevelIsNotMissing(t *testing.T) {
+	dw, dl, ticker, date := majorLevelSetup(t)
+	base := float64(date.Add(10 * time.Hour).Unix())
+	writeRows(t, dw, ticker, date, []float64{base})
+
+	// Seed a genuine zero on both columns.
+	if _, err := dw.FillMajorLevels(ticker, date, []MajorLevel{{Timestamp: base, Call: 0, Put: 0}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	pending, err := dl.LoadBarsMissingMajorLevels(ticker, date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("a stored 0 was reported missing: %v", pending)
+	}
+
+	// A second fill must not rewrite the stored zero.
+	filled, err := dw.FillMajorLevels(ticker, date, []MajorLevel{{Timestamp: base, Call: 999, Put: 999}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled != 0 {
+		t.Fatalf("filled = %d, want 0 (a stored 0 is not refilled)", filled)
+	}
+
+	path := dw.getDBPath(ticker, date)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var call, put sql.NullFloat64
+	if err := db.QueryRow(`SELECT major_call_gamma, major_put_gamma FROM ticker_data WHERE timestamp = ?`, base).Scan(&call, &put); err != nil {
+		t.Fatal(err)
+	}
+	if !call.Valid || call.Float64 != 0 || !put.Valid || put.Float64 != 0 {
+		t.Fatalf("stored level = call %+v put %+v, want 0/0 kept", call, put)
 	}
 }
 
