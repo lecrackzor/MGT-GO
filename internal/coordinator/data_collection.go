@@ -40,6 +40,13 @@ type DataCollectionCoordinator struct {
 	currentMarketDate   time.Time                     // Track current market date for rollover detection
 	dateMonitorStopChan chan struct{}                 // Channel to stop date monitor
 	dateMonitorWg       sync.WaitGroup                // Wait group for date monitor goroutine
+
+	// ladderMu guards the per-ticker time of the last ladder-only endpoint poll,
+	// so ladders are fetched on their own slower cadence while chart scalars
+	// keep the poll cadence. A chart raising its own tick no longer drags every
+	// ladder endpoint along with it.
+	ladderMu        sync.Mutex
+	lastLadderFetch map[string]time.Time
 }
 
 // NewDataCollectionCoordinator creates a new data collection coordinator
@@ -65,6 +72,7 @@ func NewDataCollectionCoordinator(
 		perTickerScheduler:  nil, // Will be set by app.go after scheduler is created
 		currentMarketDate:   utils.GetMarketDate(),
 		dateMonitorStopChan: nil, // Will be created when monitor starts
+		lastLadderFetch:     make(map[string]time.Time),
 	}
 }
 
@@ -248,6 +256,12 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 		dcc.debugPrint("No queries to run - skipping batch", "coordinator")
 		return
 	}
+	// Chart-critical endpoints keep the poll cadence at every tick. Ladder-only
+	// endpoints are fetched on their own slower cadence: the ladder storage
+	// already samples every few seconds, so polling them every second only
+	// spends quota. The result is the same stored ladder density with fewer
+	// requests.
+	validatedQueries = dcc.gateLadderEndpoints(validatedQueries)
 	dcc.logf("coordinator", "Validated %d queries", len(validatedQueries))
 
 	// One 429 cancels the rest of this wave. A call already inside Do stops
@@ -307,6 +321,57 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 		dcc.logf("coordinator", "Processing completed data for %s (fields: %d)", ticker, len(data))
 		dcc.ProcessCompletedTickerData(ticker, data)
 	}
+}
+
+// IsChartCriticalEndpoint reports whether an endpoint carries the chart's
+// scalar columns (spot, zero_gamma, major levels). These must be fetched at the
+// poll cadence so the chart's own lines stay live. Every other endpoint the app
+// polls supplies only ladder depth, which is sampled more slowly anyway.
+func IsChartCriticalEndpoint(endpoint string) bool {
+	switch endpoint {
+	case "classic_zero", "state_zero", "gamma_zero", "orderflow":
+		// These are the endpoints a chart reads its scalars from: spot,
+		// zero_gamma, and the major levels (see api.ChartScalarSource). The
+		// other zero-DTE tiers (delta, vanna, charm) supply ladder depth only.
+		return true
+	}
+	return false
+}
+
+// gateLadderEndpoints drops the ladder-only queries that are not yet due on the
+// slower ladder cadence, keeping every chart-critical query. It records the
+// per-ticker time of the first ladder query it keeps so the next tick can defer
+// again. When no ladder cadence is configured (<= 0) every query is kept.
+func (dcc *DataCollectionCoordinator) gateLadderEndpoints(queries []api.Query) []api.Query {
+	settings := dcc.querySystem.Settings()
+	cadence := database.ProfileSampleSeconds(settings)
+	if cadence <= 1 {
+		// 1s (or less) means ladders keep the poll cadence: nothing to defer.
+		return queries
+	}
+	now := time.Now()
+	dcc.ladderMu.Lock()
+	defer dcc.ladderMu.Unlock()
+
+	kept := make([]api.Query, 0, len(queries))
+	ladderDue := make(map[string]bool, len(queries))
+	for _, q := range queries {
+		if IsChartCriticalEndpoint(q.Endpoint) {
+			kept = append(kept, q)
+			continue
+		}
+		if _, decided := ladderDue[q.Ticker]; !decided {
+			last, seen := dcc.lastLadderFetch[q.Ticker]
+			ladderDue[q.Ticker] = !seen || now.Sub(last) >= time.Duration(cadence*float64(time.Second))
+			if ladderDue[q.Ticker] {
+				dcc.lastLadderFetch[q.Ticker] = now
+			}
+		}
+		if ladderDue[q.Ticker] {
+			kept = append(kept, q)
+		}
+	}
+	return kept
 }
 
 // recordRequestOutcome feeds request results into the rate limit tracker.
