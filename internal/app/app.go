@@ -130,6 +130,9 @@ func NewApp() *App {
 	// Initialize scheduler (interval policy + rate limiter; loops are per-ticker)
 	adaptiveScheduler := scheduler.NewUnifiedAdaptiveScheduler(settings)
 	adaptiveScheduler.SetEnabledTickers(enabledTickers)
+	// Log what the limiter believes alongside the request rate, so an unknown
+	// limit is visible in the session log rather than implied by silence.
+	apiClient.SetLimiterStatus(adaptiveScheduler.LimiterStatusLine)
 
 	// Initialize chart tracker
 	chartTracker := charts.NewChartTracker()

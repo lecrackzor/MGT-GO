@@ -48,6 +48,20 @@ func (uas *UnifiedAdaptiveScheduler) SetSettings(settings *config.Settings) {
 	}
 }
 
+// LimiterStatusLine reports the rate limiter's current belief for the usage
+// log. The ticker count and endpoints are taken from the scheduler's own state.
+func (uas *UnifiedAdaptiveScheduler) LimiterStatusLine() string {
+	uas.mu.RLock()
+	count := len(uas.enabledTickers)
+	settings := uas.settings
+	uas.mu.RUnlock()
+	var planned []string
+	if settings != nil {
+		planned = api.PlannedEndpoints(settings)
+	}
+	return uas.rateLimitTracker.StatusLine(count, planned)
+}
+
 // CalculateInterval calculates the polling interval for a ticker based on priority
 func (uas *UnifiedAdaptiveScheduler) CalculateInterval(ticker string, openCharts []interface{}) float64 {
 	uas.mu.RLock()

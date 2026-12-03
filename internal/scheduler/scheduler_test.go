@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +114,32 @@ func TestCalculateIntervalUsesAssumedLimitWithoutHeaders(t *testing.T) {
 	interval := uas.CalculateInterval("SPX", []interface{}{"SPX"})
 	if interval != 3 {
 		t.Fatalf("open chart with assumed limit = %v, want 3s", interval)
+	}
+}
+
+// MGT-016: the status line must always say something definite about the limit,
+// including "unknown" when nothing has been seen.
+func TestLimiterStatusLineReportsLimit(t *testing.T) {
+	rlt := NewRateLimitTracker()
+	if got := rlt.StatusLine(1, []string{"classic_zero"}); !strings.Contains(got, "limit=unknown") {
+		t.Fatalf("fresh tracker line = %q, want limit=unknown", got)
+	}
+
+	rlt.SetAssumedLimit(600)
+	if got := rlt.StatusLine(1, []string{"classic_zero"}); !strings.Contains(got, "limit=assumed 600") {
+		t.Fatalf("assumed line = %q, want limit=assumed 600", got)
+	}
+
+	rlt.RecordRequest("classic_zero", float64(time.Now().Unix()), map[string]string{
+		"X-RateLimit-Limit":     "120",
+		"X-RateLimit-Remaining": "90",
+	})
+	got := rlt.StatusLine(1, []string{"classic_zero"})
+	if !strings.Contains(got, "limit=120") || !strings.Contains(got, "remaining=90") {
+		t.Fatalf("learned line = %q, want limit=120 remaining=90", got)
+	}
+	if !strings.Contains(got, "interval=") {
+		t.Fatalf("line = %q, want an interval", got)
 	}
 }
 

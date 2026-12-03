@@ -223,6 +223,30 @@ func endpointPool(endpoint string) string {
 	return "api_default"
 }
 
+// StatusLine describes what the limiter currently believes, for the usage log.
+// limit is the learned shared limit, or "assumed <n>" when none was seen, or
+// "unknown"; interval is GetMinimumInterval for one ticker.
+func (rlt *RateLimitTracker) StatusLine(tickerCount int, endpoints []string) string {
+	rlt.mu.RLock()
+	limit := rlt.sharedLimit
+	assumed := rlt.assumedLimit
+	var remaining int
+	if bucket := rlt.buckets["api_default"]; bucket != nil {
+		remaining = bucket.remaining
+	}
+	rlt.mu.RUnlock()
+
+	limitStr := "unknown"
+	switch {
+	case limit > 0:
+		limitStr = fmt.Sprintf("%d", limit)
+	case assumed > 0:
+		limitStr = fmt.Sprintf("assumed %d", assumed)
+	}
+	interval := rlt.GetMinimumInterval(tickerCount, endpoints)
+	return fmt.Sprintf("limit=%s remaining=%d interval=%.2fs", limitStr, remaining, interval)
+}
+
 // BucketSnapshot reports what is known about one endpoint's pool budget. Tests
 // use it; an unknown endpoint returns zeros.
 func (rlt *RateLimitTracker) BucketSnapshot(endpoint string) (limit, remaining int, reset float64) {

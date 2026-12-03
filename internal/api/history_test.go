@@ -294,6 +294,22 @@ func (zeroReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// MGT-016: the usage line's limiter field is "unknown" with no callback and the
+// callback's text once one is installed.
+func TestLimiterLineReportsUnknownAndCallback(t *testing.T) {
+	client := NewClient("test-key", func(string, string) {})
+	defer client.Close()
+
+	if got := client.limiterLine(); !strings.Contains(got, "limit=unknown") {
+		t.Fatalf("default limiter line = %q, want limit=unknown", got)
+	}
+
+	client.SetLimiterStatus(func() string { return "limit=120 remaining=90 interval=2.00s" })
+	if got := client.limiterLine(); got != "limit=120 remaining=90 interval=2.00s" {
+		t.Fatalf("limiter line = %q", got)
+	}
+}
+
 // A gateway blip must be retried, not surfaced as a permanent failure.
 func TestFetchEndpointRetriesServerErrors(t *testing.T) {
 	var calls int
