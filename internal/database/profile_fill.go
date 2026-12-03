@@ -4,16 +4,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"market-terminal/internal/config"
 )
 
-// endpoint_profile_fill holds full ladder snapshots recovered from the intraday
-// history route and the end-of-day archive. It is strictly additive: no live
-// row is rewritten and no recovered sample is inserted into a delta chain, so a
-// recovered timestamp can never change how an existing delta resolves.
+// endpoint_profile_fill holds ladders recovered from the intraday history route
+// and the end-of-day archive. It is strictly additive: no live row is rewritten.
+// Recovered ladders are stored as their own delta chains (a full ladder every
+// profileFillKeyframeEvery rows), so a recovered timestamp and a live delta
+// never mix chains. The chain is resolved by profileFillAt.
 func ensureProfileFillTable(db *sql.DB) error {
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS endpoint_profile_fill (
@@ -26,34 +28,75 @@ func ensureProfileFillTable(db *sql.DB) error {
 	return err
 }
 
-// profileFillAt returns the newest recovered snapshot for an endpoint at or
-// before at (nil means the newest one). A file without the table answers nil.
+// profileFillAt returns the recovered snapshot for an endpoint at or before at
+// (nil means the newest one), rebuilt from its delta chain. A file without the
+// table answers nil. Each batch opens with a full ladder, so the newest row and
+// the keyframe before it are always within this scan.
 func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float64, error) {
+	const maxScanRows = profileFillKeyframeEvery + 2
 	query := `SELECT timestamp, payload FROM endpoint_profile_fill WHERE endpoint = ?`
 	args := []interface{}{endpoint}
 	if at != nil {
 		query += ` AND timestamp <= ?`
 		args = append(args, *at)
 	}
-	query += ` ORDER BY timestamp DESC LIMIT 1`
+	query += ` ORDER BY timestamp DESC LIMIT ?`
+	args = append(args, maxScanRows)
 
-	var ts float64
-	var payload []byte
-	err := db.QueryRow(query, args...).Scan(&ts, &payload)
-	if err == sql.ErrNoRows {
-		return nil, 0, nil
-	}
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		if strings.Contains(err.Error(), "no such table") {
 			return nil, 0, nil
 		}
 		return nil, 0, err
 	}
-	raw, err := gunzipBytes(payload)
-	if err != nil {
-		return nil, 0, fmt.Errorf("filled profile %s at %v: %w", endpoint, ts, err)
+	defer rows.Close()
+
+	type fillRow struct {
+		ts  float64
+		raw []byte
 	}
-	return raw, ts, nil
+	var items []fillRow
+	for rows.Next() {
+		var rowTS float64
+		var payload []byte
+		if err := rows.Scan(&rowTS, &payload); err != nil {
+			return nil, 0, err
+		}
+		raw, err := gunzipBytes(payload)
+		if err != nil {
+			return nil, 0, fmt.Errorf("filled profile %s at %v: %w", endpoint, rowTS, err)
+		}
+		items = append(items, fillRow{ts: rowTS, raw: raw})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(items) == 0 {
+		return nil, 0, nil
+	}
+	// items[0] is the newest row. Walk back to the nearest full ladder and apply
+	// each delta forward onto it.
+	base := -1
+	for i, item := range items {
+		if !isProfileDelta(item.raw) {
+			base = i
+			break
+		}
+	}
+	if base < 0 {
+		// Legacy rows written before delta encoding were all full ladders, so a
+		// window of deltas with no base means the chain is longer than expected.
+		return nil, 0, fmt.Errorf("filled profile %s: no full ladder within %d rows", endpoint, maxScanRows)
+	}
+	rebuilt := items[base].raw
+	for i := base - 1; i >= 0; i-- {
+		rebuilt, err = applyProfileDelta(rebuilt, items[i].raw)
+		if err != nil {
+			return nil, 0, fmt.Errorf("filled profile %s at %v: %w", endpoint, items[i].ts, err)
+		}
+	}
+	return stripProfileMeta(rebuilt), items[0].ts, nil
 }
 
 // profileFillEndpoints lists endpoints that only recovered snapshots can serve,
@@ -91,6 +134,10 @@ type LadderFill struct {
 	Endpoint  string
 	Payload   []byte
 }
+
+// profileFillKeyframeEvery is how many deltas a recovered ladder chain may run
+// before the next full ladder, matching the live chain's keyframe cadence.
+const profileFillKeyframeEvery = 40
 
 // FillWriteResult reports what a ladder fill batch wrote.
 type FillWriteResult struct {
@@ -145,27 +192,60 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 	}
 	defer stmt.Close()
 
-	limit := int64(maxBytes) * 1024 * 1024
+	// Group by endpoint and store each as a delta chain, exactly as the live
+	// path does. A full ladder every profileFillKeyframeEvery rows is the
+	// keyframe; the rows between hold only the strikes that changed. Storing
+	// every recovered row in full is what made a recovered day 3-5x the live
+	// bytes. Each batch starts with a keyframe so it needs no prior state.
+	byEndpoint := make(map[string][]LadderFill)
 	for _, fill := range fills {
-		normal := normalizeProfile(fill.Payload)
-		if !hasStrikeLadder(normal) {
-			continue
+		byEndpoint[fill.Endpoint] = append(byEndpoint[fill.Endpoint], fill)
+	}
+	endpoints := make([]string, 0, len(byEndpoint))
+	for endpoint := range byEndpoint {
+		endpoints = append(endpoints, endpoint)
+	}
+	sort.Strings(endpoints)
+
+	limit := int64(maxBytes) * 1024 * 1024
+	for _, endpoint := range endpoints {
+		list := byEndpoint[endpoint]
+		sort.Slice(list, func(i, j int) bool { return list[i].Timestamp < list[j].Timestamp })
+		var head []byte
+		chain := profileFillKeyframeEvery // force a full ladder to open the batch
+		for _, fill := range list {
+			next := normalizeProfile(fill.Payload)
+			if !hasStrikeLadder(next) {
+				continue
+			}
+			stored, nextChain, skip, err := encodeProfile(head, chain, next)
+			if err != nil {
+				return res, fmt.Errorf("encode filled ladder %s: %w", endpoint, err)
+			}
+			head = next
+			chain = nextChain
+			if skip {
+				continue
+			}
+			payload, err := gzipJSON(json.RawMessage(stored))
+			if err != nil {
+				return res, err
+			}
+			if res.Bytes+int64(len(payload)) > limit {
+				res.CapHit = true
+				break
+			}
+			result, err := stmt.Exec(fill.Timestamp, endpoint, payload)
+			if err != nil {
+				return res, fmt.Errorf("failed to insert filled ladder %s: %w", endpoint, err)
+			}
+			if rows, err := result.RowsAffected(); err == nil && rows > 0 {
+				res.Written++
+				res.Bytes += int64(len(payload))
+			}
 		}
-		payload, err := gzipJSON(json.RawMessage(normal))
-		if err != nil {
-			return res, err
-		}
-		if res.Bytes+int64(len(payload)) > limit {
-			res.CapHit = true
+		if res.CapHit {
 			break
-		}
-		result, err := stmt.Exec(fill.Timestamp, fill.Endpoint, payload)
-		if err != nil {
-			return res, fmt.Errorf("failed to insert filled ladder %s: %w", fill.Endpoint, err)
-		}
-		if rows, err := result.RowsAffected(); err == nil && rows > 0 {
-			res.Written++
-			res.Bytes += int64(len(payload))
 		}
 	}
 	stmt.Close()

@@ -110,19 +110,20 @@ func TestWriteFillLaddersReportsCapHit(t *testing.T) {
 	et := utils.GetMarketTimezone()
 	date := time.Date(2026, 11, 17, 10, 0, 0, 0, et)
 	base := float64(time.Date(2026, 11, 17, 9, 30, 0, 0, et).Unix())
-	// A cap of 1 MB with many large ladders so the batch cannot fit under it.
-	// Each row carries 400 strikes so its gzipped payload is a few KB.
-	strikes := make([]string, 0, 400)
-	for s := 0; s < 400; s++ {
-		strikes = append(strikes, fmt.Sprintf(`[%d,0,0,[1,2,3,4,5]]`, 5000+s))
-	}
-	strikesPayload := `{"strikes":[` + strings.Join(strikes, ",") + `]}`
+	// A cap of 1 MB with ladders that change enough row to row that the delta
+	// encoding still writes real bytes. Each row carries 400 strikes whose
+	// values all move, so a delta holds nearly every row.
 	fills := make([]LadderFill, 0, 2000)
 	for i := 0; i < 2000; i++ {
+		strikes := make([]string, 0, 400)
+		for s := 0; s < 400; s++ {
+			strikes = append(strikes, fmt.Sprintf(`[%d,%d,%d,[%d,%d,%d,%d,%d]]`, 5000+s, i, s, i, s, i, s, i))
+		}
+		payload := `{"strikes":[` + strings.Join(strikes, ",") + `]}`
 		fills = append(fills, LadderFill{
 			Timestamp: base + float64(i),
 			Endpoint:  "classic_zero",
-			Payload:   []byte(strikesPayload),
+			Payload:   []byte(payload),
 		})
 	}
 	res, err := dw.WriteFillLadders("SPX", date, fills, 1)
@@ -137,6 +138,109 @@ func TestWriteFillLaddersReportsCapHit(t *testing.T) {
 	}
 	if res.Bytes > 1<<20 {
 		t.Fatalf("wrote %d bytes, over the 1 MB cap", res.Bytes)
+	}
+}
+
+// MGT-012: a delta-encoded fill chain must resolve back to the exact ladder on
+// read, including the newest row and an earlier timestamp.
+func TestFillLadderDeltaRoundTrip(t *testing.T) {
+	settings := fillTestSettings(t)
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 10, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 9, 30, 0, 0, et).Unix())
+
+	const rows = 120 // spans several keyframes
+	fills := make([]LadderFill, 0, rows)
+	for i := 0; i < rows; i++ {
+		strikes := fmt.Sprintf(`[[6000,%d,0,[1,2,3,4,5]],[6010,%d,0,[1,2,3,4,5]]]`, i, i*2)
+		payload := fmt.Sprintf(`{"spot":6000,"strikes":%s}`, strikes)
+		fills = append(fills, LadderFill{Timestamp: base + float64(i), Endpoint: "classic_zero", Payload: []byte(payload)})
+	}
+	if _, err := dw.WriteFillLadders("SPX", date, fills, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+
+	// The newest sample must be rebuilt and match the last written ladder.
+	at := base + float64(rows-1)
+	snap, err := dl.LoadProfile("SPX", date, &at, []string{"classic_zero"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(snap.Profiles["classic_zero"])
+	if !strings.Contains(body, fmt.Sprintf(`[6000,%d,0`, rows-1)) {
+		t.Fatalf("newest ladder not rebuilt at %v: %s", at, body)
+	}
+
+	// An earlier timestamp inside a delta run must also resolve.
+	mid := base + float64(75)
+	snapMid, err := dl.LoadProfile("SPX", date, &mid, []string{"classic_zero"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	midBody := string(snapMid.Profiles["classic_zero"])
+	if !strings.Contains(midBody, `[6000,75,0`) {
+		t.Fatalf("mid ladder not rebuilt at %v: %s", mid, midBody)
+	}
+}
+
+// MGT-012: delta-encoding the fill chain must bring a recovered row close to
+// the live bytes/row. The live path stores the same ladders as deltas; compare
+// the fill table's bytes against the same ladders stored in full.
+func TestFillLadderStorageIsNearLive(t *testing.T) {
+	settings := fillTestSettings(t)
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 10, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 9, 30, 0, 0, et).Unix())
+
+	const rows = 200
+	fills := make([]LadderFill, 0, rows)
+	var fullBytes int64
+	for i := 0; i < rows; i++ {
+		// A 60-strike ladder where only a few strikes move between samples, which
+		// is the realistic shape a recovered day has.
+		strikes := make([]string, 0, 60)
+		for s := 0; s < 60; s++ {
+			g := i
+			if s%10 != 0 {
+				g = i / 5 * 5 // most strikes hold their values
+			}
+			strikes = append(strikes, fmt.Sprintf(`[%d,%d,0,[1,2,3,4,5]]`, 5000+s, g))
+		}
+		payload := []byte(`{"strikes":[` + strings.Join(strikes, ",") + `]}`)
+		norm := normalizeProfile(payload)
+		z, err := gzipJSON(json.RawMessage(norm))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fullBytes += int64(len(z))
+		fills = append(fills, LadderFill{Timestamp: base + float64(i), Endpoint: "classic_zero", Payload: payload})
+	}
+
+	res, err := dw.WriteFillLadders("SPX", date, fills, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Written == 0 {
+		t.Fatal("no rows written")
+	}
+	// Compare bytes per stored row, not per input row: skipped identical samples
+	// are a further saving, but the acceptance is bytes per stored row.
+	fillPerRow := float64(res.Bytes) / float64(res.Written)
+	fullPerRow := float64(fullBytes) / float64(rows)
+	ratio := fillPerRow / fullPerRow
+	t.Logf("fill bytes/row=%.0f live-shaped bytes/row=%.0f ratio=%.2f (rows=%d stored=%d)",
+		fillPerRow, fullPerRow, ratio, rows, res.Written)
+	if ratio > 1.2 {
+		t.Fatalf("fill row is %.2fx the full-ladder bytes, want <= 1.2x", ratio)
 	}
 }
 
