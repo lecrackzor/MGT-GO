@@ -214,7 +214,7 @@ ladders are not decoded and re-encoded. Scalars are decoded.
 | `GET /{ticker}/{package}/{category}/majors` | The chain already carries every major level. |
 | `GET /{ticker}/{package}/{category}/maxchange` | `max_priors` ships in the chain response. |
 | `GET /whoami` | Settings asks for tiers by hand. Candidate replacement. |
-| `GET /futures/conversion` | The chart has a manual multiplier/offset. This route returns the live basis (`future_contract`, `multiplier`, `additive`) for SPX/ES, NDX/NQ and others. |
+| `GET /futures/conversion` | Not used yet. This route returns the live basis (`future_contract`, `multiplier`, `additive`) for SPX/ES, NDX/NQ and others. The chart does **not** apply a multiplier or offset today: `ES_SPX` and `NQ_NDX` are stored and plotted as the API returns them. Whether those payloads are already basis-adjusted is an open question (see the master design, MGT-019/020); until it is settled the levels are drawn as-is. |
 | `GET /options/{ticker}/expiries` | Quant only; we use 0/1/90 DTE. |
 | `POST /negotiate`, WebSockets | Quant only. REST polling is the current design. |
 | `/research/*` | Needs a separate Research key. |
