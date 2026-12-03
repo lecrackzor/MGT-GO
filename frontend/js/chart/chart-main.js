@@ -1223,6 +1223,9 @@ function captureWindow() {
                 let data = await response.json();
                 if (myUpdateId !== chartUpdateId) return;
                 await logToBackend('info', `[Chart] Received data: timestamp=${data?.timestamp?.length || 0}, spot=${data?.spot?.length || 0}, zero_gamma=${data?.zero_gamma?.length || 0}, major_pos_vol=${data?.major_pos_vol?.length || 0}, major_neg_vol=${data?.major_neg_vol?.length || 0}, dateStr=${data?.dateStr || 'N/A'}, incremental=${!!data?.incremental}`);
+                // The loader excluded rows that fall outside this date's session.
+                // Say so in the header instead of silently dropping them.
+                showSessionValidity(data?.out_of_session);
                 
                 // Chart data is READ-ONLY: the API only returns data from the database; we never write back.
                 // Incremental merge: append new rows to in-memory cache only; cap size by dropping oldest.
@@ -1873,6 +1876,24 @@ function captureWindow() {
                     pill.className = 'pill closed';
                     pill.textContent = 'Closed';
                 }
+            }
+
+            // The loader counts rows stamped outside this date's session and
+            // leaves them out of the chart. Surface that count, so a folder that
+            // holds another session's bars announces itself instead of hiding.
+            function showSessionValidity(outOfSession) {
+                const chip = document.getElementById('session-validity-chip');
+                if (!chip) return;
+                const n = Number(outOfSession);
+                if (!Number.isFinite(n) || n <= 0) {
+                    chip.hidden = true;
+                    chip.textContent = '';
+                    chip.title = '';
+                    return;
+                }
+                chip.hidden = false;
+                chip.textContent = `Out-of-session: ${n}`;
+                chip.title = `${n} row${n === 1 ? '' : 's'} in this day folder fall outside the 09:30–16:00 ET session and were left out of the chart. The folder may hold another session's bars.`;
             }
 
             function updateSpotReadout() {

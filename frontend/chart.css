@@ -64,6 +64,18 @@
             background: rgba(244, 67, 54, 0.08);
         }
 
+        #chart-header .session-chip {
+            font-size: 11px;
+            line-height: 1.1;
+            padding: 3px 9px;
+            border-radius: 5px;
+            white-space: nowrap;
+            color: #f0b34a;
+            border: 1px solid #6b5320;
+            background: rgba(240, 179, 74, 0.1);
+            cursor: default;
+        }
+
         #chart-header .spot {
             font-size: 14px;
             font-weight: 600;
