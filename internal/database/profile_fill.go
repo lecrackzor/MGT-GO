@@ -109,7 +109,17 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 	}
 	markProfileStoreReady(path)
 
-	stmt, err := db.Prepare(`
+	// One transaction for the whole batch. Each insert on its own commit costs
+	// an fsync; a recovered ticker-day is ~66k rows, so the batched transaction
+	// is the difference between minutes and seconds. ON CONFLICT stays so a
+	// retry cannot duplicate a row.
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to begin fill transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`
 		INSERT INTO endpoint_profile_fill (timestamp, endpoint, payload) VALUES (?, ?, ?)
 		ON CONFLICT(timestamp, endpoint) DO NOTHING
 	`)
@@ -140,6 +150,10 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 			written++
 			bytesWritten += int64(len(payload))
 		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
 	return written, bytesWritten, nil
 }
