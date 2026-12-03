@@ -509,47 +509,10 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 	}
 	// Missing columns already have empty arrays from initialization above
 
-	// For any field that is NULL or missing, query for last known non-null value.
-	// This prevents showing "-" or "No data" when we have historical data available.
-	fieldsToCheck := []string{"spot", "zero_gamma", "major_pos_vol", "major_neg_vol"}
-
-	for _, fieldName := range fieldsToCheck {
-		// Find the index of this field in the queried columns
-		fieldIdx := -1
-		for i, col := range existingRequiredColumns {
-			if col == fieldName {
-				fieldIdx = i
-				break
-			}
-		}
-		if fieldIdx < 0 {
-			continue
-		}
-
-		fieldVal := values[fieldIdx]
-		// NULL falls back to the last stored value. A stored 0 is real, including
-		// zero_gamma, and the main window shows it the same way the chart does.
-		if fieldVal != nil {
-			continue
-		}
-
-		// Query for last non-null value for this field
-		fieldCol := sanitizeFieldName(fieldName)
-		fallbackQuery := fmt.Sprintf("SELECT %s FROM ticker_data WHERE %s IS NOT NULL ORDER BY timestamp DESC LIMIT 1",
-			fieldCol, fieldCol)
-
-		var lastKnownValue float64
-		err := db.QueryRow(fallbackQuery).Scan(&lastKnownValue)
-		switch {
-		case err == nil:
-			result[fieldName] = []interface{}{lastKnownValue}
-			dl.logf("app", "LoadTickerData: Found last known %s for %s: %.2f", fieldName, ticker, lastKnownValue)
-		case err == sql.ErrNoRows:
-			dl.logf("app", "LoadTickerData: No known %s found in database for %s", fieldName, ticker)
-		default:
-			dl.logf("error", "LoadTickerData: Error querying for last known %s for %s: %v", fieldName, ticker, err)
-		}
-	}
+	// A NULL in the newest row is reported as NULL. Substituting an older value
+	// here would pair a stale number with this row's timestamp, so the main
+	// window would show a price from another minute as the current one. The UI
+	// renders "—" for a null instead.
 
 	result["out_of_session"] = outOfSession
 	if outOfSession > 0 {

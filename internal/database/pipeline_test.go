@@ -426,6 +426,49 @@ func TestLoadChartDataExcludesOutOfSessionRows(t *testing.T) {
 	}
 }
 
+// MGT-002: a NULL on the newest row must not be filled from an older row.
+// Pairing 5000 with the newest timestamp would show a stale price as current.
+func TestLoadTickerDataDoesNotSubstituteStaleValue(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	when := time.Date(2026, 10, 16, 10, 0, 0, 0, et)
+	date := time.Date(when.Year(), when.Month(), when.Day(), 0, 0, 0, 0, et)
+	early := float64(when.Unix())
+	latest := early + 60
+
+	dw.mu.Lock()
+	dw.pendingWrites["SPX"] = []*PendingWrite{
+		{Ticker: "SPX", Timestamp: early, Scalars: map[string]interface{}{"spot": 5000.0}, Date: date},
+		// The newest row carries zero_gamma only, so its spot stays NULL.
+		{Ticker: "SPX", Timestamp: latest, Scalars: map[string]interface{}{"zero_gamma": 12.0}, Date: date},
+	}
+	dw.mu.Unlock()
+	if err := dw.FlushTicker("SPX"); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+	latestData, err := dl.LoadTickerData("SPX", date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(latestData["spot"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("5000")) {
+		t.Fatalf("spot was filled from an older row: %s", encoded)
+	}
+	if string(encoded) != "[null]" {
+		t.Fatalf("spot = %s, want [null]", encoded)
+	}
+}
+
 func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
 	dir := t.TempDir()
 	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
