@@ -48,6 +48,33 @@ type DataWriter struct {
 	wg        sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
+
+	// placeholderZeros counts, per ticker, level fields dropped at ingest for
+	// arriving as 0 (the vendor placeholder). It is the write-side count the
+	// ingest stats report; the read side masks stored zeros separately.
+	placeholderMu    sync.Mutex
+	placeholderZeros map[string]int64
+}
+
+// addPlaceholderZeros records n placeholder level zeros for a ticker.
+func (dw *DataWriter) addPlaceholderZeros(ticker string, n int) {
+	dw.placeholderMu.Lock()
+	if dw.placeholderZeros == nil {
+		dw.placeholderZeros = make(map[string]int64)
+	}
+	dw.placeholderZeros[ticker] += int64(n)
+	dw.placeholderMu.Unlock()
+}
+
+// PlaceholderZeroCounts returns a copy of the placeholder-zero counts per ticker.
+func (dw *DataWriter) PlaceholderZeroCounts() map[string]int64 {
+	dw.placeholderMu.Lock()
+	defer dw.placeholderMu.Unlock()
+	out := make(map[string]int64, len(dw.placeholderZeros))
+	for k, v := range dw.placeholderZeros {
+		out[k] = v
+	}
+	return out
 }
 
 // SetSettings replaces the settings used when deciding which ladders to keep.
@@ -179,9 +206,13 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	// Note: We unlock before calling shouldFlush() to avoid deadlock
 	// shouldFlush() needs its own read lock, and we can't hold a write lock while acquiring a read lock
 
-	scalars, profiles := splitCollectedFields(data)
+	scalars, profiles, placeholders := splitCollectedFieldsCounted(data)
 	scalarCount := len(scalars)
 	profileCount := len(profiles)
+	if placeholders > 0 {
+		dw.addPlaceholderZeros(ticker, placeholders)
+		dw.logf("writer", "WriteDataEntry: dropped %d placeholder level zero(s) for %s", placeholders, ticker)
+	}
 
 	dw.logf("writer", "WriteDataEntry: Extracted %d scalars, %d profiles for %s",
 		scalarCount, profileCount, ticker)
@@ -873,8 +904,16 @@ func ProfileSampleSeconds(settings *config.Settings) float64 {
 // Numeric zeros are kept. Nulls, empty strings, and false are not columns.
 // Array and object values stay as raw JSON when the fetch captured them that way.
 func splitCollectedFields(data map[string]interface{}) (map[string]interface{}, map[string]interface{}) {
+	scalars, profiles, _ := splitCollectedFieldsCounted(data)
+	return scalars, profiles
+}
+
+// splitCollectedFieldsCounted is splitCollectedFields, also returning how many
+// level columns arrived as a placeholder zero and were dropped.
+func splitCollectedFieldsCounted(data map[string]interface{}) (map[string]interface{}, map[string]interface{}, int) {
 	scalars := make(map[string]interface{})
 	profiles := make(map[string]interface{})
+	placeholders := 0
 
 	if prof, ok := data["profiles"].(map[string]interface{}); ok {
 		for key, value := range prof {
@@ -900,10 +939,18 @@ func splitCollectedFields(data map[string]interface{}) (map[string]interface{}, 
 			if v == nil || v == "" || v == false {
 				continue
 			}
+			// A level column's literal 0 is the vendor's placeholder, not a
+			// price: drop it so the column stays NULL and draws as a gap.
+			if keep, placeholder := dropPlaceholderZero(key, v); !keep {
+				if placeholder {
+					placeholders++
+				}
+				continue
+			}
 			scalars[key] = v
 		}
 	}
-	return scalars, profiles
+	return scalars, profiles, placeholders
 }
 
 func sortedKeys(fields map[string]interface{}) []string {

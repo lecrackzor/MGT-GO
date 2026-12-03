@@ -117,6 +117,13 @@ func (dcc *DataCollectionCoordinator) IngestSnapshot() IngestStats {
 	copyCounts(out.RejectedNoTimestamp, dcc.ingest.RejectedNoTimestamp)
 	copyCounts(out.PlaceholderZero, dcc.ingest.PlaceholderZero)
 	copyCounts(out.OwnerMissing, dcc.ingest.OwnerMissing)
+	// Placeholder zeros are counted on the writer (splitCollectedFields runs
+	// there), so read its per-ticker totals rather than duplicating them.
+	if dcc.dataWriter != nil {
+		for ticker, n := range dcc.dataWriter.PlaceholderZeroCounts() {
+			out.PlaceholderZero[ticker] = n
+		}
+	}
 	return out
 }
 

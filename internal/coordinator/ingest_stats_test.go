@@ -1,11 +1,13 @@
 package coordinator
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
 	"market-terminal/internal/api"
 	"market-terminal/internal/config"
+	"market-terminal/internal/database"
 )
 
 // ingestTestCoordinator builds a coordinator with no writer or scheduler; the
@@ -63,6 +65,25 @@ func TestIngestStatsCountsOwnerMissing(t *testing.T) {
 	}
 	if _, ok := s.OwnerMissing["SPX:spot"]; ok {
 		t.Fatalf("spot was supplied but counted missing")
+	}
+}
+
+// MGT-004: placeholder level zeros dropped on the writer reach the ingest stats.
+func TestIngestStatsFoldWriterPlaceholderZeros(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers"), CollectAllEndpoints: true}
+	dw := database.NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+	dcc := NewDataCollectionCoordinator(
+		api.NewQuerySystem(settings, api.NewClient("k", func(string, string) {})),
+		dw, nil, []string{"SPX"}, func() bool { return false }, func() []interface{} { return nil }, func(string, string) {})
+
+	// A level field arriving as 0 is dropped and counted by the writer.
+	if err := dw.WriteDataEntry("SPX", 1000, map[string]interface{}{"spot": 7400.0, "zero_gamma": 0.0}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := dcc.IngestSnapshot().PlaceholderZero["SPX"]; got != 1 {
+		t.Fatalf("placeholder_zero = %d, want 1", got)
 	}
 }
 

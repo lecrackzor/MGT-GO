@@ -17,19 +17,33 @@ import (
 	"market-terminal/internal/utils"
 )
 
+// MGT-004: a real numeric zero on a non-level field is kept (spot, and the
+// sum_gex/delta counts), but a level field's literal 0 is the vendor
+// placeholder and is dropped, so its column stays NULL.
 func TestSplitKeepsNumericZero(t *testing.T) {
-	scalars, profiles := splitCollectedFields(map[string]interface{}{
-		"spot":       0.0,
-		"zero_gamma": 1.25,
-		"label":      "",
-		"flag":       false,
-		"ladder":     json.RawMessage(`[9,8]`),
+	scalars, profiles, placeholders := splitCollectedFieldsCounted(map[string]interface{}{
+		"spot":          0.0, // not a level field: a real 0 is kept
+		"zero_gamma":    1.25,
+		"major_pos_vol": 0.0, // level field: placeholder dropped
+		"sum_gex_vol":   0.0, // not a level field: real 0 kept
+		"label":         "",
+		"flag":          false,
+		"ladder":        json.RawMessage(`[9,8]`),
 	})
 	if scalars["spot"] != 0.0 {
 		t.Fatalf("spot zero was dropped: %#v", scalars)
 	}
+	if scalars["sum_gex_vol"] != 0.0 {
+		t.Fatalf("sum_gex_vol zero was dropped: %#v", scalars)
+	}
 	if scalars["zero_gamma"] != 1.25 {
 		t.Fatalf("zero_gamma = %#v", scalars["zero_gamma"])
+	}
+	if _, ok := scalars["major_pos_vol"]; ok {
+		t.Fatalf("level placeholder 0 stored as a value: %#v", scalars["major_pos_vol"])
+	}
+	if placeholders != 1 {
+		t.Fatalf("placeholders = %d, want 1", placeholders)
 	}
 	if _, ok := scalars["label"]; ok {
 		t.Fatal("empty string stored as a scalar")
@@ -469,7 +483,11 @@ func TestLoadTickerDataDoesNotSubstituteStaleValue(t *testing.T) {
 	}
 }
 
-func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
+// MGT-004: a level field that arrives as 0 is the vendor placeholder and must
+// not reach the database. Writing through the ingest path (WriteDataEntry) drops
+// it, so the newest row reads back as NULL, not 0. This replaces the assertion
+// that a stored 0 is a value, which pinned the vendor placeholder as truth.
+func TestLoadTickerDataDropsPlaceholderZeroGamma(t *testing.T) {
 	dir := t.TempDir()
 	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
 	dw := NewDataWriter(settings, func(string, string) {})
@@ -479,22 +497,15 @@ func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
 	when := time.Date(2026, 10, 16, 11, 0, 0, 0, et)
 	date := time.Date(when.Year(), when.Month(), when.Day(), 0, 0, 0, 0, et)
 	base := float64(when.Unix())
-	dw.mu.Lock()
-	dw.pendingWrites["SPX"] = []*PendingWrite{
-		{
-			Ticker:    "SPX",
-			Timestamp: base,
-			Scalars:   map[string]interface{}{"spot": 10.0, "zero_gamma": 12.0},
-			Date:      date,
-		},
-		{
-			Ticker:    "SPX",
-			Timestamp: base + 1,
-			Scalars:   map[string]interface{}{"spot": 10.0, "zero_gamma": 0.0},
-			Date:      date,
-		},
+
+	// A real level, then a placeholder zero. isActive flushes each so the newest
+	// row is the one with the placeholder.
+	if err := dw.WriteDataEntry("SPX", base, map[string]interface{}{"spot": 10.0, "zero_gamma": 12.0}, true); err != nil {
+		t.Fatal(err)
 	}
-	dw.mu.Unlock()
+	if err := dw.WriteDataEntry("SPX", base+1, map[string]interface{}{"spot": 10.0, "zero_gamma": 0.0}, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := dw.FlushTicker("SPX"); err != nil {
 		t.Fatal(err)
 	}
@@ -505,9 +516,26 @@ func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zg, _ := latest["zero_gamma"].([]interface{})
-	if len(zg) != 1 || zg[0] != 0.0 {
-		t.Fatalf("zero_gamma = %#v, want stored 0", latest["zero_gamma"])
+	if zg, ok := latest["zero_gamma"].([]interface{}); ok {
+		for _, v := range zg {
+			if v != nil {
+				t.Fatalf("placeholder zero_gamma reached the DB as %#v", v)
+			}
+		}
+	}
+	// The first row's real level must still be stored.
+	chart, _, err := dl.LoadChartData("SPX", date, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chart["zero_gamma"]) != 2 {
+		t.Fatalf("rows = %d, want 2", len(chart["zero_gamma"]))
+	}
+	if chart["zero_gamma"][0] != 12.0 {
+		t.Fatalf("real level lost: %#v", chart["zero_gamma"])
+	}
+	if !math.IsNaN(chart["zero_gamma"][1]) {
+		t.Fatalf("placeholder stored as %v, want NaN", chart["zero_gamma"][1])
 	}
 }
 
