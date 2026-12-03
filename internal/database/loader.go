@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"market-terminal/internal/config"
+	"market-terminal/internal/utils"
 )
 
 // DataLoader handles loading data from SQLite databases
@@ -80,7 +81,11 @@ func (dl *DataLoader) SetSettings(settings *config.Settings) {
 //
 // Does NOT use query cache (chart data changes frequently)
 // If since is non-nil, rows with timestamp >= since are returned so an update of the last point is visible.
-func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, since *float64) (map[string]ChartSeries, error) {
+//
+// Rows whose timestamp falls outside the 09:30-16:00 ET session for date are
+// excluded and counted. A folder can hold another session's bars, and drawing
+// them under this date would chart a different day.
+func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, since *float64) (map[string]ChartSeries, int, error) {
 	dateStr := date.Format("2006-01-02")
 	incStr := "full"
 	if since != nil {
@@ -94,11 +99,11 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	fileInfo, err := os.Stat(dbPath)
 	if os.IsNotExist(err) {
 		dl.logf("loader", "LoadChartData: Database file does not exist for %s: %s", ticker, dbPath)
-		return emptyChartSeries(), nil
+		return emptyChartSeries(), 0, nil
 	}
 	if err != nil {
 		dl.logf("error", "LoadChartData: Error checking file existence for %s: %v", ticker, err)
-		return nil, fmt.Errorf("failed to check file existence: %w", err)
+		return nil, 0, fmt.Errorf("failed to check file existence: %w", err)
 	}
 	dl.logf("loader", "LoadChartData: Database file exists for %s: %s (size: %d bytes)", ticker, dbPath, fileInfo.Size())
 	dl.migrateFile(dbPath)
@@ -107,7 +112,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	db, err := dl.pool.GetConnection(dbPath, true) // Read-only
 	if err != nil {
 		dl.logf("error", "LoadChartData: Failed to get connection for %s: %v", ticker, err)
-		return nil, fmt.Errorf("failed to get connection: %w", err)
+		return nil, 0, fmt.Errorf("failed to get connection: %w", err)
 	}
 	dl.logf("loader", "LoadChartData: Got database connection for %s", ticker)
 
@@ -137,7 +142,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	if err != nil {
 		dl.logf("error", "LoadChartData: Failed to get existing columns for %s: %v", ticker, err)
 		dl.pool.Discard(dbPath)
-		return nil, fmt.Errorf("failed to get existing columns: %w", err)
+		return nil, 0, fmt.Errorf("failed to get existing columns: %w", err)
 	}
 
 	// Filter to only include columns that exist
@@ -153,7 +158,20 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	// If no columns exist (or only timestamp), return empty data
 	if len(existingRequiredColumns) == 0 || (len(existingRequiredColumns) == 1 && existingRequiredColumns[0] == "timestamp") {
 		dl.logf("loader", "LoadChartData: No required columns exist in table for %s, returning empty data", ticker)
-		return emptyChartSeries(), nil
+		return emptyChartSeries(), 0, nil
+	}
+
+	// Rows outside the 09:30-16:00 ET session belong to another session, not
+	// this folder. Count them so the caller can say so, and exclude them.
+	openAt, closeAt := sessionBounds(date)
+	outOfSession, err := countOutOfSession(db, openAt, closeAt)
+	if err != nil {
+		dl.pool.Discard(dbPath)
+		dl.logf("error", "LoadChartData: Failed to count out-of-session rows for %s: %v", ticker, err)
+		return nil, 0, fmt.Errorf("failed to count out-of-session rows: %w", err)
+	}
+	if outOfSession > 0 {
+		dl.logf("loader", "LoadChartData: %s on %s has %d out-of-session row(s), excluded", ticker, dateStr, outOfSession)
 	}
 
 	// Build SELECT statement with only existing required columns
@@ -161,18 +179,22 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	selectCols := strings.Join(existingRequiredColumns, ", ")
 	var rows *sql.Rows
 	if since != nil {
-		query := fmt.Sprintf("SELECT %s FROM ticker_data WHERE timestamp >= ? ORDER BY timestamp ASC LIMIT %d", selectCols, maxRows)
-		dl.logf("loader", "LoadChartData: Executing incremental query for %s: timestamp >= %v", ticker, *since)
-		rows, err = db.Query(query, *since)
+		lower := openAt
+		if *since > lower {
+			lower = *since
+		}
+		query := fmt.Sprintf("SELECT %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC LIMIT %d", selectCols, maxRows)
+		dl.logf("loader", "LoadChartData: Executing incremental query for %s: timestamp >= %v", ticker, lower)
+		rows, err = db.Query(query, lower, closeAt)
 	} else {
 		// The cap keeps the newest rows, then the chart still receives them oldest-first.
 		// A plain ASC limit charts the start of a long session.
 		query := fmt.Sprintf(
-			"SELECT %s FROM (SELECT %s FROM ticker_data ORDER BY timestamp DESC LIMIT %d) ORDER BY timestamp ASC",
+			"SELECT %s FROM (SELECT %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT %d) ORDER BY timestamp ASC",
 			selectCols, selectCols, maxRows,
 		)
 		dl.logf("loader", "LoadChartData: Executing query for %s: %s", ticker, query)
-		rows, err = db.Query(query)
+		rows, err = db.Query(query, openAt, closeAt)
 	}
 	if err != nil {
 		dl.pool.Discard(dbPath)
@@ -185,10 +207,10 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 			tableRows.Close()
 			if !hasTable {
 				dl.logf("error", "LoadChartData: Table 'ticker_data' does not exist in database for %s", ticker)
-				return nil, fmt.Errorf("table 'ticker_data' does not exist: %w", err)
+				return nil, 0, fmt.Errorf("table 'ticker_data' does not exist: %w", err)
 			}
 		}
-		return nil, fmt.Errorf("failed to query: %w", err)
+		return nil, 0, fmt.Errorf("failed to query: %w", err)
 	}
 	defer rows.Close()
 	dl.logf("loader", "LoadChartData: Query executed successfully for %s, scanning rows...", ticker)
@@ -219,7 +241,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 		if err := rows.Scan(valuePtrs...); err != nil {
 			rows.Close()
 			dl.pool.Discard(dbPath)
-			return nil, fmt.Errorf("failed to scan row: %w", err)
+			return nil, 0, fmt.Errorf("failed to scan row: %w", err)
 		}
 		for i, col := range existingRequiredColumns {
 			if holders[i].Valid && !math.IsNaN(holders[i].Float64) && !math.IsInf(holders[i].Float64, 0) {
@@ -233,7 +255,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 
 	if err := rows.Err(); err != nil {
 		dl.logf("error", "LoadChartData: Error iterating rows for %s: %v", ticker, err)
-		return nil, fmt.Errorf("error iterating rows: %w", err)
+		return nil, 0, fmt.Errorf("error iterating rows: %w", err)
 	}
 
 	if rowCount == 0 {
@@ -249,7 +271,25 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	}
 
 	dl.logf("loader", "LoadChartData: [END] Returning data for %s with %d timestamps", ticker, len(result["timestamp"]))
-	return result, nil
+	return result, outOfSession, nil
+}
+
+// sessionBounds returns the 09:30-16:00 ET window (13:00 on an early close) for
+// date as unix seconds. Rows stamped outside it belong to another session.
+func sessionBounds(date time.Time) (float64, float64) {
+	openAt, closeAt := utils.MarketOpenCloseTimes(date)
+	return float64(openAt.Unix()), float64(closeAt.Unix())
+}
+
+// countOutOfSession counts rows whose timestamp falls before the open or after
+// the close. A folder can hold another session's bars; this is how many.
+func countOutOfSession(db *sql.DB, openAt, closeAt float64) (int, error) {
+	var n int
+	err := db.QueryRow(
+		"SELECT count(*) FROM ticker_data WHERE timestamp < ? OR timestamp > ?",
+		openAt, closeAt,
+	).Scan(&n)
+	return n, err
 }
 
 // LoadBarsMissingMajorLevels returns the timestamps whose major call or put
@@ -392,14 +432,23 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		return emptyData, nil
 	}
 
+	// A row outside the session belongs to another date, not this folder. It is
+	// not this session's latest value, so count it and leave it out.
+	openAt, closeAt := sessionBounds(date)
+	outOfSession, err := countOutOfSession(db, openAt, closeAt)
+	if err != nil {
+		dl.pool.Discard(dbPath)
+		return nil, fmt.Errorf("failed to count out-of-session rows: %w", err)
+	}
+
 	// Build SELECT statement with only existing required columns, ordered by timestamp DESC, limit 1
-	// This gets the latest row efficiently
+	// This gets the latest in-session row efficiently
 	selectCols := strings.Join(existingRequiredColumns, ", ")
-	query := fmt.Sprintf("SELECT %s FROM ticker_data ORDER BY timestamp DESC LIMIT 1", selectCols)
+	query := fmt.Sprintf("SELECT %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 1", selectCols)
 	dl.logf("loader", "LoadTickerData: Executing query for %s: %s", ticker, query)
 
 	// Query only the latest row
-	rows, err := db.Query(query)
+	rows, err := db.Query(query, openAt, closeAt)
 	if err != nil {
 		dl.pool.Discard(dbPath)
 		dl.logf("error", "LoadTickerData: Query failed for %s: %v", ticker, err)
@@ -500,6 +549,11 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		default:
 			dl.logf("error", "LoadTickerData: Error querying for last known %s for %s: %v", fieldName, ticker, err)
 		}
+	}
+
+	result["out_of_session"] = outOfSession
+	if outOfSession > 0 {
+		dl.logf("loader", "LoadTickerData: %s on %s has %d out-of-session row(s), excluded", ticker, dateStr, outOfSession)
 	}
 
 	dl.logf("loader", "LoadTickerData: Successfully loaded latest row for %s on %s (skipped profiles_blob)", ticker, dateStr)
