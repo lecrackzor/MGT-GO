@@ -1,855 +1,651 @@
-# MGT-GO Master Design and Review — `market-terminal.exe`
+# MGT-GO master design review — 2026-12-03
 
-| | |
-|---|---|
-| Document | `docs/MASTER_DESIGN_2026-12-03.md` |
-| Branch | `design/master-mgt-20261203` (not pushed) |
-| Commit under review | `9851011` ("refactor: split the app package out of the repo root") |
-| Reviewed tree | worktree of `lecrackzor/MGT-GO`; data read at `C:\Users\dethrad\Desktop\dev\mgt-data` (read-only) |
-| Date | 2026-12-03 |
-| Toolchain | `go1.27.4 windows/amd64`, `CGO_ENABLED=0`, no `gcc` on this machine |
-| Evidence tags | **VERIFIED** = seen in code or output; **INFERRED** = follows from code/data but not directly executed; **UNMEASURED** = no evidence, with the check that would settle it |
+Scope: `market-terminal` at commit `9851011` (branch `design/master-mgt-opus-20261203`), the data folder `C:\Users\dethrad\Desktop\dev\mgt-data` (59 GB), `C:\Users\dethrad\Desktop\dev\_tools`, and the app's own session logs in `go-revamp\bin\logs`. This is a review only. No code was changed. All data was read through copies or through SQLite `immutable=1` URIs, so nothing in `mgt-data` was written.
 
-This is a design review, not a change request. No product code was modified. One temporary measurement
-test was written under `internal/database/`, run, and deleted; `git status` is clean apart from the
-untracked `.commandcode/` session directory. Raw command output is in Appendix A.
+Evidence tags:
+- **VERIFIED**: a file:line, a command with its output, or a number measured during this review.
+- **INFERRED**: follows from verified facts, but was not observed directly.
+- **UNMEASURED**: not known. The check that would settle it is given.
+
+Where a document and the code disagree, the code wins, and the document is named.
 
 ---
 
 ## 1. One-page verdict
 
-**What it is.** MGT-GO is not a terminal that consumes a vendor file format. It is a *collector and
-replay front-end for the Gexbot HTTP API*, written in Go with a Wails/WebView2 UI. It polls snapshot
-endpoints (Classic/State chain GEX, and State/Orderflow greeks), stores one SQLite file per ticker per
-session (`<TICKER>.db`) plus a sibling `<TICKER>.profiles.db` for option ladders, recovers missed
-sessions from the `/hist` and `/hist/eod` routes, and redraws them later without the API. "MGT" is only
-the repository name (`lecrackzor/MGT-GO`, see `.reasonix/rules/market-terminal.md:5`); there is **no MGT
-surface, calculation, or derived metric anywhere in the tree** (`grep -i mgt` finds only the repo name,
-a size-format string in `cmd/trimprofiles/main.go:174`, and the editor rule files). There is no futures
-contract-roll or basis model either (§2.5). `mgt-data` is this app's **output**, not an input: 58.30 GiB
-in 272 session folders from 2025-10-31 to 2026-12-03.
+**What it is.** A Windows desktop app (Go + Wails v3 + WebView2) that polls the Gexbot REST API once a second per ticker, up to 14 endpoints per ticker. It stores the vendor's numbers in one SQLite file per ticker per day: chart scalars in `T.db` and option-profile ladders as gzip'd delta chains in `T.profiles.db`. It also backfills gaps from Gexbot's intraday and end-of-day archives and from a NinjaTrader "majors" feed, then draws all of it.
 
-**What actually works.** The core is in better shape than the changelog prose suggests, and the parts
-that are right are right for the right reasons.
+**It derives nothing.** There is no gamma, GEX or greek arithmetic anywhere in the Go code (VERIFIED: `grep -rniE "math\.(Exp|Sqrt|Log)|norm.?cdf|implied" --include=*.go` returns nothing). Every level the user reads (zero gamma, major levels, ladders) is Gexbot's number, passed through. The app does three things to those numbers, and each can change what the user sees: it merges several endpoints into one row, it forward-fills, and it averages. "Correct" for this tool therefore means: the number on screen is the number the vendor published for that moment, labelled with its real age.
 
-- Builds and tests clean: `go build ./...` exit 0, `go vet ./...` exit 0, `go test ./...` all eight
-  packages `ok` (VERIFIED, Appendix A.1).
-- Writes are idempotent and additive: live rows upsert on `timestamp`; recovery inserts with
-  `ON CONFLICT DO NOTHING` (`internal/database/backfill_writer.go:174`); major-level fills never insert
-  and never overwrite a known value (`internal/database/major_levels.go:26`, `:84-95`). A recovery pass cannot
-  rewrite a live ladder chain — recovered ladders go to a separate table
-  (`internal/database/profile_fill.go:15`).
-- Timezone handling is correct in the places that decide paths and sessions: `time.LoadLocation`
-  with `_ "time/tzdata"` (`main.go:13`), session bounds built in `America/New_York`
-  (`internal/utils/market_hours.go:43`), DST-safe because they use `time.Date` in ET, and an explicit
-  2026–2028 NYSE closure/early-close table (`internal/utils/market_hours.go:196`).
-- Scalar ownership is explicit: a shared column (spot, zero_gamma, major levels) has a ranked owner
-  list so State's zeros cannot overwrite Classic (`internal/api/scalar_rank.go:11`). This is the single
-  most important correctness mechanism in the collector and it is applied on both the live and
-  recovery paths (`internal/coordinator/data_collection.go:350`, `internal/backfill/manager.go:827`).
-- Reads are fast: a full 15,774-row session loads in **39–41 ms**, +3.7 MB heap (VERIFIED, §3).
+**What works (VERIFIED).** It builds in 7.9 s and `go vet` is clean. All 8 test packages pass: 109 test functions, `internal/database` 67.6 % coverage, `internal/coordinator` 68.9 %. On recent days it collects at 1 Hz with no gaps longer than 2 s (SPX 2026-12-02: 23,374 rows, max gap 2.0 s). Recovery never overwrites a live row (`ON CONFLICT DO NOTHING`, `internal/database/backfill_writer.go:174`). Reads are fast: a full-day chart load takes 72–76 ms, the incremental poll 0.36 ms, and writes cost 4–5 ms per ticker-second.
 
-**The single binding constraint.** Storage growth from archive recovery, not read speed. Because every
-enabled ticker is recovered from the archive as a **full ladder per endpoint per 5 s**, a 59-ticker
-session is ~3.7–4.2 GB (VERIFIED: nine sessions from 2026-11-20 to 2026-12-02 hold 30.2 of the 59.7 GB
-in the archive, §3.3). With `data_retention_days: 0` and `eod_max_ladder_mb: 0` in the live config
-(0 means "unlimited" in `internal/config/settings.go:570-571`), the tool grows about **4 GB per trading
-session, ~1 TB per year**. The second constraint is API budget: at 6 live tickers the app made
-**3,528 requests/minute — 1.37 M in one 6.5-hour session, projected 211,680/hour** (VERIFIED from the
-app's own log, §3.4). That is the number that decides whether this can be used live.
+**The single binding constraint is not speed. The app has no notion of whether a value is valid or how old it is.** It stores whatever the vendor returns as truth: placeholder zeros, a stale pre-open snapshot, a fallback endpoint's value. Then each display layer applies its own undocumented repair. The chart forward-fills zeros with the last non-zero value. The main window shows the 0, or the last non-NULL value of any age. The profile pane takes each layer's newest ladder with no age limit. The same moment can therefore show three different "zero gamma" values, and the plausible-looking one is the wrong one.
 
-**Can the numbers be trusted?** Partly. The storage and merge mechanics are sound. But the read path
-trusts the file too much, and the archive does not validate what it downloaded. Concretely: **three day
-folders contain rows from a different session** (one holds two sessions six days apart), so a chart for
-that date draws another day's bars (VERIFIED, §2.4); the main window substitutes a **last-known value
-for a missing latest value** without saying so (`internal/database/loader.go:463`); and a recovery pass
-**settles a ticker-day even when it recovered zero rows** (`internal/backfill/manager.go:782`), so a
-silent parse failure is indistinguishable from a completed download. Those are the three places where a
-plausible number can be wrong without an error. Fix those and the tool becomes trustworthy for replay;
-until then it is trustworthy only for days you have visually checked.
+**Can the numbers be trusted?** Not without checking them against the vendor's own display. Five verified ways a wrong number reaches the screen without any error:
 
-**The three changes that most improve it.**
+1. **The vendor's "no flip point" zero is stored as a level.** 14,231 RTH rows on 44 of 173 SPX days have `zero_gamma = 0`. On 2026-11-18 it is 0 for the whole first 30 minutes (1,243/1,243 rows). The chart covers it with a stale level; the main window shows 0. (§2.3-A)
+2. **A stale pre-open snapshot lands in the previous session.** The first poll at 09:30 gets a 07:59 ET vendor snapshot, which is filed into yesterday's file with zeros. This happened on 15 SPX days and was seen live on 2026-12-03. (§2.3-B)
+3. **Per-endpoint timestamps are thrown away.** A stale ladder or scalar from one endpoint is stamped with the newest timestamp of the others. (§2.3-C)
+4. **A failed owner endpoint lets a lower-ranked one write the column.** For example, `state_zero` can write `zero_gamma`, and its own code comment says it "often reports them as 0 (or as the 1 DTE level)". (§2.3-D)
+5. **The "average" level line is a 300-sample average, not a 5-minute one.** Its real window was 5.0 min on one measured day and about 8.4 min on another. (§2.3-H)
 
-1. **Validate every read against the session it claims to be** and publish the result. A day file must
-   be checked for rows outside 09:30–16:00 ET, non-monotonic/duplicate timestamps, and rows whose date
-   differs from the folder; the chart header should show the check, not hide it. This one change turns
-   the three cross-date folders and 78 out-of-session days from invisible corruption into a visible,
-   bounded condition (MGT-001, MGT-003).
-2. **Make recovery prove success before it settles the ledger.** Require a non-empty recovered set and a
-   matching archive date; stream the archive instead of buffering 512 MB; write fills in one
-   transaction (MGT-006…MGT-010). This removes the silent-empty-day class and roughly halves the
-   recovery wall time (measured 2,730 → 3,767 rows/s, §3.2).
-3. **Put a real ceiling on collection cost — disk and requests.** Non-zero default ladder cap, a
-   retention/disk watermark, and a rate gate that binds even when the API sends no `X-RateLimit-*`
-   headers (MGT-011…MGT-016). Without this, the tool's growth is not the market's growth, it is the
-   app's.
+**Is it fast enough to use live?** Yes, for chart and main window (VERIFIED, §3). The live costs that matter are API volume, storage and replay:
+- ~1,680 requests/min (~100k/hour) for just 2 tickers (VERIFIED, log of 2026-12-03).
+- 3.7–4.2 GB of disk per day (VERIFIED), about 1 TB/year with the default retention of 0 (INFERRED).
+- Profile replay on live-chain days: 30 ms per step for 2 layers, 243–306 ms for all 14 (VERIFIED). That cannot keep up with the 64× replay setting (16 ms per step).
 
-Everything else in this document is detail behind those three.
+**The three changes that most improve it:**
+1. **An ingest validation gate (§8 chunk A).**
+   - Level fields equal to 0 become NULL ("undefined", drawn as a gap).
+   - A sample whose vendor timestamp is outside the current session, or older than a maximum age, is rejected and counted.
+   - A sample with no timestamp is never stamped with `time.Now()`.
+   - A column is written only by its owning endpoint.
+2. **Provenance and age on every displayed number (§8 chunk C).**
+   - Store each endpoint's own vendor timestamp and a per-endpoint "last seen" record, even when the ladder did not change.
+   - Store each row's source (live, intraday or EOD).
+   - Show the age of each number and grey out stale ones, instead of falling back silently.
+3. **A read-only audit tool plus golden-day regression tests on real recorded days (§8 chunk E).** These make every claim above re-checkable, and stop the current test suite from pinning vendor placeholders as real values (`internal/database/pipeline_test.go:387`).
+
+**Escalations (owner only, §7):**
+- The NinjaTrader majors feed is called with a spoofed `User-Agent: NinjaTrader 8` and plugin header. This is an account and terms-of-service risk.
+- The API request budget (~100k/hour for 2 tickers) against an unknown plan quota.
+- Storage of about 1 TB/year with retention 0.
+- Any in-place rewrite of the 59 GB history.
+- Whether futures should be collected outside the cash session. The app is RTH-only today.
 
 ---
 
 ## 2. Correctness
 
-### 2.1 The data path, end to end
+### 2.0 Build, tests, tooling — what was run
 
-Every handoff below was read in the code; the "validated / assumed" column is the point of the section.
-
-| Stage | Code | What is validated | What is assumed |
+| Check | Command | Result | Tag |
 |---|---|---|---|
-| HTTP fetch | `internal/api/client.go:134` `FetchEndpoint` | status codes, 3 retries with jittered backoff, `Retry-After` cap, JSON decodes | that `timestamp` is seconds or milliseconds (`unixSeconds`, `data_collection.go:460`); that `200` means a complete body |
-| Decode | `internal/api/client.go:309` `decodeResponse` | scalars decode; arrays/objects kept as `json.RawMessage` | that a scalar is a JSON number, not a string |
-| Merge endpoints | `internal/coordinator/data_collection.go:376` `aggregateResults` | per-field owner rank (`scalar_rank.go`); newest endpoint timestamp wins | that a newer endpoint timestamp means the payloads belong together |
-| Choose write date | `internal/database/writer.go:194` `GetMarketDateForDate(timestampET)` | rolls at 08:30 ET, weekends/closures back to last trading day | that the API timestamp is the bar's session time |
-| Chart row insert | `internal/database/writer.go:500` `writeChartRows` | column set built from the sample; `ON CONFLICT(timestamp) DO UPDATE` | that two samples with the same second are the same bar |
-| Ladder write | `internal/database/writer.go:629` `flushProfiles` | delta-chained, keyframe every 40, trimmed to drawn fields | that the strike list is stable between samples (`sameStrikeSeq`) |
-| Recovery scalars | `internal/database/backfill_writer.go:61` | `ON CONFLICT DO NOTHING` (live wins) | that `sessionBounds(date)` covers every sample the archive carries |
-| Recovery ladders | `internal/database/profile_fill.go:96` | normalized + gzipped full ladder; `DO NOTHING` | same, and that the day is not already settled |
-| Ledger | `internal/backfill/state.go:79` | atomic rename, pruned to 45 sessions | that one successful request settles the day |
-| Read chart | `internal/database/loader.go:83` | explicit column list, NaN for NULL | **that the rows in the file belong to the requested date** |
-| Read profile | `internal/database/loader.go:633` | delta replay, keyframe search, widening to 20k rows | that a full ladder exists in range |
-| Serve | `main.go:273` `/api/chart-data/`, `main.go:249` `/api/profile/` | ticker in the known list | that a 200 with an empty array is "no data", not "load failed" |
+| Toolchain | `go version` | `go1.27.4 windows/amd64` (go.mod says `go 1.25`) | VERIFIED |
+| Build | `go build ./...` | ok, 7.9 s wall | VERIFIED |
+| Release build | `go build -ldflags="-H=windowsgui" -o …/mt.exe .` | ok, 1.8 s warm, 29,541,888 bytes | VERIFIED |
+| Vet | `go vet ./...` | no output (clean) | VERIFIED |
+| Format | `gofmt -l .` | 82 files listed. Cause: `core.autocrlf=true` and no `.gitattributes`, so Windows checkouts are CRLF. The CI on Linux is unaffected. | VERIFIED |
+| Tests | `go test ./...` | all 8 packages `ok`; `internal/database` 26.7 s | VERIFIED |
+| Coverage | `go test -cover ./...` | api 65.6 %, app 5.6 %, backfill 54.7 %, config 38.2 %, coordinator 68.9 %, database 67.6 %, scheduler 33.4 %, utils 49.4 %; `main`, `cmd/*`, `archiverun`, `charts`, `platform` 0 % | VERIFIED |
+| Race | `go test -race ./internal/...` | `-race requires cgo` locally; CI runs it on Linux (`.github/workflows/test.yml`) | VERIFIED |
+| Taskfile | `task` | not installed. `windows:build` = `go-winres make` + the build above. `go-winres make` was not run because it writes `rsrc_windows_*.syso` into the tree. | VERIFIED |
+| Frontend tests | — | none. `frontend/js/chart/*.js` is 8,289 lines and `frontend/main.js` 1,549 lines, with zero tests | VERIFIED |
+| Test count | `grep -rhoE "^func Test" --include=*_test.go` | 109 | VERIFIED |
 
-The chain is coherent. The failures are at the boundaries: the write date, the archive date, and the
-read validation.
+README contradiction (VERIFIED). README says "`internal/app/bindings_test.go` fails if the committed bindings no longer match the Go methods". The file does not exist, and `git log --all --name-status | grep bindings_test` finds nothing. So the bindings-drift guard the README promises has never existed.
 
-### 2.2 Timezone and session boundaries
+### 2.1 What the data on disk looks like (sampled, VERIFIED)
 
-**Correct.** `MARKET_TIMEZONE` is loaded once and embedded via `time/tzdata`, so Windows machines
-without an IANA database still resolve `America/New_York` (`main.go:13`,
-`internal/utils/market_hours.go:15-25`). Session bounds are built with `time.Date` in that location
-(`market_hours.go:43`), which is DST-correct. Early closes are 13:00 ET
-(`market_hours.go:46-50`). The session rolls at 08:30 ET, one hour before the open
-(`market_hours.go:159`), matching the documented expiry/OI refresh window (`internal/api/README.md:158`).
+- **Layout.** 273 folders `Tickers MM.DD.YYYY` from `10.31.2025` to `12.03.2026`, plus a `Tickers/` folder holding the recovery ledger `eod-state.json` (178 KB, 10 dates, 517 records, all `source: eod`). That is 2,776 chart `.db` files and 619 `.profiles.db` files. Profile files exist from `10.19.2026` onward. `10.31.2025` holds legacy CSV `.txt` files (`Timestamp,Price,Zero,PosGamma,…`).
+- **Day size.** 2025-11 to 2026-10 folders hold 6–16 tickers and mostly no profile files. From 10.14.2026 they are 300–420 MB/day; from late November, 118 files and **3,694–4,179 MB per day** (`du -sm`, 11.30, 12.01, 12.02). Profiles dominate: SPX 12.02 is 2.5 MB of chart rows against 183 MB of ladders.
+- **Chart schema.** `ticker_data(timestamp REAL PRIMARY KEY, <one REAL column per vendor scalar>) WITHOUT ROWID`. Columns are added on demand, so their order differs between files. There is no column recording the row's source or the vendor timestamp of each endpoint.
+- **Profile schema.** `endpoint_profile(timestamp, endpoint, payload BLOB)` is the live delta chain. `endpoint_profile_fill(...)` holds recovered snapshots. SPX 12.02 has only the fill table (4,679 rows per endpoint). ES_SPX 12.02 has both (3,248 live plus 1,622 fill per endpoint).
+- **Coverage varies by day and by source.**
 
-**The 08:30 rollover is effectively dead for writes.** Live polling is gated on `IsMarketOpen`
-(09:30–16:00) with `allowAfterHours := false` hard-coded (`internal/app/app.go:184`,
-`internal/scheduler/per_ticker_scheduler.go:131`), so no row is written between 08:30 and 09:30 by the
-live path. The rollover only matters for which date "Today" resolves to. That is consistent, but it
-means a row written at 08:00 belongs to *yesterday* by `GetMarketDateForDate` while the API may have
-stamped it at 08:00 — see the stray-row evidence in §2.4.
+  | Day | Ticker | Rows/hour | Max gap | Source |
+  |---|---|---|---|---|
+  | 12.02 | SPX | 3,596 | 2 s | full 1 Hz |
+  | 12.01 | SPX | ~2,150 | 2–3 s | every row archive-recovered: ledger `scalars: 14155` = all 14,155 rows |
+  | 12.01 | SPY | ~3,360 | — | — |
 
-**2025 is not in the calendar.** `nyseFullClosures` starts at `2026-01-01`
-(`market_hours.go:196-230`). Any 2025 date is treated as a session. The archive proves it:
-`Tickers 12.25.2025` exists (0 files — Christmas, a full NYSE closure) and `Tickers 11.27.2025` exists
-with 26 orphaned `-shm/-wal` files (Thanksgiving). The 2026 fold-up days (§2.4) likewise exist. So the
-README statement "weekends and holidays are treated as closed, so no session folder is created"
-(README.md:135) is contradicted by the data on disk for every year before 2026.
+- **SPX history.** 173 day files, 1,461,094 rows. The whole history scans in 9.3 s.
 
-**The folder/ledger layout is odd but harmless.** `DataRoot("Tickers")` resolves to the configured
-directory; day folders are `<root> MM.DD.YYYY` and the ledger is `<root>\eod-state.json`
-(`internal/backfill/manager.go:816`). With `data_directory: C:\...\mgt-data\Tickers`, the ledger lands
-in `mgt-data\Tickers\eod-state.json` — inside a directory that shares the day-folder prefix but holds
-no day data (`Tickers` itself). It is "next to the day folders" only in a loose sense; moving the data
-folder does move it, which is the property the code cares about.
+### 2.2 The data path, handoff by handoff
 
-### 2.3 Read paths that must not write (and one that does)
+| # | Handoff | Code | What is validated | What is assumed |
+|---|---|---|---|---|
+| 1 | Scheduler → fetch | `internal/scheduler/per_ticker_scheduler.go:247-345` | Polls only while `utils.IsMarketOpen()` (09:30–16:00 ET cash session) unless `allowAfterHours`. Skips while rate limited. Never stacks two fetches for one ticker. | The cash session is the only session that matters, including for ES_SPX and NQ_NDX. |
+| 2 | HTTP → map | `internal/api/client.go:139-330` | Status codes: 401/403 → `SubscriptionError`; 429 → `RateLimitError`; 5xx, transport errors and invalid JSON are retried ×3 with backoff. JSON must parse. | Field names, types and meanings. No range check, no sentinel check, no schema check. Arrays and objects are kept raw. |
+| 3 | Endpoints → one ticker row | `internal/coordinator/data_collection.go:376-442` | Scalar ownership by rank (`internal/api/scalar_rank.go`). Nulls do not erase. | The row timestamp is the **newest** `timestamp` across endpoints (`:396-435`). Each endpoint's own `timestamp` is dropped (`:406`). |
+| 4 | Row → timestamp | `data_collection.go:489-502` | ms vs s normalisation (`> 1e10`). | No vendor timestamp → `time.Now()` (`:501`). |
+| 5 | Row → day file | `internal/database/writer.go:187-198` | The day is computed from the vendor timestamp with `GetMarketDateForDate` (8:30 ET rollover, weekends and closures roll back). | Any timestamp is legitimate. There is no check that it falls inside the session it is filed into. |
+| 6 | Scalars → SQLite | `writer.go:500-619`, `upsertSQL` `:918-950` | Dedup within 100 ms (`:1053-1089`). Column names sanitised. Upsert updates only the columns present. | Numeric zeros are real (`splitCollectedFields` `:870-905`; pinned by `pipeline_test.go:20,387`). |
+| 7 | Ladders → SQLite | `writer.go:629-792`, `profile_store.go:161-245` | Ladders stored every `ProfileSampleSeconds` (default 5). Full keyframe every 40. A delta is used only if the strike sequence is identical. Identical samples are **not stored** (`skip`). | The ladder timestamp is the merged row timestamp from step 3, not the endpoint's own. "No new row" is taken to mean "unchanged", but it can also mean "not collected". |
+| 8 | Recovery → SQLite | `internal/backfill/*`, `backfill_writer.go:174`, `profile_fill.go:113` | `INSERT … ON CONFLICT DO NOTHING`. A ledger stops repeat requests. | Recovered rows look the same as live rows. Nothing records their source. |
+| 9 | Majors feed → SQLite | `internal/app/app_data.go:250-279`, `app_majors_store.go:39-60` | A sample is used only if it is at most 300 s older than the bar. Only empty cells are filled. | If one side is missing, the other is written as **0** (`app_majors_store.go:51,54`). Because only empty cells are ever filled, that 0 is permanent. |
+| 10 | SQLite → chart | `database/loader.go:83-254`, `app_data.go:68-149` | Keeps the newest 30,000 rows (`app_data.go:85`, `loader.go:169-173`). NaN/Inf → NaN. | — |
+| 11 | Chart JS | `frontend/js/chart/chart-main.js:974-988, 1005-1033, 1488-1499` | — | `forwardFillZeros` replaces 0 with the last non-zero. Leading zeros stay 0. Level lines are drawn with `movingAverage(…, 300)`, counted in **samples**. |
+| 12 | SQLite → main window | `loader.go:323-507` | Latest row. | A NULL falls back to the last non-NULL value of **any age** (`:478-505`). A stored 0 is shown as 0 (`:481` comment). |
+| 13 | SQLite → profile pane | `loader.go:633-822, 953-1002`, `profile_store.go:251-288` | Spot and zero gamma for the pane must lie within 10 s of the ladder (`:986-990`). | Each layer uses its own newest row ≤ `at`, with no age limit. Lookback dots use the nearest row ≤ `t − offset`, with no age limit. |
 
-`LoadChartData` and `LoadTickerData` open read-only (`internal/database/loader.go:107`, `:353`), but
-`LoadProfile` calls `prepareProfileStore(path)`, which opens the file **for writing** and runs
-`CREATE TABLE IF NOT EXISTS` (`internal/database/profile_store.go:132-150`). It is memoized in a
-process-global `sync.Map`, so it happens once per file per process — but it is still a read request
-mutating the archive. Measured on a recovered-only day (only `endpoint_profile_fill` present):
-tables before = 1, after one `LoadProfile` = 2 (VERIFIED, Appendix A.3). On a 59-ticker evening this
-means the chart window can restructure files it is only supposed to display, and it fails on a
-read-only volume (the copy is opened `mode=ro` later, but the `CREATE` needs a writable handle).
+### 2.3 Places a wrong number is produced without an error
 
-Also on the read path: `migrateFile` opens the chart file with `sql.Open` (write-capable) and drops
-two indexes on first access (`loader.go:580`). It is idempotent, but a "browse only" session is not
-read-only.
+**A. Vendor placeholder zero stored and displayed as a level.**
+- **Data (VERIFIED).**
+  - SPX: 14,231 rows inside 09:30–16:00 ET on 44 of 173 days have `zero_gamma = 0`. ES_SPX: 18,106 such rows on 70 of 259 days (whole-file scan).
+  - On 2026-11-18 SPX, `zero_gamma` is 0 for all 1,243 rows of 09:30–09:59 and 328 rows of 10:xx, while `sum_gex_vol` is negative (−309 to −393).
+  - The first row at 09:30:02 carries `zero_gamma = 0` on every recent day checked: SPX 12.01 and 12.02 (exactly one such row each), ES_SPX 12.01, 12.02 and 12.03. On ES_SPX 12.02 and 12.03 that row also has `major_pos_vol = 0`.
+- **Interpretation (INFERRED).** 0 is Gexbot's "no zero-gamma crossing / not computed yet" placeholder, not a price. This is UNVERIFIED against vendor documentation. Check: Gexbot API docs, or the vendor UI at 2026-11-18 09:35 ET.
+- **Code (VERIFIED).** The three views disagree:
+  - The writer keeps zeros (`writer.go:870-903`).
+  - The chart forward-fills zeros with the last non-zero level (`chart-main.js:974-988`, applied at `:1042,1488`). After a mid-day placeholder run the chart therefore shows an old level as current. A leading run with no earlier value stays at 0 and pulls the price scale to 0.
+  - The main window shows 0 (`loader.go:481-484`).
+  - The profile pane receives `ZeroGamma = 0` (`loader.go:997-1000`).
+  - The comment at `loader.go:481-482` says the main window "shows it the same way the chart does". **That comment is false**; the code wins.
+- **Majors.** `app_majors_store.go:50-55` writes 0 for a missing call or put side. Fills only target NULL cells, so that 0 is never replaced.
 
-### 2.4 Where a wrong number is produced without an error
+**B. A stale pre-open snapshot is filed into the previous session.**
+- **Data (VERIFIED).**
+  - 15 SPX day files (2026-04-02 through 2026-11-19) end with one row stamped ~07:59 ET of the *next* calendar day. ES_SPX 12.01 and 12.02 do the same.
+  - The ES_SPX 12.02 file contains a row `2026-12-03 07:59:34 ET, spot 7411.96, zero_gamma 0.0`, and live ladders at the same timestamp. That file's mtime is `Dec 3 08:31` local CST = 09:31 ET.
+  - The 2026-12-03 session log shows the market opened at 08:30 CST (09:30 ET), and nothing was collected before that.
+  - The next rows in the 12.03 file are 09:30:02 (`zero_gamma 0.0`), 09:30:03 (7315.7), 09:30:04 (7405.7), 09:30:05 (7355.7).
+- **Mechanism (INFERRED, strongly).** The first poll after open receives the vendor's last pre-open snapshot (vendor timestamp 07:59 ET). `GetMarketDateForDate` (`internal/utils/market_hours.go:168-176`) puts anything before 08:30 into the previous day, so `writer.go:194` files it there. That day's chart and replay then get a point 16 hours after the close.
+- **Then the opening seconds swing by about 90 points.** These may be real vendor output, but nothing marks them as warm-up.
 
-Ranked by whether the user can see it is wrong.
+**C. Per-endpoint staleness is invisible (VERIFIED code, impact UNMEASURED).**
+- `aggregateResults` keeps only the newest timestamp per ticker (`data_collection.go:396-401, 431-435`) and skips each endpoint's `timestamp` (`:406`).
+- Ladders are then written at that merged timestamp (`writer.go:740-775`).
+- If `gamma_zero` returns a snapshot that is 2 minutes old while `classic_zero` is fresh, the 2-minute-old ladder is stored and served as current.
+- Check: log each endpoint's vendor timestamp alongside the merged one for one session, and histogram `merged − endpoint`.
 
-**(1) A day folder can contain another session's bars.** The reader never checks that a row's
-timestamp falls inside the folder's session; `LoadChartData` selects `timestamp, spot, …` with no date
-predicate at all (`internal/database/loader.go:161-175`). Measured across 259 `ES_SPX.db` files: two
-folders contain rows from more than one ET date —
+**D. A fallback endpoint writes a column when its owner fails (VERIFIED code).**
+- `keepChartScalar` (`data_collection.go:350-369`) lets the best-ranked endpoint *present in this poll* win.
+- If `classic_zero` errored (`fetchErrors`, `:288-292`), then `state_zero` (rank 3) writes `zero_gamma`, `major_pos_vol` and the others.
+- The table's own comment (`internal/api/scalar_rank.go:3-8`) says State "often reports them as 0 (or as the 1 DTE level)". A 1-DTE level would then be stored as 0-DTE zero gamma, at 1 Hz, with no error.
+- Frequency is UNMEASURED. Check: count polls where `classic_zero` failed and `state_zero` succeeded, from a debug log with the `api` category on.
 
-- `Tickers 01.08.2026`: 5,334 rows at 2026-01-02 09:30 and 4,158 rows at 2026-01-08 09:30 (VERIFIED).
-- `Tickers 01.23.2026`: 19,146 rows on 2026-01-23 and 4,318 rows on 2026-01-26 (VERIFIED).
-- `Tickers 12.05.2025`: rows from 2025-12-04 and 2025-12-05 (VERIFIED).
+**E. A missing vendor timestamp becomes "now" (VERIFIED code).** `data_collection.go:491-502`. How often the vendor omits it is UNMEASURED. Check: count with a log line.
 
-Cause is not proven from this tree (the app's logs for those dates are not present), so this is
-INFERRED as a date-attribution bug rather than corruption on disk. What is certain is the consequence:
-opening `01-23` charts a 16:30 UTC tail from Monday into Friday's view, and every derived read (last
-row, session profile) inherits it. The check that settles the cause: re-run a collection for a Monday
-with `enable_debug: true` and confirm `WriteDataEntry` logs the same `entryDate` for both sessions.
+**F. The main window shows the last known value with no age limit (VERIFIED code).** `loader.go:478-505` queries the last non-NULL value in the day file whenever the newest row has NULL, whatever its age. Combined with B, before 08:30 ET the main window shows yesterday's file, whose newest row is the 07:59 placeholder.
 
-**(2) The main window shows a stale value under a current timestamp.** If the newest row has a NULL
-`spot` (or `zero_gamma` / major volume), `LoadTickerData` runs a second query for the **last non-null
-value anywhere in the file** and returns it in the same slot as the current row
-(`internal/database/loader.go:463-500`). The UI pairs that value with the newest row's timestamp. A
-spot from 09:31 can therefore be displayed as the 15:59 price with no marker. This is the classic
-"plausible when wrong" failure in a market tool, and it is 15 lines to fix: return the value with its
-own timestamp, or return nothing.
+**G. A profile snapshot mixes ages (VERIFIED code).**
+- `loadProfileFile` (`loader.go:748-801`) takes each layer's newest row ≤ `at` with no age bound, and reports the snapshot `Timestamp` as the newest of them.
+- Because unchanged samples are not stored (`profile_store.go:171-173, 236-238`), the reader cannot tell "unchanged since 10:02" from "collection of this layer stopped at 10:02".
+- Lookback dots (`profileWithPriors`, `loader.go:824-866`) take the nearest row ≤ `t−60…t−1800`, also unbounded. After a gap, the "5-minute-ago" dot can be an hour old.
 
-**(3) Recovery settles a day it did not recover.** `recoverTickerEOD` calls `store.set(...)` after
-`writeRecovered` with no check that anything was written and no requirement that the archive date
-header was present (`internal/backfill/manager.go:782`). If every sample is filtered out (timestamps
-outside `sessionBounds`, or a payload shape whose `timestamp` key is absent, which
-`decodeHistorySample` silently skips at `internal/api/history.go:244`), the report is 0 scalars / 0
-ladders and the ledger still records `Source: "eod", ArchiveDate: <date>`. The next pass skips the
-day forever (`manager.go:692`). A silent parse failure is recorded as a completed download. There is a
-test-visible path: `archiveDate == ""` (no `Content-Disposition`) also skips the date check entirely
-because the mismatch block is guarded on `archiveDate != ""` (`manager.go:754`).
+**H. The "average" level line has a variable window (VERIFIED code and data).** `movingAverage(filled, 300, …)` (`chart-main.js:1043,1499`) counts samples, not seconds. Measured density:
 
-**(4) Zero is used as the "missing" sentinel for major levels.** `major_call_gamma` and
-`major_put_gamma` are treated as empty when `NULL **or** 0` (`internal/database/major_levels.go:84,92`;
-`loader.go:289`). A genuine 0 level (no long/short gamma) is therefore indistinguishable from a missing
-one: it is re-requested on every sweep, rewritten with 0 at
-`internal/app/app_majors_store.go:61` (`isLevelValue` excludes 0), and the day can never reach the
-"complete" ledger state — it settles as "partial" (`manager.go:535`). The numbers drawn are fine; the
-bookkeeping lies, and the feed is asked again for data it already answered. Measured coverage is
-otherwise good: 12-02 and 11-24 have non-zero call and put gamma on 23,373/23,375 and
-15,933/15,935 rows respectively (VERIFIED), so the Ninja fill does work.
+| Day / source | Rows per hour | Real window |
+|---|---|---|
+| SPX 12.02 | 3,596 | 300 samples ≈ 5.0 min |
+| SPX 12.01 (archive) | ~2,150 | ≈ 8.4 min |
+| Non-chart tickers | lower poll rate | wider still |
 
-**(5) A day with no recoverable keyframe fails the whole profile read.** `profileAtLive` scans back
-for a non-delta row, widening 42 → 168 → … → 20,000 rows (`profile_store.go:266-290`). A chain longer
-than that returns an error, and `LoadProfile` propagates it, so the window shows nothing rather than a
-partial ladder. The 2026-11-03 log shows this exact failure twice: "profile gamma_zero is missing its
-full ladder", "profile classic_zero is missing its full ladder" (VERIFIED, `_tools` log). The widening
-loop was added after that date (the regression test at `profile_store_test.go:572` names it), so this
-specific instance is likely historical; the unbounded-chain failure mode remains.
+The same label therefore means different things on different days.
 
-**(6) Out-of-session rows exist and are drawn.** 78 of 259 `ES_SPX.db` files contain rows outside
-09:30–16:00 ET. In almost all of them it is exactly one row at 07:59:xx–08:00:xx ET — e.g.
-`2026-11-24` has one row at 07:59:49 on 11-25; `2026-10-20` has one at 08:00:04 on 10-21. Two files
-have ~4,000 (the cross-date files above). A single point 16 hours after the close stretches the chart's
-time axis and compresses the session into a band. Current code disables after-hours polling, so these
-are likely legacy rows from an earlier build (INFERRED); the reader does not reject them (VERIFIED).
+**I. Holiday calendar ends after 2028 and misses 2025 (VERIFIED).**
+- `market_hours.go:194-236` lists 2026–2028 only. Spot-checked against the NYSE rules: all 2026–2028 dates are correct (Good Friday 2026-04-03, 2027-03-26, 2028-04-14; observed Juneteenth 2027-06-18; and so on).
+- `Tickers 11.27.2025` and `Tickers 12.25.2025` exist (Thanksgiving and Christmas 2025) and hold only orphan `-shm`/`-wal` files. From 2029 every holiday is silently treated as a session, with no warning.
+- README ("weekends and holidays are treated as closed") holds only for 2026–2028.
 
-### 2.5 Futures semantics: the docs claim a feature that does not exist
+**J. Reads create day folders, and the date list offers them (VERIFIED code).**
+- `DBPath` calls `os.MkdirAll` (`internal/database/paths.go:129`), and the loader uses it (`loader.go:1071`). Opening any date creates `Tickers MM.DD.YYYY`.
+- `GetAvailableDates` (`internal/app/app_market.go`) lists every folder that parses as a date, so empty dates are offered.
 
-`internal/api/README.md:217` says the chart "has a manual multiplier/offset" and therefore does not use
-`GET /futures/conversion`. There is **no multiplier, offset, basis, or conversion code in the
-frontend or backend** — `grep -i 'multiplier|basis|additive|future_contract'` finds only that README
-line. The two futures symbols (`ES_SPX`, `NQ_NDX`, `internal/config/tickers.go:10`) are stored and
-plotted as returned. So either the API already returns ES-adjusted levels for `ES_SPX` (plausible, and
-the data would be correct), or ES spot is being drawn against SPX-derived strikes with an unmodelled
-basis of tens of index points (plausible, and every level is shifted). The code cannot tell you which.
-This is the largest *semantic* unknown in the product, and it is exactly what the brief's "contract
-rolls" concern points at. There is no roll logic, no front-contract identity, and no stored basis.
+**K. A bad date silently becomes today (VERIFIED code).** `app_data.go:73-81` and `GetProfile`: if parsing fails, the current market date is used and the data is returned as if it answered the request.
 
-The check that settles it: on one session, compare `ES_SPX.db.spot` against `SPX.db.spot` at the same
-`timestamp`. If they differ by the ES/SPX basis, the levels need conversion; if they are equal, the
-API has done it. (Neither `SPX.db` nor a second instrument was copied for this review; both exist in
-every multi-ticker day folder.)
+**L. Legacy damage already on disk, found by the scan (VERIFIED; cause UNVERIFIED, older builds).**
 
-### 2.6 Concurrency
+| Folder | Damage |
+|---|---|
+| `Tickers 01.23.2026` (a Friday) | 512 rows dated Monday 2026-01-26 09:30–11:29 ET |
+| `Tickers 01.08.2026` | 4,386 rows outside 09:30–16:00 |
+| `Tickers 06.23.2026` | 10,473 rows (10:49–13:5x ET) where every column except `timestamp` is NULL: a 2.5-hour hole that looks like data |
+| 38,412 SPX rows on 10 days | `major_call_gamma IS NULL` (2026-11-20: 6,705) |
 
-The pool is deliberately conservative: one underlying connection per file
-(`internal/database/connection.go:135`), `_txlock=immediate`, `busy_timeout=10000`, WAL, and separate
-reader/writer pools (`connection.go:117-135`). The changelog's account of a lost-ladder bug caused by a
-deferred read-then-write upgrade is credible and the fix is the right one. The writer serialises flushes
-per ticker with `tickerFlushLock` (`writer.go:365`) and requeues on panic or partial date failure
-(`writer.go:451`), which is more care than most collectors take.
+Nothing in the app or in `_tools` detects any of this. `_tools/strip_flat_profiles.py` only clears legacy blobs.
 
-**UNMEASURED:** `go test -race ./...` cannot run on this machine — `go: -race requires cgo;
-enable cgo by setting CGO_ENABLED=1`, and `gcc` is not on PATH (VERIFIED). CI runs it on Ubuntu
-(`.github/workflows/test.yml:27`), so the claim is only as good as CI. The check to settle it: run
-`CGO_ENABLED=1 go test -race ./...` on a machine with gcc, or rely on the CI result for the exact
-commit.
+**M. Futures: contract basis and rolls are not recorded (VERIFIED data, risk INFERRED).**
+- `ES_SPX` spot minus `SPX` spot at the same timestamp is +10.87 on average on 12.02 (min 8.99, max 12.99) and +10.30 on 12.01. `zero_gamma` differs by the same 10.87, so ES_SPX levels are SPX levels shifted by the basis, and that shift is computed by the vendor.
+- No column records the contract or the basis. A quarterly roll (ES Dec-2026 roll is around 2026-12-10/11) steps the basis by tens of points, and the stored series has no marker for it.
+- It could not be measured across the September 2026 roll: the Aug–Oct 2026 folders hold ES_SPX but no SPX.
+- Overnight futures sessions are never collected, because polling is gated on the cash session (`per_ticker_scheduler.go:257,281,325`).
 
-Two structural concurrency risks remain, by inspection (INFERRED):
+**N. A broken delta chain makes a layer disappear silently (VERIFIED code).** `profileAtLive` widens its search up to 20,000 rows (`profile_store.go:273-288`). If no keyframe is found it returns `nil` with no error, and the layer is simply absent.
 
-- `startMajorLevelsSync` loops over every live ticker **sequentially** inside a 1-minute ticker, each
-  call doing a whole-session HTTP fetch with a 30 s client timeout
-  (`internal/app/app_majors_store.go:124`, `client.go:50`). With many live tickers this loop cannot
-  finish inside a minute; the ticker drops ticks rather than queueing, so the cadence silently
-  degrades.
-- `stateStore.set` unlocks before `save()`, and `save()` re-locks and marshals the whole map
-  (`internal/backfill/state.go:75-105`). Two concurrent setters can interleave their writes; the
-  atomic rename prevents a torn file but not a lost update. EOD runs 2 workers, so this is reachable.
+**O. Write failures surface only in a log (VERIFIED code).**
+- `ProcessCompletedTickerData` writes from a fire-and-forget goroutine and only logs errors (`data_collection.go:525-529`). Flushes are asynchronous too (`writer.go:260-266`).
+- A full disk or a locked file shows up as a gap in the chart and an "error" line in a log file the user does not watch.
+
+### 2.4 Concurrency between reader and UI
+
+- Readers use a separate read-only (`mode=ro`) connection. Writers use `_txlock=immediate` with `busy_timeout(10000)` (`internal/database/connection.go:115-124`). WAL is used throughout.
+- Per-ticker flushes are serialised (`writer.go:365-372`), and `profileMu` is held for the whole profile transaction (`:708-709`). That serialises ladder writes across **all** tickers, which is correct but caps throughput (§3).
+- The pool's `maxSize` is "stored and not enforced" (`connection.go:31`). With 59 tickers × 2 files plus readers, the open-handle count is UNMEASURED. Check: `handle.exe -p market-terminal` during a session.
+- No races were found by reading the code. `go test -race` cannot run on this machine (no cgo); CI runs it. Status: UNMEASURED locally.
+
+### 2.5 Documents contradicted by the code
+
+| Document | Claim | Code |
+|---|---|---|
+| README | `internal/app/bindings_test.go` guards binding drift | the file never existed (`git log --all`) |
+| README | weekends **and holidays** are closed | only 2026–2028 (`market_hours.go:194-236`) |
+| `loader.go:481-482` comment | the main window shows a 0 "the same way the chart does" | the chart forward-fills zeros (`chart-main.js:974`) |
+| `app_majors_store.go:18` comment | "pre-created columns stay zero" | the columns are NULL until filled (SPX 11.20: 6,705 NULL) |
+| Task brief | the app "derives GEX/MGT/profile surfaces" | no derivation exists; all values come from the vendor |
+| `chart-main.js:1471` | `'net', // Net gamma (computed)` | never populated (`net: []` at `:1262`) |
 
 ---
 
 ## 3. Performance (measured)
 
-All numbers below are from this machine against a **copy** of the 2026-10-20 `ES_SPX` session
-(`ES_SPX.db` 2.31 MB, `ES_SPX.profiles.db` 113 MB, 15,774 chart rows, 58,685 ladder rows, 14
-endpoints). The measurement harness was a temporary `internal/database` test that called the real
-`DataLoader`/`DataWriter`; it was deleted after the run. The archive itself was not modified.
+Machine: the owner's Windows 11 desktop. Method: a test harness was placed in a scratch copy of the repo (`git archive HEAD`). It read copies of `Tickers 12.02.2026/{SPX,ES_SPX}{.db,.profiles.db}` and wrote to a temp dir. The harness code is in Appendix A, so it can be re-run (MGT-022).
 
-### 3.1 Read cost
+### 3.1 Read path (VERIFIED)
 
-| Operation | Rows / payload | Wall | Allocs/op | Notes |
-|---|---|---|---|---|
-| `LoadChartData(maxRows=30000)` | 15,774 rows | **39–41 ms** | 173,742 | +3.6–3.7 MB heap; single query |
-| `LoadTickerData` (latest row) | 1 row | **0.24 ms** | — | main-window poll path |
-| `LoadProfile`, 1 endpoint | ~5 KB served | **18–21 ms** | — | |
-| `LoadProfile`, 14 endpoints | 68,897 B served | **247–337 ms** | **2,533,024** | this is the weak spot |
+| Operation | SPX 12.02 (fill-only profiles) | ES_SPX 12.02 (live delta chain) |
+|---|---|---|
+| `LoadChartData` full day, 23.4k rows, 13 columns | 72–74 ms, +3.2 MB heap | 69–76 ms, +3.2 MB heap |
+| `LoadChartData` incremental (`since`), the 1.5 s chart poll | 0.36 ms | 0.38 ms |
+| `LoadTickerData` (main window, newest row) | 0.4–0.5 ms | < 1 ms |
+| `LoadProfile` newest, all 14 layers | 53 ms | 119–122 ms |
+| Replay step, 2 layers (`classic_zero`, `gamma_zero`) | avg 3.2 ms, worst 5.2 ms | **avg 30 ms, worst 130–157 ms** |
+| Replay step, all 14 layers | avg 32 ms, worst 44–51 ms | **avg 243–306 ms, worst 474–864 ms** |
 
-The profile read is ~18 ms and ~180k allocations **per endpoint**, almost all of it rebuilding
-lookback priors: for a trimmed (format v2) ladder, `profileWithPriors` issues one `profileAt` query per
-lookback — 5 for Classic, 3 for Greek — and each of those scans and gunzips up to 42 delta rows
-(`internal/database/loader.go:824-860`, `profile_store.go:266`). So one 14-endpoint snapshot is
-roughly 1 + (3…5 × 42) gunzips × 14 endpoints. The chart polls this every 1.5 s
-(`frontend/js/chart/chart-main.js:2102`), so a single chart with the docked profile spends **~17 % of
-one core and ~1.7 M allocations per second** sustaining a 69 KB payload. At two or three charts this
-is visible GC pressure. INFERRED from code + the measured linear scaling (1 ep ≈ 19 ms, 14 ep ≈ 252 ms).
+What this means:
+- The chart and main window are not a bottleneck.
+- Replay on live-chain days is. The player steps every `max(16, 1000/speed)` ms (`frontend/js/chart/profile.js:1383`), so 64× needs ≤ 16 ms per step. Each step decompresses up to 42 chain rows per layer and repeats that for 3–5 lookback dots.
+- Whether frontend steps overlap or queue is UNMEASURED. Check: log the step duration in `playStep` at 64× on ES_SPX 12.02.
 
-**Verdict on read speed:** fast enough for live for charts and the main table; the profile viewer is the
-one place that is not comfortably fast, and it is fixable without changing storage (cache the
-reconstructed ladder keyed by `(file, endpoint, timestamp)`, or store priors instead of rebuilding).
+### 3.2 Write path (VERIFIED)
 
-### 3.2 Recovery write cost
+120 one-second samples per ticker. Each sample carried 14 real ES_SPX ladders, 59 KB of JSON per sample.
 
-`WriteFillLadders` (5,600 full ladders, 4.33 MB gzipped) measured at **1.89–2.05 s → 2,730–2,958
-rows/s**. The same inserts in a single transaction measured **1.49 s → 3,767 rows/s**, a **1.38×**
-improvement (VERIFIED). The remaining cost is `normalizeProfile` + gzip, not fsync, so the win is real
-but not dramatic — I am not going to claim 10×.
+| Ladder cadence | Tickers | Wall time | Per ticker-second | Allocated | On disk |
+|---|---|---|---|---|---|
+| 5 s (default) | 1 | 0.61 s | 5.1 ms | 651 MB | 1.1 MB |
+| 5 s | 8 | 4.35 s | 4.5 ms | 4.7 GB | 8.8 MB cumulative |
+| 5 s | 30 | 13.96 s | 3.9 ms | 15.0 GB | 33.2 MB cumulative |
+| 1 s | 30 | 30.2 s | 8.4 ms | 57.1 GB | 112 MB cumulative |
 
-Extrapolated to one recovered ticker-day (14 endpoints × ~4,700 samples ≈ 66k rows, as the 217 MB
-`SPY.profiles.db` from 2026-11-24 actually holds: 64,764 fill rows), that is **~22 s of CPU per
-ticker-day** just to write. For 59 tickers the write phase alone is **~22 minutes per session**,
-serialised behind the download (INFERRED from the measured rate; the pass uses 2 download workers but
-each ticker's writes are sequential).
+At the default cadence, 59 tickers at 1 Hz would need about 59 × 4 ms ≈ 0.24 s of every second, serialised under `profileMu` (INFERRED). That fits today, but it does not scale linearly beyond about 200 ticker-Hz. Allocation churn is about 4–5 MB per ticker-second, dominated by a new `gzip.Writer` per ladder (`writer.go:967-981`). GC pressure and RSS of the live process are UNMEASURED; check with `Get-Process market-terminal | select WS,PM` hourly through a session.
 
-### 3.3 Storage cost and growth
+### 3.3 Long history (VERIFIED, plus INFERRED projection)
 
-- Archive total: **58.30 GiB**, 9,997 files, 272 day folders, 2025-10-31 → 2026-12-03 (VERIFIED).
-- Per-session size: min 0 MB, median **9.1 MB**, max **4,223.6 MB** (2026-11-24) (VERIFIED).
-- Concentration: the **9 sessions from 2026-11-20 onward hold 30,194 MB = 50.6 %** of the archive
-  (VERIFIED). Before 2026-11-17 a session was typically 8–460 MB.
-- The growth is entirely `.profiles.db`: on 2026-11-24 the 60 `.db` chart files total ~150 MB while
-  the profile files total ~4.0 GB. `ES_SPX.profiles.db` alone is 259 MB for 59,508 rows (910 B/row);
-  `SPY.profiles.db` is 217 MB for 64,764 rows (3.3 KB/row) and contains **only**
-  `endpoint_profile_fill` — a recovered-only day (VERIFIED).
+- Today's footprint is 59 GB over 273 folders. Current full days are 3.7–4.2 GB (118 files). At 252 sessions a year that is **about 1 TB/year** (INFERRED), and the default `DataRetentionDays: 0` keeps everything (`internal/config/settings.go:571`).
+- There is no cross-day query. Every view reads one day file, so a long history costs disk, not latency. `GetAvailableDates` is one `ReadDir`.
+- A full-history scan in Python with SQLite, 173 SPX days and 1.46 M rows, took 9.3 s. Any future multi-day feature (term-structure of levels, for example) is feasible without a new store (INFERRED).
+- `LoadChartData` keeps the newest 30,000 rows (`app_data.go:85`). A 1 Hz RTH day is 23,400, so this is safe. Collecting futures overnight at 1 Hz (about 82,800 rows) would silently cut the start of the session (INFERRED).
 
-Why: live ladders are stored as trimmed **deltas** (`profile_store.go:161`), while recovered ladders
-are stored as **full ladders** every 5 s (`profile_fill.go:128`). The same data that costs 40–100 MB as
-a live chain costs 217–259 MB as a recovered fill table — a 3–5× penalty, and there is no compaction
-after recovery (the only compactor is the offline `cmd/trimprofiles`, which the owner must run by
-hand).
+### 3.4 API volume (VERIFIED from `bin/logs/2026-12-03_08-25-00.log`)
 
-With `data_retention_days: 0` (verified in the live config at
-`C:\Users\dethrad\AppData\Roaming\market-terminal\config.yaml`) and `eod_max_ladder_mb: 0` (**unlimited**,
-because 0 means no cap at `profile_fill.go:132`), a 59-ticker evening is ~4 GB and nothing ever removes
-it. That is the binding constraint in §1.
-
-### 3.4 Request cost
-
-From the app's own log `_tools/go-worktree-logs/2026-11-02_08-29-00.log` (VERIFIED):
-
-```
-2026/11/02 08:29:00 [SCHEDULER-START] Enabled tickers list: [VIX NQ_NDX IWM SPY ES_SPX QQQ]
-2026/11/02 08:32:00 [API-USAGE] 6426 requests this session (0.1h) | 3528 in last minute | projected 211680/hour
-2026/11/04 12:58:01 [API-USAGE] 3693738 requests this session (52.5h) | 3608 in last minute | projected 216480/hour
-```
-
-3,528 requests/minute is **58.8 req/s** for **six** tickers. The same log's 2026-10-30 companion shows
-1,373,274 requests in a 6.5-hour session. There are **no 429 responses** in either log (the "429" grep
-hits are digits inside request counts). That means the app was allowed to do this — and it did.
-
-The mechanism is in `CalculateInterval`: an open chart pins its ticker to 1.0 s
-(`internal/scheduler/scheduler.go:61`), the poll then fans out to every planned endpoint
-(14–15 with Classic+State), and the only brake is `GetMinimumInterval`, which returns 0 until a
-`X-RateLimit-Limit` header has been seen (`internal/scheduler/rate_limiter.go:155-200`,
-`scheduler.go:95`). If the API omits those headers, an open chart polls **all endpoints once per
-second, forever**. INFERRED alternative: the limit *was* learned and the observed 58.8/s is exactly
-the advertised budget — which is worse, because it means six tickers consume the entire `api_default`
-pool and nothing is left for recovery. Either reading is a defect; the check that distinguishes them is
-one line: log `BucketSnapshot(endpoint)` once a minute in `usageLogger`.
-
-The current configuration is different and calmer — 2 live tickers (`ES_SPX`, `NQ_NDX`) and 57
-`archive_only` tickers out of 59 collection-enabled (VERIFIED from `config.yaml`). So today the live
-rate is low and the pressure has moved to the nightly archive pass and to disk.
-
-### 3.5 Large-history behaviour
-
-The reader never loads more than one ticker-day: `LoadChartData` is per file, capped at 30,000 rows
-(`internal/app/app_data.go:85`), which is just above a 1 s session (23,400) and below a 4 GB
-recovered day's chart rows (23,375 on 12-02). Two cliffs on a large history:
-
-- **`ReadEODArchive` buffers the entire ZIP in RAM**, up to `maxArchiveBytes = 512 MB`
-  (`internal/api/history.go:114`), and `RunEOD` runs **2 workers** (`manager.go:637`). Worst case is
-  ~1 GB peak RSS plus the decompressed entry; a legitimately larger archive is rejected outright
-  ("archive is larger than 512 MB") and the ticker is never recovered.
-- **`FetchIntradayHistory` accumulates every sample of an 8-hour range into one slice**
-  (`history.go:35-78`) before returning. A full day for one category is ~23,400 decoded maps; this is
-  a per-request spike, not a leak, but it is unbounded by anything except the 8 h cap.
-
-Neither is observable in the archive today (all recovered sessions completed), so both are INFERRED.
-The check: measure peak RSS of `market-terminal.exe --archive-run` on a 59-ticker evening.
+- 2 enabled tickers (ES_SPX, NQ_NDX) on Classic and State:
+  - `08:31 … 1670 in last minute | projected 100200/hour`
+  - `12:14 … 372347 requests this session (3.8h)`
+- That is 14 endpoints × 1 Hz × 2 tickers, plus the majors and backfill calls.
+- The archive pass at 08:25 the next morning wrote 1,333,791 major-level cells into 59 ticker files of the previous day.
+- Whether this is within the Gexbot plan is UNMEASURED. Check: the plan's documented quota, or the `X-RateLimit-*` headers already captured in `client.go:286-296`.
 
 ---
 
 ## 4. Defects and gaps, ranked by whether they corrupt a number the user reads
 
-Sizes: **S** ≤ half a day, **M** 1–2 days, **L** > 2 days. "Prove it" is the acceptance test.
+Size key: S ≤ 1 day, M 2–4 days, L > 1 week.
 
-### D-01 — Day folders can contain another session's bars (corrupts what is drawn) — **M**
-- What: no session predicate on read; three folders hold two ET dates each (01-08, 01-23, 12-05-2025).
-- Where: `internal/database/loader.go:161-175`; root cause in date attribution
-  `internal/database/writer.go:194`.
-- Fixed means: `LoadChartData`/`LoadTickerData` exclude (and count) rows outside the requested
-  session; the chart header shows an "out-of-session: N" chip; the writer rejects a sample whose ET
-  date differs from the target file and logs both.
-- Prove it: a unit test with a synthetic DB containing 09:30 and 16:30+1h rows must return only the
-  former; re-running against `Tickers 01.23.2026` must return 19,146 rows, not 23,464.
-- Note: the count of affected folders and the 07:59 stray rows (§2.4) are measured; the *cause* is not.
-
-### D-02 — Main window substitutes a stale value for a missing one (corrupts a displayed number) — **S**
-- Where: `internal/database/loader.go:463-500` ("last known non-null value").
-- Fixed means: return the field's own timestamp alongside the value, or return NULL and let the UI show
-  "—"; never pair a value from another row with the latest row's timestamp.
-- Prove it: seed the latest row with `spot=NULL` and an earlier row with `spot=5000`; `GetTickerData`
-  must report either `spot=null` or `spot=5000 @ earlier_ts`, never `spot=5000 @ latest_ts`.
-
-### D-03 — Recovery settles a day it did not recover (silent data loss) — **S**
-- Where: `internal/backfill/manager.go:782` (unconditional `store.set`), guard at `:757` skips the
-  date check when the header is missing; skip-on-no-timestamp at `internal/api/history.go:244`.
-- Fixed means: settle only when `report.Scalars+report.Ladders > 0` **and** `archiveDate == dateStr`;
-  otherwise leave the day open with a reason and retry. Also treat a missing `Content-Disposition` as
-  an error, not an unknown.
-- Prove it: feed `TestRunEOD*` an archive whose samples all have unparsable timestamps; assert the
-  ledger has no record and the next pass retries.
-
-### D-04 — 2025 session calendar absent (creates phantom sessions) — **S**
-- Where: `internal/utils/market_hours.go:196` (map starts 2026-01-01).
-- Evidence: `Tickers 12.25.2025` (Christmas) and `Tickers 11.27.2025` (Thanksgiving) exist; the latter
-  has 416 KB of orphaned WAL/SHM files (VERIFIED).
-- Fixed means: a generated, tested calendar covering at least 2020–2030, with a unit test for every
-  closure and early close used by the app.
-- Prove it: `SessionSkipsOpen(2025-12-25)` is true; `MarketDataDir` for that date resolves to 12-24.
-
-### D-05 — Futures basis / contract roll is unmodelled, and the docs say otherwise — **L**
-- Where: `internal/config/tickers.go:10`; no conversion code; contradicting claim at
-  `internal/api/README.md:217`.
-- Fixed means: decide and document whether `ES_SPX`/`NQ_NDX` payloads are already basis-adjusted. If
-  not, add a per-instrument multiplier/offset (the unused `/futures/conversion` route provides
-  `future_contract`, `multiplier`, `additive`) and store the front contract + basis with each session.
-- Prove it: a recorded test that a known ES print maps to the same level a human gets from the vendor
-  tool, to within one tick.
-
-### D-06 — `0` used as the "missing" sentinel for major levels (bookkeeping lies; repeat requests) — **M**
-- Where: `internal/database/major_levels.go:84,92`; `loader.go:289`; `app_majors_store.go:61`
-  (`isLevelValue` treats 0 as absent); settlement at `manager.go:535`.
-- Fixed means: `NULL` means unknown, `0` means zero; only `NULL` is refilled; a genuine 0 settles.
-- Prove it: a DB row with `major_call_gamma=0` must not appear in `LoadBarsMissingMajorLevels`, and a
-  fill must not rewrite it.
-
-### D-07 — A ladder chain with no keyframe in 20k rows fails the whole profile read — **M**
-- Where: `internal/database/profile_store.go:266-290`; error propagates to HTTP 500
-  (`main.go:259`). Observed in the 2026-11-03 log twice (VERIFIED, historical).
-- Fixed means: return the newest resolvable prefix with a `truncated` flag instead of erroring; the UI
-  shows the ladder with a gap marker.
-- Prove it: a synthetic chain of 25,000 deltas with no keyframe must return a snapshot, not an error.
-
-### D-08 — Reading a recovered-only day writes to it — **S**
-- Where: `internal/database/profile_store.go:132-150`, called from `LoadProfile` via `loadProfileFile`.
-- Measured: tables 1 → 2 after one read (Appendix A.3). Fails on a read-only volume.
-- Fixed means: ensure tables only on the writer; the reader tolerates a missing table (it already
-  handles "no such table" in `profileAtLiveWindow`).
-
-### D-09 — Unbounded storage growth from full-ladder recovery — **L**
-- Where: `internal/database/profile_fill.go:96-150`; settings defaults `internal/config/settings.go:570`.
-- Measured: 217–259 MB per recovered ticker-day vs 40–100 MB live; ~4 GB per 59-ticker session.
-- Fixed means: store recovered ladders as deltas/keyframes exactly like live (reuse `encodeProfile`),
-  or run `TrimProfileFile` automatically after a recovery pass; enforce a non-zero default cap and a
-  disk watermark.
-- Prove it: re-encode one existing recovered file with `trimprofiles` and record the ratio; target
-  ≤ 1.2× the live bytes/row.
-
-### D-10 — Collection rate is unbounded when the API advertises no limit — **M**
-- Where: `internal/scheduler/scheduler.go:61,95`; `rate_limiter.go:155-200`.
-- Measured: 3,528 req/min, 211,680/hour at 6 live tickers (VERIFIED from log).
-- Fixed means: a hard default ceiling (requests/minute per account) applied when no header is seen;
-  an open chart may raise *its* cadence, not the whole fan-out; log the effective limit and interval.
-- Prove it: with no headers, `CalculateInterval` must never return below `60/assumedLimit × endpoints`
-  for the ticker count; a load test must show ≤ assumedLimit/min.
-
-### D-11 — The headless archive run re-downloads an unpublished archive every 5 minutes — **M**
-- Where: `internal/archiverun/run.go:70-95` retries until 19:00; `ReadEODArchive` downloads the body
-  before the date is known (`internal/api/history.go:105-120`). Live config has
-  `archive_task_time: "15:15"`, two hours before the report exists.
-- Fixed means: read `Content-Disposition` from the response headers and abort before `io.ReadAll` when
-  the archive is for an older session; schedule the task at/after 17:00 ET.
-- Prove it: with a stub server that sets a past date, the run must make one request per ticker, not 20+.
-
-### D-12 — `GetVersion()` disagrees with the release tag — **S**
-- Where: `internal/app/app.go:499` returns `"1.2.2"`; latest tag is `v1.3.0` (VERIFIED).
-- Fixed means: inject the version at build time (`-ldflags -X`) or read it from `winres.json`; one
-  source of truth.
-- Prove it: `market-terminal.exe --version` (or the About/UI) equals `git describe --tags`.
-
-### D-13 — `gofmt` fails on a Windows clone (repo hygiene, not code) — **S**
-- Evidence: `gofmt -l .` lists essentially every `.go` file; `gofmt -d` shows a whole-file line-ending
-  rewrite; `git config core.autocrlf = true`, no `.gitattributes` (VERIFIED). CI on Ubuntu/go 1.25
-  passes. So the CHANGELOG's "gofmt is now clean" is true in CI and false in a local clone.
-- Fixed means: add `.gitattributes` (`*.go text eol=lf`) and renormalize; then `gofmt -l .` is a
-  meaningful local check.
-- Prove it: a fresh `git clone` on Windows gives an empty `gofmt -l .`.
-
-### Minor / documentation-only
-- README.md:135 "no session folder is created" on holidays — contradicted for ≤2025 (D-04) and by the
-  orphan `-shm/-wal` folders for 2026 closures (a read created them; `DBPath` calls `os.MkdirAll`
-  unconditionally at `internal/database/paths.go:129`).
-- `internal/api/README.md:217` futures-conversion claim (D-05).
-- README "a small ledger next to the day folders" — it is in `<root>\eod-state.json`, inside a
-  prefix-named directory that holds no data (§2.2).
-- `main.go:132` logs every `/api/market-date` request; the frontend polls this on a timer, so a
-  debug-level toggle should gate it.
+| # | Defect | Where | What fixed means | How to prove it | Size |
+|---|---|---|---|---|---|
+| D1 | Vendor 0 stored and shown as a level. The chart forward-fills a stale level, the main window shows 0, and majors write 0 for a missing side | `writer.go:870-903`; `loader.go:481-505, 997-1000`; `chart-main.js:974-988`; `app_majors_store.go:50-55`; `pipeline_test.go:20,387` | Level fields (`zero_gamma`, `major_*`, `major_call_gamma`, `major_put_gamma`) equal to 0 are stored as NULL and drawn as gaps. Old files are masked at read time. No view forward-fills | Golden test on the 2026-11-18 SPX fixture: no `zero_gamma` point in 09:30–09:59, and main window, chart and profile agree. The audit tool reports 0 placeholder rows for new days | M |
+| D2 | Stale pre-open snapshot filed into the previous session | `writer.go:187-198`; `data_collection.go:489-502` | A sample whose vendor timestamp is outside `[open−60s, close+60s]` of the current market date, or more than `MaxSampleAge` (default 120 s) older than its fetch time, is rejected and counted | Fixture with a 07:59 snapshot fetched at 09:30 is rejected. Audit shows 0 rows outside the session for new days | S |
+| D3 | Per-endpoint timestamps discarded, so stale ladders and scalars look fresh | `data_collection.go:396-435`; `writer.go:740-775` | Each endpoint's vendor timestamp is kept. Ladder rows use their own timestamp. A per-endpoint `last_seen` row is updated even when the ladder is unchanged | Unit test: two endpoints with timestamps 120 s apart produce two different stored timestamps. The profile snapshot reports per-layer age | M |
+| D4 | A non-owner endpoint writes a column when the owner fails | `data_collection.go:350-369`; `scalar_rank.go` | Each field accepts only the endpoints of the same DTE and the same model as its rank-0 owner. If the owner is absent, the field is NULL for that row | Test: `classic_zero` fails and `state_zero` returns `zero_gamma: 0` → the stored value is NULL | S |
+| D5 | No vendor timestamp → `time.Now()` | `data_collection.go:491-502` | The sample is dropped and counted as `no_timestamp` | Unit test | S |
+| D6 | Main window shows the last non-NULL value of any age, with no age shown | `loader.go:478-505`; `frontend/main.js` row render | Each field returns `(value, ts)`. The UI shows age and greys values older than 3 × the poll interval. Before 08:30 ET it shows "closed", not yesterday's placeholder | Test: a NULL newest row with the last value 10 min old → the binding returns age 600 s. Visual check in the main window | M |
+| D7 | Profile layers mix ages; lookback dots unbounded | `loader.go:748-866`; `profile_store.go:161-245` | Needs D3. The snapshot carries per-layer age. Layers older than `2×ProfileSampleSeconds + poll` are flagged stale. Lookback rows more than `offset/2` away from target are not drawn | Fixture with a 1-hour gap: the 5-min dot is absent, not an hour old | M |
+| D8 | "Average" level line is 300 samples, not 300 s | `chart-main.js:1005-1033, 1043, 1499` | The window is time-based (300 s) | Node test: series at 0.5 Hz and 1 Hz give the same average at the same timestamps | S |
+| D9 | Holiday calendar only 2026–2028 | `market_hours.go:194-236` | Rule-based NYSE calendar (fixed dates, observed-weekend rules, Easter-derived Good Friday, early closes) for 2025–2035, plus a startup warning beyond its range | Table test against the published 2025–2028 lists. 2025-11-27 and 2025-12-25 count as closed | S |
+| D10 | Futures basis and rolls not recorded; RTH only | data; `per_ticker_scheduler.go:257-325` | Store `basis = ES_SPX.spot − SPX.spot` when both are collected (or the vendor's contract field, if the API has one: UNVERIFIED). Mark roll days. Label the window "RTH only" | Audit shows basis per day. A roll day is flagged | M |
+| D11 | Write errors are log-only; writes fire-and-forget | `data_collection.go:525-529`; `writer.go:260-266` | One bounded writer queue per ticker. A per-ticker `last_committed` time and an error count are exposed through a binding and shown in the header | Test: injected write failure → the count rises and the binding reports it | S |
+| D12 | Legacy damaged days are undetected | data (§2.3-L) | `cmd/mgt-audit` lists them. The chart shows a banner on days with audit warnings. No rewrite | Audit output reproduces §2.3-L | M |
+| D13 | Reads create day folders; the date list offers empty days | `paths.go:118-133`; `app_market.go GetAvailableDates` | Path lookup and folder creation are split. The loader never creates. Dates are listed only if they contain a non-empty `*.db` | Test: `LoadChartData` on a missing date leaves no folder | S |
+| D14 | A bad date silently becomes today | `app_data.go:73-81`; `GetProfile` | An error is returned to the UI | Unit test | S |
+| D15 | Broken delta chain → layer silently absent | `profile_store.go:273-288` | An error naming the endpoint and the timestamp | Unit test with a chain of more than 20,000 rows and no keyframe | S |
+| D16 | Replay too slow on live-chain days | `loader.go:748-866`; `profile_store.go:290-357` | Cache the rebuilt ladder per (path, endpoint) and step forward by applying one delta, rather than rebuilding up to 42 rows per step. Prior lookups go through the same cache | Benchmark (Appendix A): ES_SPX replay with 2 layers ≤ 5 ms average, all layers ≤ 40 ms | M |
+| D17 | Allocation churn on writes (~4–5 MB per ticker-second) | `writer.go:967-981` | `sync.Pool` of `gzip.Writer` and buffers | Appendix A write benchmark: allocation down ≥ 5× | S |
+| D18 | README and comment contradictions (§2.5) | README, `loader.go:481`, `app_majors_store.go:18` | Corrected | Review | S |
+| D19 | No frontend tests for value transforms | `frontend/js/chart/*` | The pure transforms (fill, average, level history) live in `frontend/js/shared/levels.js`, tested with `node --test`, in CI | CI step green | M |
+| D20 | CRLF noise in `gofmt -l` on Windows | repo root | `.gitattributes`: `*.go text eol=lf` | `gofmt -l .` is empty on a fresh Windows clone | S |
+| D21 | Dead `net` series | `chart-main.js:1262,1471` | Removed | grep | S |
+| D22 | No bindings-drift guard (README promises one) | `frontend/bindings` | Either a test that diffs `wails3 generate bindings` output, or remove the claim | CI | S |
 
 ---
 
 ## 5. What to stop doing
 
-1. **Stop settling a day you did not verify.** The ledger is the only record of "this session is
-   done". Recording success for a zero-row download is worse than recording nothing (D-03).
-2. **Stop re-encoding recovered ladders as full ladders.** Storing the same information in the
-   cheapest shape is the whole reason the live path uses deltas. Two storage formats for one concept
-   is the source of both the 3–5× bloat and the `trimprofiles` tool existing at all (D-09).
-3. **Stop polling every endpoint once a second because a chart is open.** A chart should raise the
-   cadence of the fields it draws, not of the whole snapshot fan-out (D-10).
-4. **Stop treating `0` as null.** It made a valid level impossible to record and a day impossible to
-   settle (D-06).
-5. **Stop writing during reads.** `LoadProfile` creating tables and `migrateFile` dropping indexes on
-   open means the archive cannot be safely mounted read-only (D-08).
-6. **Stop buffering whole archives in RAM.** The route streams; read it as a stream (D-09/§3.5).
-7. **Stop letting the docs describe features the code does not have.** The multiplier/offset claim and
-   the holiday claim are the two that can mislead a user about whether a number is adjusted (D-05,
-   §2.2).
-8. **Stop keeping every byte forever by default.** Retention 0 + cap 0 is a policy, and it is the
-   wrong one for a file-per-session design (D-09).
+1. **Repairing numbers in the display layer.** `forwardFillZeros`, the "last known value" fallback and the unbounded "newest ≤ at" profile lookups each hide a different problem in a different way. Decide validity once, at ingest, and draw NULL as a gap.
+2. **Writing tests that pin vendor placeholders as truth.** `TestLoadTickerDataKeepsStoredZeroGamma` (`pipeline_test.go:387`) and the level-field half of `TestSplitKeepsNumericZero` (`:20`) assert the bug. Replace them with tests that assert the policy.
+3. **Shipping UI and features ahead of data checks.** v1.2.0 to v1.3.0 (CHANGELOG) added a settings window, a toolbar, pins, colours and 13 tickers. No release added a check that a stored number is valid or fresh.
+4. **Adding tickers by default.** Each ticker costs about 50k requests/hour at 1 Hz (§3.4) and about 70 MB/day of ladders. Enable a ticker because it is watched, not because the API serves it.
+5. **Treating comments as specifications.** Several comments state behaviour the code does not have (§2.5). A behaviour claim belongs in a test.
+6. **Running a subset of tests and calling it verified.** The refactor commit `9851011` says "go test ./internal/config/ ./internal/app/ all pass". `internal/app` coverage is 5.6 %. Run `go test ./...` and the audit tool before every release.
+7. **Hard-coded date tables without an expiry check.** That is how 2025's holidays were missed.
+8. **Fire-and-forget goroutines whose only error path is a log line.**
 
 ---
 
-## 6. Forward guidance — the order that gets to a tool the owner can rely on
+## 6. Forward guidance: the order that gets to a tool the owner can rely on during a session
 
-The goal is not more features. It is: *when I look at a number during a session, it is the number that
-was in the feed, for the session I think I am looking at.* That ordering is:
+Each step leaves the app shippable.
 
-**Phase 1 — Truth on read (no collection changes).** D-01, D-02, D-13. These are small, testable, and
-they immediately stop the tool from displaying a number it cannot justify. Ship with a visible
-"session validation" badge so the user can see the check ran.
+1. **Baseline (MGT-001 to 003).** Build `cmd/mgt-audit` first, so every later fix is measured against the same report. Commit the benchmark harness. Write the first report; it should reproduce the numbers in §2.1 and §2.3-L.
+2. **Stop new data being wrong (MGT-004 to 010).** Ingest gate: placeholders → NULL, session and age window, no `time.Now()` stamps, strict ownership, majors not zero-padded, ingest counters. After this, every new day is clean by construction, and the audit proves it.
+3. **Stop old data being shown wrongly (MGT-011 to 015).** Read-time masking of stored placeholders. No forward-fill. Time-based average. Age shown in the main window. Bad-date error.
+4. **Freshness and provenance (MGT-016 to 020).** Per-endpoint timestamps, `endpoint_seen`, row source, per-layer profile age, write-failure surfacing. After this, the owner can see during a session whether each number is live, how old it is and where it came from. **This is the "trustworthy" milestone.**
+5. **Calendar and paths (MGT-021 to 023).**
+6. **Regression net (MGT-024 to 026).** Golden-day fixtures, frontend transform tests, CI wiring. These lock in steps 2–5.
+7. **Futures specifics (MGT-027 to 029).** Basis and roll marking, an "RTH only" label, a probe for a contract field.
+8. **Speed and hygiene (MGT-030 to 036).** Replay cache, gzip pooling, the rest.
 
-**Phase 2 — Truth in recovery.** D-03, D-08, D-11, then D-07. Recovery is where the archive is built
-without anyone watching; make it prove each session before recording it. Add the audit command
-(MGT-003) here so every existing folder gets the same verdict retroactively.
-
-**Phase 3 — Cost ceiling.** D-09, D-10, D-06. Fix storage shape and defaults first (they are the
-binding constraint), then make the request budget explicit and visible. Only after this is it safe to
-turn on more live tickers.
-
-**Phase 4 — Semantics.** D-05. Decide what `ES_SPX` means and make the number mean it. This is last
-because it requires the owner's domain decision, not because it is least important.
-
-**Phase 5 — Comfort.** D-04, D-12, the minor items. Do them while Phase 4 is being decided.
-
-Do not reorder Phase 1 behind anything. Every other improvement is measured against a read path that
-currently trusts the file.
+Don't start step 7 or 8 before step 4 is done.
 
 ---
 
 ## 7. Decisions
 
-**Defaults I would take without asking (all reversible):**
+### 7.1 Defaults taken (reversible; the executor proceeds without asking)
 
-| Decision | Default | Why reversible |
+| Decision | Default | Why |
 |---|---|---|
-| Add `.gitattributes` for LF | yes | no runtime effect |
-| Session predicate on read + badge | yes | additive; can be turned off |
-| Remove last-known fallback | yes | UI shows "—" instead of a stale number |
-| Settle only on non-zero + date match | yes | stricter ledger; days retry |
-| Read-only profile path (no table creation) | yes | reader already tolerates a missing table |
-| Stream the archive; abort on old date | yes | same route, less memory |
-| One transaction for fill writes | yes | pure throughput win (1.38× measured) |
-| Non-zero default ladder cap (e.g. 200 MB) and retention warning | yes | config values, not data |
-| Version from build metadata | yes | display only |
-| 2025→2030 generated holiday table | yes | pure function, tested |
+| Meaning of a vendor 0 in a level field | "undefined" → NULL, drawn as a gap | It cannot be a price. Reversible: the raw value is still in old files, and new files can keep it in a `raw_zero` counter if wanted |
+| Stored placeholders in existing files | masked at read time, **not** rewritten | Keeps the 59 GB as-is |
+| Max sample age | 120 s; session window ±60 s | Generous at a 1 s cadence. Configurable |
+| Stale threshold in the UI | 3 × the ticker's poll interval; profile layer 2 × `ProfileSampleSeconds` + poll | Simple and visible |
+| Level average window | 300 s, time-based | Matches what "5-min average" implies |
+| Calendar | rule-based 2025–2035, warn outside | |
+| Row source | new `src` column (0 live, 1 intraday, 2 eod); old rows NULL = unknown | Additive |
+| Per-endpoint seen | new table `endpoint_seen(endpoint TEXT PRIMARY KEY, vendor_ts REAL, fetched_at REAL)` in `T.profiles.db` | Additive; old files lack it, and age shows "unknown" |
+| Empty-folder creation by reads | stop | |
+| Test harness location | `internal/database/bench_test.go`, skipped unless `MGT_BENCH_DIR` is set | Doesn't slow CI |
 
-**Escalate — irreversible, costs money, or changes what the tool is for:**
+### 7.2 Escalations (the owner decides; the executor must not act on these alone)
 
-1. **Reclaiming the 58 GB archive.** Compacting recovered-only days in place or deleting them is
-   destructive and not undoable from the app. The owner must choose: keep everything (and accept
-   ~1 TB/year), compact in place (needs a verified backup and a window with the app closed), or prune
-   old sessions. This review performed no writes to `mgt-data`.
-2. **The API plan and the request budget.** The account was driven at 211,680 requests/hour. Whether
-   that is within the paid plan, and whether to raise the plan or cap collection, is a money and
-   account-standing decision. The owner must confirm the current quota and whether recovery may use the
-   history pool nightly.
-3. **What `ES_SPX`/`NQ_NDX` are.** If they must be basis-adjusted, that changes what every level means
-   and requires a data migration for stored sessions. That is a product decision, not a bug fix.
-4. **Whether MGT-GO is an archive or a live screen.** The current config (57 archive-only tickers,
-   nightly 4 GB) says "archive". If the intent is a live trading screen, the collection design should
-   be cut down instead of capped. These lead to different roadmaps.
+1. **NinjaTrader majors feed access.**
+   - `internal/api/hist_majors.go:33-46` calls `https://api.gex.bot/v2/ninja/hist/...` with `User-Agent: NinjaTrader 8` and `X-gexbot-plugin: v2.2026.07.07`, presenting the app as the vendor's NinjaTrader plugin.
+   - If Gexbot's terms don't allow it, the account is at risk, and the stored `major_call_gamma` / `major_put_gamma` history depends on it.
+   - Options:
+     - Confirm with Gexbot that this use is permitted.
+     - Drop the spoofed headers and send this app's own User-Agent.
+     - Stop using the feed. Those two levels are then not collected from then on.
+   - No default; this is a ToS and account question.
+2. **API request budget.**
+   - About 100k requests/hour for 2 tickers (§3.4), and roughly 50k/hour for each extra live ticker at 1 Hz (INFERRED).
+   - If the plan meters or caps this, it is money or a lockout.
+   - Options: confirm the quota; lower non-charted tickers to 5 s; drop unused endpoints (`*_full`, `*_one` if never drawn).
+   - MGT-035 adds a guard, but the cap value is the owner's call.
+3. **Storage and retention.**
+   - 3.7–4.2 GB/day now, about 1 TB/year, with retention 0.
+   - Pruning is irreversible.
+   - Options: keep everything (buy disk); prune ladders but keep chart rows past N days; move old days to cold storage.
+4. **In-place repair of history.** Any rewrite of existing day files is irreversible: removing the 07:59 rows, the 06.23 all-NULL rows, the 01.23 misfiled Monday rows, or converting stored zeros. The default is no rewrite, read-time masking only, and audit flags. If the owner wants repair, it must run on a copy with a verified diff first.
+5. **What the tool is for: futures overnight.** Collection is cash-session only, so ES_SPX and NQ_NDX overnight levels are never stored. Collecting the futures session changes API cost (×3.5 hours), storage, the 30,000-row cap (§3.3) and the session model (the 8:30 ET rollover). The default is unchanged (RTH only) plus a visible label.
 
 ---
 
 ## 8. Task list for a cheap executor
 
-Each task is self-contained, names its files, states acceptance, and has a size. Groups are
-independently shippable. Do not start a group before the previous group's tasks are merged, except
-where noted.
+Rules for every task:
+- Branch per chunk.
+- Run `go build ./... && go vet ./... && go test ./...` before committing.
+- Never write to `C:\Users\dethrad\Desktop\dev\mgt-data`. Read it only with `file:<path>?immutable=1` or from copies.
+- Each task's acceptance is the merge gate.
 
-### Group A — Truth on read (ship first)
+**Progress, reconciled 2026-12-03.** MGT-001 is implemented (`7c3abc0`, `b6b9842`) and merged to
+`revamp` at `d19f237`. `main` is still v1.3.0: none of the defects below are fixed on the released
+branch yet.
 
-**MGT-001 — Reject out-of-session rows on read.** *Size S.*
-Files: `internal/database/loader.go` (`LoadChartData`, `LoadTickerData`).
-Change: compute `sessionBounds(date)` via `utils.MarketOpenCloseTimes`; add
-`AND timestamp >= ? AND timestamp <= ?` to both queries; count excluded rows and return them in a new
-`result["out_of_session"]` integer. Do not change the write path.
-Acceptance: a new test in `internal/database` creates a DB with one in-session and one 16 h-later row;
-`LoadChartData` returns one row and `out_of_session=1`. Manual: `Tickers 01.23.2026` returns 19,146
-rows.
+**Namespace warning for the executor.** Commits `a3d05a9`, `7ef3aa3`, `d683454` and `6ff2287` on
+`work/mgt-chunk1` cite `MGT-021`…`MGT-025` but implement the *DeepSeek* tasks of those numbers
+(README correction, `.gitattributes`, NYSE calendar, no directory creation, NULL levels), not the
+tasks numbered the same here. In this document `MGT-021` is the rule-based NYSE calendar under
+Chunk E and `MGT-024` is golden-day fixtures under Chunk F. Treat those four commits as `DS-021`…
+`DS-025`; do not count them as progress on Chunk E/F.
 
-**MGT-002 — Stop the last-known-value substitution.** *Size S.*
-Files: `internal/database/loader.go:463-500`, `internal/app/app_data.go`, `frontend/main.js`.
-Change: delete the fallback query; return `null` for a NULL latest value and include
-`<field>_asof` timestamps in `GetTickerData` so the UI can show the real age if it chooses. UI: render
-"—" when null.
-Acceptance: regression test seeds `spot=NULL` on the newest row and asserts the response contains no
-`5000`; UI shows "—".
+### Chunk A — baseline and measurement (ship first)
 
-**MGT-003 — `dbcheck`: a read-only archive audit.** *Size M.*
-Files: new `cmd/dbcheck/main.go` (mirror `cmd/quote-probe` structure); reuse `database.DBPath`,
-`utils.ParseDateInET`.
-Change: walk `Tickers MM.DD.YYYY`, and for each `<T>.db`/`<T>.profiles.db` report JSON:
-`rows, first_ts, last_ts, out_of_session, duplicate_ts, non_monotonic, cross_date, endpoints,
-ladder_keyframe_missing`. Exit non-zero if any `cross_date` or `out_of_session>0`.
-Acceptance: run against `mgt-data`; it must independently find exactly the three cross-date folders and
-78 out-of-session files reported in §2.4 (this is the proof the review's claims are reproducible).
-Note: read-only; must not open any file writable.
+**MGT-001 — `cmd/mgt-audit`, a read-only data audit.** Size M.
+- **Inputs:** `--data <dir>` (the folder containing `Tickers *`), `--ticker SPX,ES_SPX` (default: all), `--from/--to` dates, `--out report.md|.csv`.
+- **Opening files:** every file via `sql.Open("sqlite", "file:"+path+"?immutable=1")`.
+- **Per file and day, report:**
+  - row count, rows per ET hour, and max gap inside 09:30–16:00 ET;
+  - rows outside `[open, close]` of the folder date (the folder date comes from its name; DST through `utils.MarketOpenCloseTimes`);
+  - rows where every value column is NULL;
+  - rows with `zero_gamma = 0`, and with any `major_* = 0`;
+  - NULL counts of `spot`, `zero_gamma`, `major_call_gamma`, `major_put_gamma`;
+  - for `*.profiles.db`: rows per endpoint in `endpoint_profile` and `endpoint_profile_fill`, and min/max timestamps;
+  - folders with no `*.db`.
+- **Summary section:** totals per ticker, and the list of days with warnings.
+- **Acceptance:** run on the real data folder, it reproduces for SPX:
+  - 173 days and 1,461,094 rows;
+  - 44 days and 14,231 RTH rows with `zero_gamma=0`;
+  - 20 days with rows outside the session, including the four §2.3-L cases;
+  - `Tickers 11.27.2025` and `12.25.2025` listed as having no db.
+- It must not change any file. Proof: record the mtimes of the target folder before and after; they are identical.
 
-**MGT-004 — Version from build metadata.** *Size S.*
-Files: `internal/app/app.go:499`, `Taskfile.yml`, `.github/workflows/test.yml`.
-Change: `var version = "dev"` set with `-ldflags "-X main.version=…"`; `GetVersion` returns it; Taskfile
-passes `git describe --tags --dirty`.
-Acceptance: local build reports `v1.3.0`; CI build reports the tag.
+**MGT-002 — Commit the benchmark harness.** Size S.
+- Move Appendix A into `internal/database/bench_test.go`, gated on `MGT_BENCH_DIR`. Add `task bench` to the Taskfile.
+- **Acceptance:** with `MGT_BENCH_DIR` pointing at a folder holding a copy of `Tickers 12.02.2026/{SPX,ES_SPX}*`, it prints the same rows as §3.1 and §3.2, within ±50 %. Without the variable, `go test ./...` time is unchanged.
 
-**MGT-005 — Surface the validation result.** *Size M.*
-Files: `main.go` (`/api/chart-data`), `frontend/js/chart/chart-main.js`, `frontend/chart.css`.
-Change: if `out_of_session>0` or `cross_date` is true, render a small amber chip in the chart header
-with the count and a tooltip. No new data source.
-Acceptance: opening `2026-01-23` shows the chip; opening a clean day does not.
+**MGT-003 — Ingest counters.** Size S.
+- Add `type IngestStats struct{ Accepted, RejectedStale, RejectedOutOfSession, RejectedNoTimestamp, PlaceholderZero, OwnerMissing map[string]int64 }`, keyed per ticker. Count in the coordinator. Expose it through an `App.IngestStats()` binding. Log one summary line per minute when non-zero.
+- **Acceptance:** unit test drives each counter. Regenerate the bindings (`wails3 generate bindings`).
 
-### Group B — Truth in recovery
+### Chunk B — stop new data being wrong
 
-**MGT-006 — Settle only a recovery that recovered.** *Size S.*
-Files: `internal/backfill/manager.go` (`recoverTickerEOD`, around :782).
-Change: after `writeRecovered`, require `report.Scalars+report.Ladders > 0` before `store.set`; else
-return an error carrying the reason and do not settle. Keep the existing transient-error behaviour.
-Acceptance: new test in `internal/backfill/manager_test.go` with a stub archive of unparsable samples;
-assert `state.record` is absent and a second pass runs.
+**MGT-004 — Level placeholder → NULL at ingest.** Size S.
+- Add `var levelFields = map[string]bool{"zero_gamma":true,"major_pos_vol":true,"major_neg_vol":true,"major_pos_oi":true,"major_neg_oi":true,"major_long_gamma":true,"major_short_gamma":true,"major_positive":true,"major_negative":true,"major_call_gamma":true,"major_put_gamma":true}` in `internal/database`.
+- In `splitCollectedFields` (`writer.go:873`), a level field equal to 0 is dropped (the column stays NULL), and `PlaceholderZero` is incremented. `sum_gex_*`, `delta_risk_reversal`, `min_dte` and the like keep real zeros.
+- Rewrite `TestLoadTickerDataKeepsStoredZeroGamma` and the level part of `TestSplitKeepsNumericZero` to assert NULL.
+- **Acceptance:** tests pass. A row written with `zero_gamma: 0, spot: 7400` has NULL `zero_gamma`.
 
-**MGT-007 — Require the archive date header.** *Size S.*
-Files: `internal/backfill/manager.go:754`, `internal/api/history.go` (`archiveDateFromDisposition`).
-Change: if `archiveDate == ""`, return an error ("archive date unknown"), do not settle.
-Acceptance: stub response without `Content-Disposition`; no ledger record.
+**MGT-005 — Majors fill never writes 0.** Size S.
+- In `majorLevelsFromSamples` (`app_majors_store.go:39-60`), a missing side is not written. Change `database.MajorLevel` to carry `Call, Put *float64` (or a NaN sentinel) so that `FillMajorLevels` writes only the present side.
+- **Acceptance:** test where the feed has only `major_put_gamma` → the call column stays NULL and a later sample can fill it.
 
-**MGT-008 — Abort before downloading an old archive.** *Size M.*
-Files: `internal/api/history.go` (`ReadEODArchive`).
-Change: read `Content-Disposition` from `resp.Header` immediately after `Do`; if the archive date is
-older than the requested session, return a typed `ArchiveNotPublishedError` **without** reading the
-body. `RunEOD` maps it to "retry later".
-Acceptance: stub server counts bytes written; a request for a future session transfers < 1 KB.
+**MGT-006 — Session and age gate.** Size S.
+- In `ProcessCompletedTickerData` (`data_collection.go:489`), reject a sample (count it, write nothing) when either:
+  - the vendor timestamp is outside `[open−60, close+60]` of `utils.GetMarketDate()` for a live poll; or
+  - `fetchTime − vendorTs > MaxSampleAge` (a new setting `MaxSampleAgeSeconds`, default 120).
+- Recovery passes are exempt; they carry their own date.
+- **Acceptance:** a test with a 07:59 ET vendor timestamp fetched at 09:30 ET is rejected and counted under `RejectedOutOfSession`. A 09:30:05 sample fetched at 09:30:06 is accepted.
 
-**MGT-009 — Stream the archive ZIP.** *Size M.*
-Files: `internal/api/history.go:105-160`.
-Change: copy the body to a temp file (bounded), then `zip.NewReader` on the file; delete on return.
-Cap peak RSS at 64 MB regardless of archive size.
-Acceptance: a 300 MB synthetic archive recovers with peak RSS < 64 MB (measure with
-`runtime.MemStats`).
+**MGT-007 — No timestamp → drop.** Size S.
+- `data_collection.go:491-502`: if there is no vendor timestamp, return without writing and increment `RejectedNoTimestamp`.
+- **Acceptance:** unit test.
 
-**MGT-010 — One transaction for fill writes.** *Size S.*
-Files: `internal/database/profile_fill.go:96-150`.
-Change: wrap the prepared inserts in a single transaction (mirror `insertBackfillChunk`). Keep
-`ON CONFLICT DO NOTHING`.
-Acceptance: the existing recovery test still passes; a benchmark shows ≥ 1.3× the current rows/s
-(measured baseline 2,730–2,958 rows/s).
+**MGT-008 — Strict scalar ownership.** Size S.
+- In `keepChartScalar` (`data_collection.go:350`), accept a field only from endpoints listed as owners for the account's tiers. Concretely: when the account has `classic`, only `classic_zero` may write the 0-DTE classic fields and `state_*` may not; when it does not, `state_zero` may. `gamma_zero` alone owns `major_long_gamma` and the other gamma fields; `orderflow` is allowed only when neither State nor Classic is present.
+- If the owner is missing in a poll, leave the column NULL and increment `OwnerMissing[field]`.
+- Pass the account's tiers in through the coordinator constructor.
+- **Acceptance:** table test with each tier combination, and with the owner failed and the fallback present.
 
-### Group C — Cost ceiling
+**MGT-009 — Per-endpoint vendor timestamp kept.** Size M.
+- In `aggregateResults` (`data_collection.go:376`), record `endpointTS[endpoint] = unixSeconds(result.timestamp)`. Pass it in the `profiles` map as `{"_ts": ts, …payload}`, or as a parallel map on `PendingWrite` (preferred: add `EndpointTS map[string]float64` to `PendingWrite`).
+- In `flushProfiles`, store each ladder at its own endpoint timestamp, falling back to the row timestamp if missing.
+- **Acceptance:** a test with two endpoints 120 s apart writes `endpoint_profile` rows at the two different timestamps.
 
-**MGT-011 — Non-zero default ladder cap; 0 must not mean unlimited.** *Size S.*
-Files: `internal/config/settings.go:570`, `internal/config/migration.go:66`,
-`internal/database/profile_fill.go:132`.
-Change: treat `<=0` as the default 200 MB; log when the cap is hit and surface it in
-`BackfillStatus`.
-Acceptance: config with `eod_max_ladder_mb: 0` binds at 200 MB; a test asserts the report is not
-silently truncated.
+**MGT-010 — `endpoint_seen` table.** Size S.
+- In `T.profiles.db`, create `endpoint_seen(endpoint TEXT PRIMARY KEY, vendor_ts REAL NOT NULL, fetched_at REAL NOT NULL) WITHOUT ROWID`.
+- Upsert it on every flush for every endpoint present in the batch, **including skipped (unchanged) ladders**.
+- **Acceptance:** after writing 3 identical ladders 5 s apart, `endpoint_profile` has 1 row and `endpoint_seen.vendor_ts` is the third timestamp.
 
-**MGT-012 — Store recovered ladders in the live shape.** *Size L.*
-Files: `internal/database/profile_fill.go`, `internal/database/profile_store.go` (`encodeProfile`).
-Change: for each endpoint, keep a chain head across the fill batch and store keyframes + deltas exactly
-as `flushProfiles` does; the read side already knows how to resolve a chain for `endpoint_profile`
-— either extend `profileFillAt` to resolve deltas, or write recovered chains into `endpoint_profile`
-under a distinct namespace. Do not mix a recovered delta into a live chain.
-Acceptance: re-running recovery on `2026-10-20` produces a file ≤ 1.2× the live `ES_SPX.profiles.db`
-bytes/row (measured baseline 910 B/row live vs 3.3 KB/row recovered).
+### Chunk C — stop old data being shown wrongly
 
-**MGT-013 — Retention or a disk watermark, on by default.** *Size M.*
-Files: `internal/database/retention.go`, `internal/app/app.go` (startup), `frontend/settings.html`.
-Change: keep `DataRetentionDays` but add `MinFreeGB`; at startup, if free space < `MinFreeGB`, stop
-starting the archive pass and show a blocking banner; never prune silently.
-Acceptance: a test with a fake parent dir asserts no deletion when the watermark is not crossed and a
-clear log line when it is.
+**MGT-011 — Read-time placeholder masking.** Size S.
+- Add `func levelValue(field string, v float64) float64` in `internal/database`. It returns NaN when `levelFields[field] && v == 0`.
+- Apply it in:
+  - `LoadChartData` (`loader.go:224-231`);
+  - `LoadTickerData`: a 0 is treated like NULL, and the fallback is changed by MGT-013;
+  - `attachChartLevels` (`loader.go:997-1000`);
+  - `LoadProfile`'s legacy path.
+- **Acceptance:** on a copy of 2026-11-18 SPX, `LoadChartData` returns NaN for `zero_gamma` for every row in 09:30–09:59.
 
-**MGT-014 — Show disk usage.** *Size S.*
-Files: `internal/app/app_market.go` or a new `app_data.go` method, `frontend/settings.html`.
-Change: per-day folder size and total; no new collection.
-Acceptance: Settings shows the total GB matching `du -sh mgt-data`.
+**MGT-012 — Remove `forwardFillZeros` for level series.** Size S.
+- In `chart-main.js:974-988, 1042, 1488`, stop forward-filling. NaN/null values become lightweight-charts whitespace points (`{time}` with no value), so the line breaks. `movingAverage` must skip nulls without carrying the last value across them: reset the window when the gap is longer than 60 s.
+- **Acceptance:** manual check on 2026-11-18 SPX. The zero-gamma line starts after 09:59 and does not touch 0, and the price axis does not include 0. Plus the node test from MGT-025.
 
-### Group D — Request budget
+**MGT-013 — Main window shows age, not a silent fallback.** Size M.
+- `LoadTickerData` returns `timestamp` for the newest row and, for each field, `{value, ts}`. The fallback query (`loader.go:487-505`) also returns its row timestamp.
+- `frontend/main.js` shows the value with an age suffix when older than 3 × the ticker's interval, greys it out, and shows "—" for NULL with no fallback older than 15 min.
+- **Acceptance:** binding unit test. Screenshot in `docs/screenshots/` showing a stale cell.
 
-**MGT-015 — A hard default request ceiling.** *Size M.*
-Files: `internal/scheduler/scheduler.go`, `internal/scheduler/rate_limiter.go`,
-`internal/config/settings.go`.
-Change: add `assumed_limit_per_min` (default, say, 600); `GetMinimumInterval` uses it when no header
-has been seen. An open chart raises only the cadence of the ticker whose chart is open, but the
-per-ticker fan-out is counted against the ceiling.
-Acceptance: with no headers, a load test of 6 tickers × 15 endpoints never exceeds the assumed limit per
-minute; the log prints the effective interval once a minute.
+**MGT-014 — Time-based level average.** Size S.
+- Replace `movingAverage(values, 300, …)` with `movingAverageSeconds(times, values, 300, …)`: a sliding window over the timestamps.
+- **Acceptance:** node test (MGT-025) — a 1 Hz series and the same series decimated to 0.5 Hz give averages within 1e-9 at shared timestamps, for constant input, and within tolerance for a ramp.
 
-**MGT-016 — Log what the limiter believes.** *Size S.*
-Files: `internal/api/client.go` (`usageLogger`).
-Change: append `limit=… remaining=… interval=…` from `BucketSnapshot` and
-`GetMinimumInterval` to the existing `[API-USAGE]` line.
-Acceptance: a session log shows a non-zero limit or explicitly `limit=unknown`.
+**MGT-015 — Bad date → error.** Size S.
+- `GetChartData`, `GetTickerData` and `GetProfile` (`app_data.go:28-39, 73-81`) return `fmt.Errorf("invalid date %q", dateStr)` instead of falling back. An empty string still means today.
+- **Acceptance:** unit test. The frontend shows the error in its status line.
 
-**MGT-017 — Budget dry-run.** *Size S.*
-Files: new `cmd/budget/main.go`.
-Change: given a config, print requests/day and requests/session for the planned endpoints and tickers;
-no network.
-Acceptance: for the current config it prints the archive-pass count (59 tickers) and the live count
-(2 tickers).
+### Chunk D — freshness and provenance
 
-**MGT-018 — Reduce endpoints per tick.** *Size L.*
-Files: `internal/coordinator/data_collection.go`, `internal/api/query_system.go`.
-Change: fetch the chart-critical endpoints every tick, and the ladders on their own (slower) cadence
-— the storage already samples ladders every 5 s, so polling them every 1 s only spends quota.
-Acceptance: same stored ladder density, measurably fewer requests/minute.
+**MGT-016 — Per-layer profile age.** Size M. Depends on MGT-010.
+- `ProfileSnapshot` gains `LayerTS map[string]float64` (the timestamp of the row served) and `LayerSeen map[string]float64` (from `endpoint_seen`).
+- `profile.js` greys a layer whose `at − LayerSeen > 2×ProfileSampleSeconds + pollInterval`, and labels it with its age.
+- **Acceptance:** fixture where `gamma_zero` stops at 10:02 while the others continue. At 10:30 the gamma layer is greyed and labelled "28m".
 
-### Group E — Futures semantics
+**MGT-017 — Bounded lookback dots.** Size S.
+- In `profileWithPriors` (`loader.go:824-866`), accept a prior row only if `target − priorTS ≤ offset/2`. Otherwise stop adding priors for that strike set.
+- **Acceptance:** test with a 1-hour gap — no 5-minute dot is produced.
 
-**MGT-019 — Decide and document `ES_SPX`/`NQ_NDX`.** *Size S (decision) + M (impl).*
-Files: `internal/api/README.md`, `internal/config/tickers.go`, `frontend/js/chart/chart-main.js`.
-Change: write the answer in the API README with evidence (spot vs SPX spot on the same second). If
-conversion is needed, implement `multiplier`/`additive` from `/futures/conversion`, cached per session.
-Acceptance: a recorded fingerprint test maps one ES level to the expected SPX-equivalent; the README no
-longer claims a nonexistent feature.
+**MGT-018 — Row source column.** Size S.
+- Add a `src INTEGER` column to `ticker_data` (0 live, 1 intraday, 2 eod). The writer sets 0; `backfill_writer.go` sets 1 or 2.
+- The audit tool (MGT-001) reports counts by source. `LoadChartData` returns `src`, and the chart's crosshair shows "recovered" for src > 0.
+- **Acceptance:** tests in `internal/backfill` assert the source.
 
-**MGT-020 — Store the front contract and basis.** *Size L.*
-Files: `internal/database/schema.go`, `internal/coordinator/data_collection.go`.
-Change: add `front_contract` (TEXT) — requires a schema-type decision — and `basis` (REAL) per row, or
-a per-session sidecar; document the roll rule.
-Acceptance: a roll date is visible in the audit output; a chart spanning a roll flags it.
+**MGT-019 — Write-failure surfacing.** Size S.
+- Replace the `go func(){ WriteDataEntry }` in `data_collection.go:525` with a bounded per-ticker channel (capacity 64) drained by one goroutine per ticker. Track `lastCommitted[ticker]` and `writeErrors[ticker]` in `DataWriter`. Expose both through `App.WriterHealth()`. The main header shows a red chip when any ticker has `now − lastCommitted > 10 s` during market hours.
+- **Acceptance:** test with `failNextProfileFlush`, plus an injected chart-write failure — the counter increments and `lastCommitted` does not advance.
 
-**MGT-021 — Correct the API README.** *Size S.*
-Files: `internal/api/README.md:217`.
-Change: remove or correct the "manual multiplier/offset" claim today, regardless of MGT-019.
+**MGT-020 — Delta-chain miss is an error.** Size S.
+- `profileAtLive` (`profile_store.go:273-288`): when `limit >= maxScanRows && !found`, return `fmt.Errorf("profile %s: no keyframe within %d rows before %v", …)`.
+- **Acceptance:** unit test.
 
-### Group F — Housekeeping
+### Chunk E — calendar and paths
 
-**MGT-022 — `.gitattributes` for Go line endings.** *Size S.*
-Files: new `.gitattributes` (`*.go text eol=lf`, `*.md text eol=lf`).
-Change: add, `git add --renormalize .`, verify.
-Acceptance: fresh Windows clone → `gofmt -l .` is empty.
+**MGT-021 — Rule-based NYSE calendar.** Size S.
+- Replace the maps in `market_hours.go:194-236` with a function computing:
+  - New Year's Day (no Friday observance when Jan 1 is a Saturday);
+  - MLK Day (3rd Monday of January) and Presidents' Day (3rd Monday of February);
+  - Good Friday (Easter −2, using the anonymous Gregorian algorithm);
+  - Memorial Day (last Monday of May);
+  - Juneteenth (from 2022) and Independence Day, with the Saturday→Friday and Sunday→Monday observance rule;
+  - Labor Day (1st Monday of September), Thanksgiving (4th Thursday of November), Christmas (same observance rule);
+  - early closes at 13:00: the day after Thanksgiving; Dec 24 when it is a weekday and Dec 25 is not a Monday; Jul 3 when it is a weekday and Jul 4 is not a Monday.
+- Keep an override map for special closures. Log a warning when the date is outside 2025–2035.
+- **Acceptance:** a table test containing every 2025–2028 date in the old map, plus 2025-11-27, 2025-12-25 and 2025-11-28 (early close). All existing tests pass.
 
-**MGT-023 — Full NYSE calendar.** *Size S.*
-Files: `internal/utils/market_hours.go`, `market_hours_test.go`.
-Change: generate closures/early closes for 2020–2030; add a table-driven test.
-Acceptance: `SessionSkipsOpen(2025-12-25)` true; `MarketDataDir(2025-12-25)` = `… 12.24.2025`.
+**MGT-022 — Loader never creates folders.** Size S.
+- Split `DBPath` (`paths.go:118`) into `DBPathFor(dataDir, ticker, date) string` (pure) and `EnsureDayDir(path) error`. The writer calls both; the loader and backfill readers call only the first.
+- **Acceptance:** test — `LoadChartData` on 2030-01-02 leaves no new directory.
 
-**MGT-024 — No directory creation on read.** *Size S.*
-Files: `internal/database/paths.go:129`, callers.
-Change: split `DBPath` (pure) from `EnsureDBDir` (write path); readers must not `MkdirAll`.
-Acceptance: `LoadChartData` on a nonexistent date creates no folder (test with `t.TempDir`).
+**MGT-023 — Date list only offers days with data.** Size S.
+- `GetAvailableDates` includes a folder only if it has at least one `*.db` larger than 0 bytes.
+- **Acceptance:** test with an empty folder and a folder holding only `-shm`/`-wal` files — neither is listed.
 
-**MGT-025 — NULL, not 0, for unknown major levels.** *Size M.*
-Files: `internal/database/major_levels.go`, `loader.go:289`, `app_majors_store.go:61`.
-Change: only `NULL` is refilled; a stored 0 is a real level and settles the day.
-Acceptance: D-06's test; a day of all-zero levels reaches `complete`.
+### Chunk F — regression net
 
----
+**MGT-024 — Golden-day fixtures.** Size M.
+- Build a fixture extractor: `cmd/mgt-audit --extract`, or a separate script under `internal/database/testdata/make_fixtures.go` behind a build tag. It reads `immutable=1` and writes small SQLite files into `internal/database/testdata/`:
+  - (a) SPX 2026-11-18, 09:30–10:30 ET, chart rows only;
+  - (b) ES_SPX 2026-12-02, 15:50–16:00 plus the 07:59 next-day row, chart rows and live profile rows for `classic_zero` and `gamma_zero`.
+- Each fixture is ≤ 2 MB.
+- Tests:
+  - (a) after MGT-011, `zero_gamma` is NaN for 09:30–09:59 and finite for ≥ 99 % of 10:00–10:30;
+  - (b) the audit flags the 07:59 row, and `LoadProfile` at 15:59:59 returns 2 layers whose age is ≤ 10 s.
+- **Acceptance:** `go test ./internal/database/` passes and the fixtures are committed.
 
-## Appendix A — Commands and raw output
+**MGT-025 — Frontend transform tests.** Size M.
+- Move `forwardFillZeros` (deleted by MGT-012), `movingAverage`/`movingAverageSeconds` and the point builder of `levelHistoryPoints` into `frontend/js/shared/levels.js` as a UMD/IIFE that attaches to `window` and also `module.exports`. Write `frontend/js/shared/levels.test.js` for `node --test`. Add a CI step `node --test frontend/js/shared/`.
+- **Acceptance:** CI green. At least 8 cases, including null gaps, a time-based window, and an all-null series.
 
-### A.1 Build, vet, tests, formatting
+**MGT-026 — Release checklist.** Size S.
+- Add a `docs/RELEASE.md` checklist and a `task release-check` target that runs: `go build ./...`, `go vet ./...`, `go test ./...`, `gofmt -l .` (must be empty), and `mgt-audit` on the newest 5 days of the configured data folder, with zero warnings for days after the release that introduced chunk B.
+- **Acceptance:** the task exists and passes on a clean tree.
 
-```
-$ go build ./...            → exit 0
-$ go vet ./...              → exit 0
-$ go test ./...             → exit 0
-?    market-terminal                              [no test files]
-?    market-terminal/cmd/majors-backfill          [no test files]
-?    market-terminal/cmd/migrate-legacy           [no test files]
-?    market-terminal/cmd/quote-probe              [no test files]
-ok   market-terminal/internal/api
-ok   market-terminal/internal/app
-?    market-terminal/internal/archiverun          [no test files]
-ok   market-terminal/internal/backfill
-?    market-terminal/internal/charts              [no test files]
-ok   market-terminal/internal/config
-ok   market-terminal/internal/coordinator
-ok   market-terminal/internal/database
-?    market-terminal/internal/platform            [no test files]
-ok   market-terminal/internal/scheduler
-ok   market-terminal/internal/utils
+### Chunk G — futures specifics
 
-$ gofmt -l .                → ~80 files listed (all line-ending rewrites)
-$ gofmt -d internal/api/endpoints.go → whole-file diff (CRLF → LF)
-$ git config --get core.autocrlf → true; no .gitattributes
-$ go test -race ./internal/utils → go: -race requires cgo; enable cgo by setting CGO_ENABLED=1
-```
+**MGT-027 — Probe for a contract field.** Size S.
+- Extend `cmd/quote-probe` to dump the full JSON keys of `classic_zero` for `ES_SPX` and `NQ_NDX`. Record in `docs/` whether a contract, expiry or basis field exists. The answer is UNVERIFIED today.
+- **Acceptance:** a doc section with the key list and the date it was captured.
 
-No `Taskfile` target produces a test or benchmark; `task windows:build` and `task dev` were not run
-(they require `go-winres` and a GUI). The README's table of paths and the Taskfile agree.
+**MGT-028 — Basis and roll flag.** Size M. Depends on MGT-027.
+- If the vendor exposes a contract, store it in a `contract TEXT` column. Otherwise, when both `ES_SPX` and `SPX` (or `NQ_NDX` and `NDX`) are enabled, `mgt-audit` computes the daily mean basis and flags days where it moves more than 5 points from the previous day as `possible_roll`.
+- **Acceptance:** the audit lists the 12.01 and 12.02 basis (10.30, 10.87). A synthetic fixture with a 25-point step is flagged.
 
-### A.2 Read/write measurements (copy of 2026-10-20 `ES_SPX`)
+**MGT-029 — "RTH only" label.** Size S.
+- The chart header pill for futures tickers (`ES_SPX`, `NQ_NDX`, or any `*_*` ticker) shows "RTH 09:30–16:00 ET". README says futures are collected for the cash session only.
+- **Acceptance:** screenshot.
 
-```
-MEASURE chart: rows=15774 first=39.4467ms allocs/op=173742 heap_delta=3710KB
-MEASURE endpoints=14
-MEASURE profile: endpoints_loaded=14 wall=246.6467ms allocs/op=2533017 bytes=68897
-MEASURE profile_1_ep: wall=18.9444ms bytes=5348
-MEASURE profile_1_ep: wall=17.7146ms bytes=4946
-MEASURE profile_14_ep: wall=255.5805ms bytes=68897
-MEASURE latest_row wall=235.8µs
-MEASURE fill_write: rows=5600/5600 bytes=4333537 wall=1.8934466s rate=2958 rows/s
-MEASURE fill_write_tx: rows=5600 wall=1.4865335s rate=3767 rows/s
-MEASURE read_mutates: tables_before=1 tables_after=2
-```
+### Chunk H — speed and hygiene
 
-### A.3 Archive census (read-only)
+**MGT-030 — Replay cache.** Size M.
+- In `DataLoader`, keep an LRU (size 32) of `(profilePath, endpoint) → {ts, chainRows, rebuilt}`. A `LoadProfile` at `at` that is ≥ the cached ts and within the same keyframe applies only the newer deltas. Prior lookups (`profileWithPriors`) reuse the cache.
+- **Acceptance:** Appendix A benchmark on ES_SPX 12.02 — 2-layer replay ≤ 5 ms average, all layers ≤ 40 ms average. Output is byte-identical to the uncached path for 200 sampled timestamps (test).
 
-```
-total: 58.30 GiB, 9,997 files, 272 day folders (2025-10-31 .. 2026-12-03)
-per day: min 0.0 MB, median 9.1 MB, max 4,223.6 MB (2026-11-24)
-2026-11-20 .. 2026-12-02: 30,194 MB = 50.6% of total
-folder/data mismatches: 01.08.2026 (01-02 + 01-08), 01.23.2026 (01-23 + 01-26), 12.05.2025 (12-04 + 12-05)
-out-of-session files: 78 of 259 (mostly one 07:59:xx row; two ~4,000)
-2026-11-24 ES_SPX: 15,935 chart rows; 59,508 ladder rows over 14 endpoints; 259 MB
-2026-11-24 SPY.profiles.db: 217 MB, only endpoint_profile_fill, 64,764 rows
-2026-12-02: 23,375 ES_SPX rows; major_call_gamma/put_gamma non-zero on 23,373
-holiday folders: 12.25.2025 (0 files), 11.27.2025 (26 shm/wal), 05.25.2026 (4 shm/wal)
-live config: tiers [classic,state], collect_all=true, 59 enabled, 57 archive_only,
-             profile_sample_seconds 0 (→5), eod_max_ladder_mb 0, data_retention_days 0,
-             archive_task_time 15:15
-```
+**MGT-031 — gzip writer pooling.** Size S.
+- Use `sync.Pool` for `*gzip.Writer` and `*bytes.Buffer` in `gzipJSON` (`writer.go:967`).
+- **Acceptance:** the write benchmark's allocation per ticker-second drops ≥ 5×, and all tests pass.
 
-### A.4 Runtime log evidence
+**MGT-032 — `.gitattributes`.** Size S.
+- Add `*.go text eol=lf`, `*.js text eol=lf` and `*.md text eol=lf`.
+- **Acceptance:** after `git add --renormalize .`, `gofmt -l .` is empty on Windows.
 
-```
-2026/11/02 08:29:00 [SCHEDULER-START] Enabled tickers list: [VIX NQ_NDX IWM SPY ES_SPX QQQ]
-2026/11/02 08:32:00 [API-USAGE] 6426 requests this session (0.1h) | 3528 in last minute | projected 211680/hour
-2026/11/04 12:58:01 [API-USAGE] 3693738 requests this session (52.5h) | 3608 in last minute | projected 216480/hour
-2026/11/03 10:35:12 [error] GetProfile: Error loading ES_SPX on 2026-11-03: profile gamma_zero is missing its full ladder
-2026/11/03 10:35:14 [error] GetProfile: Error loading ES_SPX on 2026-11-03: profile classic_zero is missing its full ladder
-```
+**MGT-033 — Documentation corrections.** Size S.
+- Fix each row of §2.5:
+  - remove or implement the `bindings_test.go` claim (pairs with MGT-036);
+  - state the calendar range;
+  - correct the `loader.go:481` and `app_majors_store.go:18` comments.
+- Add a "Data size" section to the README: about 4 GB/day at 59 tickers.
+- **Acceptance:** review.
 
-## Appendix B — What this review did not do
+**MGT-034 — Remove the dead `net` series.** Size S.
+- `chart-main.js:1239,1262,1471`.
+- **Acceptance:** grep shows no `'net'` in the series lists; the chart still loads.
 
-- Did not modify `mgt-data`; all DB inspection was `mode=ro`, and the one write benchmark used a copy
-  in the session scratchpad.
-- Did not run the GUI (no `wails3`, no WebView2 interaction), so no screenshot or UX claim.
-- Did not call the live Gexbot or Ninja endpoints; every API statement is from code or the archived
-  logs, except the request-rate facts, which are from the app's own logs.
-- Did not run `-race` (§2.6).
-- Did not establish the *cause* of the cross-date folders; the report says what is true and what check
-  would settle it.
+**MGT-035 — API budget guard.** Size S. The cap value depends on escalation 2.
+- Add a setting `MaxRequestsPerHour` (0 = off). When the projected hourly rate (already computed in `client.go:usageLogger`) exceeds it, the scheduler doubles the interval of non-charted tickers and shows a header warning.
+- **Acceptance:** unit test on the scheduler interval.
+
+**MGT-036 — Bindings drift test.** Size S.
+- Add `internal/app/bindings_test.go`. It reflects over the exported `*App` methods and asserts each one has a function in `frontend/bindings/**/app.js` with the same name. This needs no `wails3` in CI.
+- **Acceptance:** the test fails when a method is renamed without regenerating the bindings.
+
+Chunk dependencies:
+- A → B → C → D.
+- E and H can run in parallel with C and D.
+- F needs B and C.
+- G needs A (MGT-001).
 
 ---
 
-*End of document.*
+## Appendix A — measurement harness used for §3
+
+It was placed in a scratch copy of the repo (`git archive HEAD | tar -x`) as `internal/database/zz_bench_test.go` and `zz_write_test.go`. It was run with:
+
+```
+MGT_BENCH_DIR=<dir containing "Tickers 12.02.2026/{SPX,ES_SPX}{.db,.profiles.db}" copies> \
+  go test ./internal/database/ -run 'TestZZMeasure|TestZZWrite' -v -count=1 -timeout 20m
+```
+
+Read harness (abridged; this is the logic MGT-002 should commit):
+
+```go
+s := &config.Settings{DataDirectory: dir + "/Tickers"}
+dl := NewDataLoader(s, func(string, string) {})
+date := time.Date(2026, 12, 2, 0, 0, 0, 0, utils.GetMarketTimezone())
+for _, tk := range []string{"SPX", "ES_SPX"} {
+    d, _ := dl.LoadChartData(tk, date, 30000, nil)          // full load, timed, heap delta
+    since := d["timestamp"][len(d["timestamp"])-1] - 2
+    dl.LoadChartData(tk, date, 30000, &since)               // incremental, ×50
+    dl.LoadProfile(tk, date, nil, nil)                      // newest, all layers
+    for i := 0; i < len(ts); i += len(ts)/200 {             // replay, 2 layers
+        dl.LoadProfile(tk, date, &ts[i], []string{"classic_zero", "gamma_zero"}) }
+    for i := 0; i < len(ts); i += len(ts)/50 {              // replay, all layers
+        dl.LoadProfile(tk, date, &ts[i], nil) }
+    dl.LoadTickerData(tk, date)
+}
+```
+
+Write harness: 120 real ES_SPX ladder snapshots taken 7 s apart (`LoadProfile` at `ts[3000] + 7i`). For 1, 8 and 30 tickers, call `WriteDataEntry(tk, base+i, {spot, zero_gamma, major_pos_vol, profiles: snaps[i]}, tk=="ES_SPX")` for i in 0..119, then `FlushAllTickers()`. The settings are `CollectAllEndpoints: true` and `ProfileSampleSeconds` of 5 and 1. Record wall time, `TotalAlloc` delta and bytes on disk.
+
+Data scans (read-only):
+
+```
+# per-day SPX/ES_SPX summary (bash + sqlite3, immutable)
+sqlite3 "file:$f?immutable=1" "select count(*), sum(zero_gamma=0), sum(spot is null or spot=0), sum(major_call_gamma is null), ..."
+# DST-correct session checks: Python with a hand-written US/Eastern tzinfo
+# (no tzdata on this machine). Output columns: day|rows|first ET|last ET|rows outside session|zg0 total|zg0 in RTH|zero_gamma jumps >1% of spot within 5 s
+```
+
+The zero-gamma jump count (3,560 jumps of more than 1 % of spot within 5 s, on 64 of 173 SPX days; worst day 2026-05-08 with 462) was recorded but not classified. Whether these are vendor behaviour or artefacts is UNMEASURED. Check: compare against the vendor UI for 2026-05-08.
