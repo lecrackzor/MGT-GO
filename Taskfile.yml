@@ -20,6 +20,11 @@ tasks:
     cmds:
       - go run .
 
+  bench:
+    desc: Read/write benchmark on real recorded data (needs MGT_BENCH_DIR)
+    cmds:
+      - go test ./internal/database -run 'TestMGTMeasure' -v -count=1 -timeout 20m
+
   tidy:
     desc: Clean up and update Go module dependencies
     cmds:

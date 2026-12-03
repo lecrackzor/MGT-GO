@@ -175,6 +175,56 @@ func TestLoadBarsMissingMajorLevelsReportsOnlyEmptyBars(t *testing.T) {
 	}
 }
 
+// MGT-005: a missing side is written as NULL, not 0, so a later sample can fill
+// it. Write a call-only level; the put column must stay NULL, and a second fill
+// that supplies the put must then land.
+func TestFillMajorLevelsLeavesMissingSideNull(t *testing.T) {
+	dw, dl, ticker, date := majorLevelSetup(t)
+	base := float64(date.Add(10 * time.Hour).Unix())
+	writeRows(t, dw, ticker, date, []float64{base})
+
+	// Only the call side present: the put sentinel is NaN and must write NULL.
+	if _, err := dw.FillMajorLevels(ticker, date, []MajorLevel{
+		{Timestamp: base, Call: 111, Put: MajorLevelMissing},
+	}); err != nil {
+		t.Fatalf("fill call-only: %v", err)
+	}
+
+	path := dw.getDBPath(ticker, date)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var call, put sql.NullFloat64
+	if err := db.QueryRow(`SELECT major_call_gamma, major_put_gamma FROM ticker_data WHERE timestamp = ?`, base).Scan(&call, &put); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	if !call.Valid || call.Float64 != 111 {
+		t.Fatalf("call = %+v, want 111", call)
+	}
+	if put.Valid {
+		t.Fatalf("missing put was stored as %v, want NULL", put.Float64)
+	}
+
+	// The put column is still NULL, so a later sample that has it can fill it.
+	filled, err := dw.FillMajorLevels(ticker, date, []MajorLevel{
+		{Timestamp: base, Call: MajorLevelMissing, Put: 222},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled != 1 {
+		t.Fatalf("filled = %d, want 1 (the put side)", filled)
+	}
+	if pending, err := dl.LoadBarsMissingMajorLevels(ticker, date); err != nil {
+		t.Fatal(err)
+	} else if len(pending) != 0 {
+		t.Fatalf("bar still missing a level: %v", pending)
+	}
+}
+
 // MGT-025: a stored 0 is a real level, not "unknown". A bar that already holds
 // 0 must not be offered to the fill and must not be rewritten, so a day of
 // genuine zero levels can settle as complete.

@@ -49,6 +49,12 @@ const (
 	// when the API sends no X-RateLimit-Limit header. Without it a poll can run
 	// all endpoints once a second, unbounded. A configured 0 uses this default.
 	DefaultAssumedLimitPerMin = 600
+
+	// DefaultMaxSampleAgeSeconds bounds how old a live sample's vendor timestamp
+	// may be when it is fetched. A first poll after the open can receive the
+	// vendor's last pre-open snapshot (07:59 ET); at a 1s cadence anything older
+	// than a couple of minutes is not "now" and must be rejected, not filed.
+	DefaultMaxSampleAgeSeconds = 120
 )
 
 // Config Directory and Environment Variables

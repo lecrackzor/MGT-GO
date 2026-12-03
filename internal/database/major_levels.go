@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -18,9 +19,28 @@ import (
 // sessions, so a session that is not stored while it is still served is gone.
 type MajorLevel struct {
 	Timestamp float64
-	Call      float64
-	Put       float64
+	// Call and Put are the two levels. A side the feed did not give a value for
+	// is left as a NaN sentinel, and FillMajorLevels writes NULL for it rather
+	// than a fabricated 0. A genuine 0 is a real level and is stored.
+	Call float64
+	Put  float64
 }
+
+// MajorLevelMissing is the sentinel for a side the feed had no value for. NaN
+// is never a level, so it cannot be confused with a real 0.
+var MajorLevelMissing = math.NaN()
+
+// nullableLevel turns the NaN sentinel into a SQL NULL so the column stays empty.
+func nullableLevel(v float64) interface{} {
+	if math.IsNaN(v) {
+		return nil
+	}
+	return v
+}
+
+// hasCall / hasPut report whether a side carries a value to write.
+func (l MajorLevel) hasCall() bool { return !math.IsNaN(l.Call) }
+func (l MajorLevel) hasPut() bool  { return !math.IsNaN(l.Put) }
 
 // FillMajorLevels writes the call and put levels onto timestamps that already
 // exist in the day. It never inserts a row and never replaces a value that is
@@ -80,6 +100,10 @@ func (dw *DataWriter) updateMajorLevelChunk(db *sql.DB, levels []MajorLevel) (in
 	// level (no long or short gamma at that bar), not "unknown", so refilling
 	// it would rewrite an answer the feed already gave. This keeps the pass
 	// idempotent and lets an all-zero day settle as complete.
+	//
+	// A side the feed had no value for arrives as NaN and is written as NULL, so
+	// a later sample can still fill it. Never as 0: a fabricated 0 would be
+	// indistinguishable from a real level and would never be replaced.
 	stmt, err := tx.Prepare(`
 		UPDATE ticker_data
 		   SET major_call_gamma = CASE
@@ -91,7 +115,7 @@ func (dw *DataWriter) updateMajorLevelChunk(db *sql.DB, levels []MajorLevel) (in
 		         ELSE major_put_gamma
 		       END
 		 WHERE timestamp = ?
-		   AND (major_call_gamma IS NULL OR major_put_gamma IS NULL)`)
+		   AND ((? AND major_call_gamma IS NULL) OR (? AND major_put_gamma IS NULL))`)
 	if err != nil {
 		return 0, fmt.Errorf("failed to prepare major level update: %w", err)
 	}
@@ -99,7 +123,11 @@ func (dw *DataWriter) updateMajorLevelChunk(db *sql.DB, levels []MajorLevel) (in
 
 	filled := 0
 	for _, level := range levels {
-		result, err := stmt.Exec(level.Call, level.Put, level.Timestamp)
+		// A NaN side is passed as SQL NULL so the column stays empty, and the
+		// WHERE clause only touches the sides that are actually present.
+		callVal := nullableLevel(level.Call)
+		putVal := nullableLevel(level.Put)
+		result, err := stmt.Exec(callVal, putVal, level.Timestamp, level.hasCall(), level.hasPut())
 		if err != nil {
 			return filled, fmt.Errorf("failed to store major levels at %v: %w", level.Timestamp, err)
 		}

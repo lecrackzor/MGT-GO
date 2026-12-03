@@ -17,19 +17,33 @@ import (
 	"market-terminal/internal/utils"
 )
 
+// MGT-004: a real numeric zero on a non-level field is kept (spot, and the
+// sum_gex/delta counts), but a level field's literal 0 is the vendor
+// placeholder and is dropped, so its column stays NULL.
 func TestSplitKeepsNumericZero(t *testing.T) {
-	scalars, profiles := splitCollectedFields(map[string]interface{}{
-		"spot":       0.0,
-		"zero_gamma": 1.25,
-		"label":      "",
-		"flag":       false,
-		"ladder":     json.RawMessage(`[9,8]`),
+	scalars, profiles, placeholders := splitCollectedFieldsCounted(map[string]interface{}{
+		"spot":          0.0, // not a level field: a real 0 is kept
+		"zero_gamma":    1.25,
+		"major_pos_vol": 0.0, // level field: placeholder dropped
+		"sum_gex_vol":   0.0, // not a level field: real 0 kept
+		"label":         "",
+		"flag":          false,
+		"ladder":        json.RawMessage(`[9,8]`),
 	})
 	if scalars["spot"] != 0.0 {
 		t.Fatalf("spot zero was dropped: %#v", scalars)
 	}
+	if scalars["sum_gex_vol"] != 0.0 {
+		t.Fatalf("sum_gex_vol zero was dropped: %#v", scalars)
+	}
 	if scalars["zero_gamma"] != 1.25 {
 		t.Fatalf("zero_gamma = %#v", scalars["zero_gamma"])
+	}
+	if _, ok := scalars["major_pos_vol"]; ok {
+		t.Fatalf("level placeholder 0 stored as a value: %#v", scalars["major_pos_vol"])
+	}
+	if placeholders != 1 {
+		t.Fatalf("placeholders = %d, want 1", placeholders)
 	}
 	if _, ok := scalars["label"]; ok {
 		t.Fatal("empty string stored as a scalar")
@@ -469,7 +483,112 @@ func TestLoadTickerDataDoesNotSubstituteStaleValue(t *testing.T) {
 	}
 }
 
-func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
+// MGT-009: a ladder is stored at its own endpoint's vendor timestamp, not the
+// merged row timestamp, so a stale ladder is not stamped fresh by a faster
+// sibling endpoint.
+func TestFlushProfilesStoresEachEndpointAtItsOwnTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers"), CollectAllEndpoints: true, ProfileSampleSeconds: 1}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 10, 0, 0, 0, et).Unix())
+	ladder := json.RawMessage(`{"strikes":[[6000,1,0,[1,2,3,4,5]]]}`)
+
+	// The merged row time is base+120, but classic_zero's own ladder is at base,
+	// 120 s older. It must be stored at base.
+	dw.mu.Lock()
+	dw.pendingWrites["SPX"] = []*PendingWrite{{
+		Ticker:     "SPX",
+		Timestamp:  base + 120,
+		Scalars:    map[string]interface{}{"spot": 7400.0},
+		Profiles:   map[string]interface{}{"classic_zero": ladder},
+		Date:       date,
+		EndpointTS: map[string]float64{"classic_zero": base},
+	}}
+	dw.mu.Unlock()
+	if err := dw.FlushTicker("SPX"); err != nil {
+		t.Fatal(err)
+	}
+
+	path := ProfileDBPath(dw.getDBPath("SPX", date))
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var ts float64
+	if err := db.QueryRow(`SELECT timestamp FROM endpoint_profile WHERE endpoint = 'classic_zero'`).Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	if ts != base {
+		t.Fatalf("ladder stored at %v, want its own vendor time %v (not the merged %v)", ts, base, base+120)
+	}
+}
+
+// MGT-010 acceptance: three identical ladders 5 s apart store one
+// endpoint_profile row (an unchanged ladder is skipped) but endpoint_seen
+// advances to the third vendor timestamp, so "unchanged" is distinguishable
+// from "no longer collected".
+func TestEndpointSeenAdvancesEvenWhenLadderUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers"), CollectAllEndpoints: true, ProfileSampleSeconds: 5}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 10, 0, 0, 0, et).Unix())
+	ladder := json.RawMessage(`{"strikes":[[6000,1,0,[1,2,3,4,5]]]}`)
+
+	for i := 0; i < 3; i++ {
+		ts := base + float64(5*i)
+		dw.mu.Lock()
+		dw.pendingWrites["SPX"] = []*PendingWrite{{
+			Ticker:     "SPX",
+			Timestamp:  ts,
+			Scalars:    map[string]interface{}{"spot": 7400.0},
+			Profiles:   map[string]interface{}{"classic_zero": ladder},
+			Date:       date,
+			EndpointTS: map[string]float64{"classic_zero": ts},
+		}}
+		dw.mu.Unlock()
+		if err := dw.FlushTicker("SPX"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path := ProfileDBPath(dw.getDBPath("SPX", date))
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile WHERE endpoint = 'classic_zero'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	// The first is a full ladder; the next two are identical and skipped.
+	if rows != 1 {
+		t.Fatalf("endpoint_profile rows = %d, want 1 (identical ladders skipped)", rows)
+	}
+	var vendorTS float64
+	if err := db.QueryRow(`SELECT vendor_ts FROM endpoint_seen WHERE endpoint = 'classic_zero'`).Scan(&vendorTS); err != nil {
+		t.Fatal(err)
+	}
+	if vendorTS != base+10 {
+		t.Fatalf("endpoint_seen vendor_ts = %v, want the third timestamp %v", vendorTS, base+10)
+	}
+}
+
+// MGT-004: a level field that arrives as 0 is the vendor placeholder and must
+// not reach the database. Writing through the ingest path (WriteDataEntry) drops
+// it, so the newest row reads back as NULL, not 0. This replaces the assertion
+// that a stored 0 is a value, which pinned the vendor placeholder as truth.
+func TestLoadTickerDataDropsPlaceholderZeroGamma(t *testing.T) {
 	dir := t.TempDir()
 	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
 	dw := NewDataWriter(settings, func(string, string) {})
@@ -479,22 +598,15 @@ func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
 	when := time.Date(2026, 10, 16, 11, 0, 0, 0, et)
 	date := time.Date(when.Year(), when.Month(), when.Day(), 0, 0, 0, 0, et)
 	base := float64(when.Unix())
-	dw.mu.Lock()
-	dw.pendingWrites["SPX"] = []*PendingWrite{
-		{
-			Ticker:    "SPX",
-			Timestamp: base,
-			Scalars:   map[string]interface{}{"spot": 10.0, "zero_gamma": 12.0},
-			Date:      date,
-		},
-		{
-			Ticker:    "SPX",
-			Timestamp: base + 1,
-			Scalars:   map[string]interface{}{"spot": 10.0, "zero_gamma": 0.0},
-			Date:      date,
-		},
+
+	// A real level, then a placeholder zero. isActive flushes each so the newest
+	// row is the one with the placeholder.
+	if err := dw.WriteDataEntry("SPX", base, map[string]interface{}{"spot": 10.0, "zero_gamma": 12.0}, true); err != nil {
+		t.Fatal(err)
 	}
-	dw.mu.Unlock()
+	if err := dw.WriteDataEntry("SPX", base+1, map[string]interface{}{"spot": 10.0, "zero_gamma": 0.0}, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := dw.FlushTicker("SPX"); err != nil {
 		t.Fatal(err)
 	}
@@ -505,9 +617,26 @@ func TestLoadTickerDataKeepsStoredZeroGamma(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zg, _ := latest["zero_gamma"].([]interface{})
-	if len(zg) != 1 || zg[0] != 0.0 {
-		t.Fatalf("zero_gamma = %#v, want stored 0", latest["zero_gamma"])
+	if zg, ok := latest["zero_gamma"].([]interface{}); ok {
+		for _, v := range zg {
+			if v != nil {
+				t.Fatalf("placeholder zero_gamma reached the DB as %#v", v)
+			}
+		}
+	}
+	// The first row's real level must still be stored.
+	chart, _, err := dl.LoadChartData("SPX", date, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chart["zero_gamma"]) != 2 {
+		t.Fatalf("rows = %d, want 2", len(chart["zero_gamma"]))
+	}
+	if chart["zero_gamma"][0] != 12.0 {
+		t.Fatalf("real level lost: %#v", chart["zero_gamma"])
+	}
+	if !math.IsNaN(chart["zero_gamma"][1]) {
+		t.Fatalf("placeholder stored as %v, want NaN", chart["zero_gamma"][1])
 	}
 }
 

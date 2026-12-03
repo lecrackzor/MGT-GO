@@ -47,6 +47,84 @@ type DataCollectionCoordinator struct {
 	// ladder endpoint along with it.
 	ladderMu        sync.Mutex
 	lastLadderFetch map[string]time.Time
+
+	// ingest holds the per-ticker acceptance counters. The ingest gate in Chunk
+	// B decides whether a sample is written; every decision is counted here so
+	// "why is this day thin" is answerable from one object instead of a log dig.
+	ingestMu sync.Mutex
+	ingest   IngestStats
+}
+
+// IngestStats counts what the ingest gate did, keyed per ticker. Each map is
+// ticker -> count; a missing entry is zero.
+//
+//	Accepted             samples written
+//	RejectedStale        fetch time - vendor time exceeded MaxSampleAge
+//	RejectedOutOfSession vendor time outside [open-60s, close+60s]
+//	RejectedNoTimestamp  the payload carried no timestamp
+//	PlaceholderZero      a level field arrived as 0 and was nulled
+//	OwnerMissing         the owning endpoint did not answer this poll
+type IngestStats struct {
+	Accepted             map[string]int64
+	RejectedStale        map[string]int64
+	RejectedOutOfSession map[string]int64
+	RejectedNoTimestamp  map[string]int64
+	PlaceholderZero      map[string]int64
+	OwnerMissing         map[string]int64
+}
+
+// newIngestStats returns a stats object with every map allocated.
+func newIngestStats() IngestStats {
+	return IngestStats{
+		Accepted:             make(map[string]int64),
+		RejectedStale:        make(map[string]int64),
+		RejectedOutOfSession: make(map[string]int64),
+		RejectedNoTimestamp:  make(map[string]int64),
+		PlaceholderZero:      make(map[string]int64),
+		OwnerMissing:         make(map[string]int64),
+	}
+}
+
+// bumpIngest increments one counter for a ticker under the ingest lock. A
+// coordinator built with a zero value (a unit test of aggregateResults) has nil
+// maps, so the whole set is initialised on first use.
+func (dcc *DataCollectionCoordinator) bumpIngest(pick func(*IngestStats) map[string]int64, ticker string) {
+	dcc.ingestMu.Lock()
+	if dcc.ingest.Accepted == nil {
+		dcc.ingest = newIngestStats()
+	}
+	pick(&dcc.ingest)[ticker]++
+	dcc.ingestMu.Unlock()
+}
+
+// IngestSnapshot returns a copy of the counters so a caller can log or serve it
+// without holding the lock.
+func (dcc *DataCollectionCoordinator) IngestSnapshot() IngestStats {
+	dcc.ingestMu.Lock()
+	defer dcc.ingestMu.Unlock()
+	if dcc.ingest.Accepted == nil {
+		dcc.ingest = newIngestStats()
+	}
+	out := newIngestStats()
+	copyCounts := func(dst, src map[string]int64) {
+		for k, v := range src {
+			dst[k] = v
+		}
+	}
+	copyCounts(out.Accepted, dcc.ingest.Accepted)
+	copyCounts(out.RejectedStale, dcc.ingest.RejectedStale)
+	copyCounts(out.RejectedOutOfSession, dcc.ingest.RejectedOutOfSession)
+	copyCounts(out.RejectedNoTimestamp, dcc.ingest.RejectedNoTimestamp)
+	copyCounts(out.PlaceholderZero, dcc.ingest.PlaceholderZero)
+	copyCounts(out.OwnerMissing, dcc.ingest.OwnerMissing)
+	// Placeholder zeros are counted on the writer (splitCollectedFields runs
+	// there), so read its per-ticker totals rather than duplicating them.
+	if dcc.dataWriter != nil {
+		for ticker, n := range dcc.dataWriter.PlaceholderZeroCounts() {
+			out.PlaceholderZero[ticker] = n
+		}
+	}
+	return out
 }
 
 // NewDataCollectionCoordinator creates a new data collection coordinator
@@ -73,6 +151,7 @@ func NewDataCollectionCoordinator(
 		currentMarketDate:   utils.GetMarketDate(),
 		dateMonitorStopChan: nil, // Will be created when monitor starts
 		lastLadderFetch:     make(map[string]time.Time),
+		ingest:              newIngestStats(),
 	}
 }
 
@@ -410,27 +489,72 @@ func (dcc *DataCollectionCoordinator) recordRequestOutcome(
 	tracker.RecordRequest(endpoint, now, headers)
 }
 
-// keepChartScalar reports whether this endpoint may write the shared chart column.
-// Lower rank wins. A field with no owner list keeps the previous last-write behavior.
-func keepChartScalar(written map[string]map[string]int, ticker, endpoint, field string) bool {
+// tiers returns the account's subscription tiers, which decide column owners.
+func (dcc *DataCollectionCoordinator) tiers() []string {
+	if dcc.querySystem == nil {
+		return nil
+	}
+	if s := dcc.querySystem.Settings(); s != nil {
+		return s.APISubscriptionTiers
+	}
+	return nil
+}
+
+// keepChartScalar reports whether this endpoint may write the shared chart
+// column. Only the column's owner endpoint (for the account's tiers) may write
+// it; a field with no fixed owner keeps the old last-write behaviour.
+//
+// This is stricter than "lowest rank present wins": if classic_zero failed this
+// poll, state_zero must not stand in for it — a 1 DTE level is not a 0 DTE
+// zero-gamma. The column is left NULL, counted as OwnerMissing, and a later
+// poll with the real owner fills it.
+func keepChartScalar(written map[string]map[string]int, ticker, endpoint, field string, tiers []string) (allowed bool, ownerMissing bool) {
 	owners, owned := api.ChartScalarSource(field)
 	if !owned {
-		return true
+		return true, false
+	}
+	// No tier information (a bare coordinator, e.g. a unit test of the merge)
+	// means "every rank is allowed": fall back to lowest-rank-present-wins.
+	if len(tiers) == 0 {
+		rank, ok := owners[endpoint]
+		if !ok {
+			return false, false
+		}
+		ranks := written[ticker]
+		if ranks == nil {
+			ranks = make(map[string]int)
+			written[ticker] = ranks
+		}
+		if prev, seen := ranks[field]; seen && rank >= prev {
+			return false, false
+		}
+		ranks[field] = rank
+		return true, false
+	}
+	owner, hasOwner := api.OwnerEndpoint(field, tiers)
+	if !hasOwner {
+		// No tier owns this column, so nobody writes it.
+		return false, true
+	}
+	if endpoint != owner {
+		return false, false // a non-owner endpoint simply has nothing to say
 	}
 	rank, ok := owners[endpoint]
 	if !ok {
-		return false
+		return false, true
 	}
 	ranks := written[ticker]
 	if ranks == nil {
 		ranks = make(map[string]int)
 		written[ticker] = ranks
 	}
-	if prev, seen := ranks[field]; seen && rank >= prev {
-		return false
+	// The owner may write each column once per poll; a duplicate from the same
+	// endpoint (planned twice) does not overwrite.
+	if _, seen := ranks[field]; seen {
+		return false, false
 	}
 	ranks[field] = rank
-	return true
+	return true, false
 }
 
 // aggregateResults merges endpoint payloads in the order they were planned.
@@ -447,6 +571,10 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 	newest := make(map[string]float64)
 	haveTS := make(map[string]bool)
 	scalarRank := make(map[string]map[string]int)
+	// Per-ticker map of endpoint -> that endpoint's own vendor timestamp. It is
+	// carried out of the merge under "_endpoint_ts" so the writer can stamp
+	// each ladder correctly.
+	endpointTS := make(map[string]map[string]float64)
 
 	for _, query := range queries {
 		data, exists := tickerData[query.Ticker]
@@ -460,6 +588,14 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 		}
 		if ts, ok := floatFrom(result["timestamp"]); ok {
 			ts = unixSeconds(ts)
+			// Keep each endpoint's own vendor timestamp alongside the merged row
+			// time, so a stale ladder is stored at its real time, not the newest.
+			m := endpointTS[query.Ticker]
+			if m == nil {
+				m = make(map[string]float64)
+				endpointTS[query.Ticker] = m
+			}
+			m[query.Endpoint] = ts
 			if !haveTS[query.Ticker] || ts > newest[query.Ticker] {
 				newest[query.Ticker] = ts
 				haveTS[query.Ticker] = true
@@ -480,7 +616,7 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 				continue
 			}
 			endpointPayload[key] = value
-			if keepChartScalar(scalarRank, query.Ticker, query.Endpoint, key) {
+			if allowed, _ := keepChartScalar(scalarRank, query.Ticker, query.Endpoint, key, dcc.tiers()); allowed {
 				data[key] = value
 			}
 		}
@@ -493,9 +629,26 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 			profs[query.Endpoint] = endpointPayload
 		}
 	}
+
+	// A chart column the strict-ownership gate left NULL: its owner endpoint did
+	// not answer this poll (or answered without the value). Count it per field so
+	// a silent owner failure is visible instead of showing as "thin data".
+	for ticker, fields := range tickerData {
+		for _, field := range chartScalarFields() {
+			if _, ok := fields[field]; ok {
+				continue
+			}
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.OwnerMissing }, ticker+":"+field)
+		}
+	}
 	for ticker, data := range tickerData {
 		if haveTS[ticker] {
 			data["timestamp"] = newest[ticker]
+		}
+		// The per-endpoint times ride out of the merge under a private key. The
+		// writer reads and removes it; it must never be stored as a scalar.
+		if m := endpointTS[ticker]; len(m) > 0 {
+			data["_endpoint_ts"] = m
 		}
 	}
 
@@ -538,6 +691,12 @@ func isProfileValue(v interface{}) bool {
 	}
 }
 
+// chartScalarFields are the level columns a chart reads and that at least one
+// endpoint must supply. A missing one is an OwnerMissing event.
+func chartScalarFields() []string {
+	return []string{"spot", "zero_gamma", "major_pos_vol", "major_neg_vol"}
+}
+
 func isBlank(v interface{}) bool {
 	if v == nil {
 		return true
@@ -548,6 +707,40 @@ func isBlank(v interface{}) bool {
 	}
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) == 0 || string(trimmed) == "null"
+}
+
+// sessionSlackSeconds is how far outside [open, close] a sample may be stamped
+// and still be in-session. The first poll after the open lands a second or two
+// before 09:30 by clock skew, and should not be rejected for it.
+const sessionSlackSeconds = 60
+
+// rejectSample decides whether a live sample must be dropped, and returns why:
+// "stale" (older than MaxSampleAgeSeconds) or "out_of_session" (its vendor time
+// is outside the current session). "" means accept. Recovery passes never call
+// this: they carry their own date and range.
+func (dcc *DataCollectionCoordinator) rejectSample(ticker string, vendorTS, fetchedAt float64) string {
+	settings := dcc.querySystem.Settings()
+	maxAge := config.DefaultMaxSampleAgeSeconds
+	if settings != nil && settings.MaxSampleAgeSeconds > 0 {
+		maxAge = settings.MaxSampleAgeSeconds
+	}
+	// A snapshot stamped in the future relative to fetch is as wrong as an old
+	// one; the age test below is one-sided on purpose (vendorTS <= fetchedAt).
+	if fetchedAt-vendorTS > float64(maxAge) {
+		return "stale"
+	}
+
+	// The session the sample belongs to is the market date at fetch time, with
+	// the 8:30 ET rollover already applied, so a 07:59 pre-open snapshot maps to
+	// the previous session rather than being compared against "today".
+	fetchedET := time.Unix(int64(fetchedAt), 0).In(utils.GetMarketTimezone())
+	openAt, closeAt := utils.MarketOpenCloseTimes(utils.GetMarketDateForDate(fetchedET))
+	lo := float64(openAt.Unix()) - sessionSlackSeconds
+	hi := float64(closeAt.Unix()) + sessionSlackSeconds
+	if vendorTS < lo || vendorTS > hi {
+		return "out_of_session"
+	}
+	return ""
 }
 
 // ProcessCompletedTickerData writes completed ticker data.
@@ -563,7 +756,26 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 			timestampSeconds = apiTimestamp
 		}
 	} else {
-		timestampSeconds = currentTime
+		// MGT-007: no vendor timestamp. Never stamp it with time.Now() — that
+		// fabricates a collection time the vendor did not give, and it silently
+		// files the sample wherever the fetch happened to run. Drop and count.
+		dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedNoTimestamp }, ticker)
+		return
+	}
+
+	// MGT-006: session and age gate. A live poll's sample must be stamped inside
+	// the current session (a little slack for the first second) and must not be
+	// older than MaxSampleAgeSeconds. The opening poll otherwise receives the
+	// vendor's pre-open snapshot and files it 16 hours out of session.
+	if reason := dcc.rejectSample(ticker, timestampSeconds, currentTime); reason != "" {
+		switch reason {
+		case "stale":
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, ticker)
+		default:
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedOutOfSession }, ticker)
+		}
+		dcc.logf("coordinator", "Rejecting %s sample at %.0f: %s", ticker, timestampSeconds, reason)
+		return
 	}
 
 	// Check if shutting down
@@ -585,8 +797,15 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 	}
 
 	isActive := priority == 0
+	// Accepted: the sample has a vendor timestamp, is in session, and is fresh.
+	dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.Accepted }, ticker)
 	dcc.logf("coordinator", "Writing %s (timestamp: %.0f, fields: %d, priority: %d)",
 		ticker, timestampSeconds, len(data), priority)
+	if dcc.dataWriter == nil {
+		// A coordinator built without a writer (tests, or a failed startup)
+		// still counts the sample; there is simply nowhere to put it.
+		return
+	}
 	go func() {
 		if err := dcc.dataWriter.WriteDataEntry(ticker, timestampSeconds, data, isActive); err != nil {
 			dcc.logf("error", "Write failed for %s: %v", ticker, err)

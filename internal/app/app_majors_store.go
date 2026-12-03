@@ -44,14 +44,20 @@ func majorLevelsFromSamples(timestamps database.ChartSeries, samples []api.HistM
 	out := make([]database.MajorLevel, 0, len(timestamps))
 	for i, ts := range timestamps {
 		c, p := call[i], put[i]
-		if !isLevelValue(c) && !isLevelValue(p) {
+		hasC, hasP := isLevelValue(c), isLevelValue(p)
+		if !hasC && !hasP {
+			// The feed had neither side for this bar: nothing to say.
 			continue
 		}
-		if !isLevelValue(c) {
-			c = 0
+		// A missing side is the NaN sentinel, so FillMajorLevels writes NULL and
+		// a later sample can still fill it. Writing 0 here would be permanent:
+		// the fill only touches NULL columns, so a fabricated 0 could never be
+		// replaced, and it would read as a real level on the chart.
+		if !hasC {
+			c = database.MajorLevelMissing
 		}
-		if !isLevelValue(p) {
-			p = 0
+		if !hasP {
+			p = database.MajorLevelMissing
 		}
 		out = append(out, database.MajorLevel{Timestamp: ts, Call: c, Put: p})
 	}

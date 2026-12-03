@@ -44,8 +44,37 @@ type DataWriter struct {
 	failNextProfileFlush atomic.Bool
 
 	// Background flusher
-	stopChan chan struct{}
-	wg       sync.WaitGroup
+	stopChan  chan struct{}
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+
+	// placeholderZeros counts, per ticker, level fields dropped at ingest for
+	// arriving as 0 (the vendor placeholder). It is the write-side count the
+	// ingest stats report; the read side masks stored zeros separately.
+	placeholderMu    sync.Mutex
+	placeholderZeros map[string]int64
+}
+
+// addPlaceholderZeros records n placeholder level zeros for a ticker.
+func (dw *DataWriter) addPlaceholderZeros(ticker string, n int) {
+	dw.placeholderMu.Lock()
+	if dw.placeholderZeros == nil {
+		dw.placeholderZeros = make(map[string]int64)
+	}
+	dw.placeholderZeros[ticker] += int64(n)
+	dw.placeholderMu.Unlock()
+}
+
+// PlaceholderZeroCounts returns a copy of the placeholder-zero counts per ticker.
+func (dw *DataWriter) PlaceholderZeroCounts() map[string]int64 {
+	dw.placeholderMu.Lock()
+	defer dw.placeholderMu.Unlock()
+	out := make(map[string]int64, len(dw.placeholderZeros))
+	for k, v := range dw.placeholderZeros {
+		out[k] = v
+	}
+	return out
 }
 
 // SetSettings replaces the settings used when deciding which ladders to keep.
@@ -83,6 +112,11 @@ type PendingWrite struct {
 	Scalars   map[string]interface{}
 	Profiles  map[string]interface{}
 	Date      time.Time
+	// EndpointTS is each endpoint's own vendor timestamp for this sample. A
+	// ladder is stored at its endpoint's timestamp, not the merged row
+	// timestamp, so a stale ladder is not stamped fresh by a faster sibling.
+	// Empty when the caller did not supply per-endpoint times.
+	EndpointTS map[string]float64
 }
 
 // NewDataWriter creates a new data writer
@@ -177,9 +211,21 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	// Note: We unlock before calling shouldFlush() to avoid deadlock
 	// shouldFlush() needs its own read lock, and we can't hold a write lock while acquiring a read lock
 
-	scalars, profiles := splitCollectedFields(data)
+	// Pull the per-endpoint vendor times out before the split: they are not a
+	// scalar or a ladder, they tell flushProfiles which timestamp each ladder
+	// belongs at.
+	var endpointTS map[string]float64
+	if m, ok := data["_endpoint_ts"].(map[string]float64); ok {
+		endpointTS = m
+		delete(data, "_endpoint_ts")
+	}
+	scalars, profiles, placeholders := splitCollectedFieldsCounted(data)
 	scalarCount := len(scalars)
 	profileCount := len(profiles)
+	if placeholders > 0 {
+		dw.addPlaceholderZeros(ticker, placeholders)
+		dw.logf("writer", "WriteDataEntry: dropped %d placeholder level zero(s) for %s", placeholders, ticker)
+	}
 
 	dw.logf("writer", "WriteDataEntry: Extracted %d scalars, %d profiles for %s",
 		scalarCount, profileCount, ticker)
@@ -212,11 +258,12 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	}
 
 	queued := &PendingWrite{
-		Ticker:    ticker,
-		Timestamp: timestamp,
-		Scalars:   scalars,
-		Profiles:  profiles,
-		Date:      entryDate,
+		Ticker:     ticker,
+		Timestamp:  timestamp,
+		Scalars:    scalars,
+		Profiles:   profiles,
+		Date:       entryDate,
+		EndpointTS: endpointTS,
 	}
 	dw.pendingWrites[ticker] = append(dw.pendingWrites[ticker], queued)
 
@@ -671,7 +718,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			list := samples[endpoint]
 			key := profileHeadKey(path, endpoint)
 			head, ok := dw.cachedProfileHead(key)
-			if !ok || head.at <= 0 || list[len(list)-1].write.Timestamp-head.at >= sampleSeconds-profileSampleSlack {
+			if !ok || head.at <= 0 || list[len(list)-1].ts-head.at >= sampleSeconds-profileSampleSlack {
 				due = true
 				break
 			}
@@ -734,12 +781,49 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 	}
 	defer stmt.Close()
 
+	// endpoint_seen records, per endpoint, the newest vendor timestamp and fetch
+	// time seen. It is upserted for every endpoint in the batch *before* the
+	// cadence and unchanged-skip checks below, so "unchanged since 10:02" and
+	// "collection stopped at 10:02" are distinguishable. endpoint_profile only
+	// shows the second case.
+	// Older profile files predate endpoint_seen; create it here so the upsert
+	// below always has a table to write.
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS endpoint_seen (
+			endpoint TEXT PRIMARY KEY,
+			vendor_ts REAL NOT NULL,
+			fetched_at REAL NOT NULL
+		) WITHOUT ROWID
+	`); err != nil {
+		return fmt.Errorf("failed to ensure endpoint_seen table: %w", err)
+	}
+	seenStmt, err := tx.Prepare(`
+		INSERT INTO endpoint_seen (endpoint, vendor_ts, fetched_at) VALUES (?, ?, ?)
+		ON CONFLICT(endpoint) DO UPDATE SET
+			vendor_ts = excluded.vendor_ts, fetched_at = excluded.fetched_at
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to prepare endpoint_seen insert: %w", err)
+	}
+	fetchedAt := float64(time.Now().Unix())
+
 	for _, endpoint := range order {
 		head := heads[endpoint]
 		list := samples[endpoint]
+		if len(list) > 0 {
+			newest := list[len(list)-1].ts
+			if newest <= 0 {
+				newest = fetchedAt
+			}
+			if _, err := seenStmt.Exec(endpoint, newest, fetchedAt); err != nil {
+				seenStmt.Close()
+				return fmt.Errorf("failed to record endpoint_seen %s: %w", endpoint, err)
+			}
+		}
 		for i, sample := range list {
 			next, err := json.Marshal(sample.value)
 			if err != nil {
+				seenStmt.Close()
 				return err
 			}
 			next = normalizeProfile(next)
@@ -747,7 +831,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			// The last sample of a forced flush is always stored so a day never
 			// ends on a skipped cadence tick.
 			if !force || i != len(list)-1 {
-				if head.at > 0 && sample.write.Timestamp-head.at < sampleSeconds-profileSampleSlack {
+				if head.at > 0 && sample.ts-head.at < sampleSeconds-profileSampleSlack {
 					continue
 				}
 			}
@@ -764,7 +848,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			}
 			head.body = next
 			head.chain = nextChain
-			head.at = sample.write.Timestamp
+			head.at = sample.ts
 			if skip {
 				continue
 			}
@@ -772,7 +856,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			if err != nil {
 				return err
 			}
-			if _, err := stmt.Exec(sample.write.Timestamp, endpoint, payload); err != nil {
+			if _, err := stmt.Exec(sample.ts, endpoint, payload); err != nil {
 				tx.Rollback()
 				dw.pool.Discard(path)
 				dw.forgetProfileHeads(path)
@@ -839,7 +923,15 @@ func profileSamples(settings *config.Settings, pending []*PendingWrite) (map[str
 			if _, ok := samples[endpoint]; !ok {
 				order = append(order, endpoint)
 			}
-			samples[endpoint] = append(samples[endpoint], profileSample{write: write, value: write.Profiles[endpoint]})
+			// Each ladder is stamped at its endpoint's own vendor time when the
+			// caller supplied it; a stale gamma_zero ladder must not inherit the
+			// newer time of classic_zero. The merged row timestamp is the
+			// fallback for a caller that did not record per-endpoint times.
+			ts := write.Timestamp
+			if t, ok := write.EndpointTS[endpoint]; ok && t > 0 {
+				ts = t
+			}
+			samples[endpoint] = append(samples[endpoint], profileSample{write: write, value: write.Profiles[endpoint], ts: ts})
 		}
 	}
 	sort.Strings(order)
@@ -849,6 +941,9 @@ func profileSamples(settings *config.Settings, pending []*PendingWrite) (map[str
 type profileSample struct {
 	write *PendingWrite
 	value interface{}
+	// ts is the timestamp this ladder is stored at: the endpoint's own vendor
+	// time, not the merged row time.
+	ts float64
 }
 
 // ProfileSampleSeconds reads the ladder cadence. 1 restores per-poll ladders.
@@ -871,8 +966,16 @@ func ProfileSampleSeconds(settings *config.Settings) float64 {
 // Numeric zeros are kept. Nulls, empty strings, and false are not columns.
 // Array and object values stay as raw JSON when the fetch captured them that way.
 func splitCollectedFields(data map[string]interface{}) (map[string]interface{}, map[string]interface{}) {
+	scalars, profiles, _ := splitCollectedFieldsCounted(data)
+	return scalars, profiles
+}
+
+// splitCollectedFieldsCounted is splitCollectedFields, also returning how many
+// level columns arrived as a placeholder zero and were dropped.
+func splitCollectedFieldsCounted(data map[string]interface{}) (map[string]interface{}, map[string]interface{}, int) {
 	scalars := make(map[string]interface{})
 	profiles := make(map[string]interface{})
+	placeholders := 0
 
 	if prof, ok := data["profiles"].(map[string]interface{}); ok {
 		for key, value := range prof {
@@ -898,10 +1001,18 @@ func splitCollectedFields(data map[string]interface{}) (map[string]interface{}, 
 			if v == nil || v == "" || v == false {
 				continue
 			}
+			// A level column's literal 0 is the vendor's placeholder, not a
+			// price: drop it so the column stays NULL and draws as a gap.
+			if keep, placeholder := dropPlaceholderZero(key, v); !keep {
+				if placeholder {
+					placeholders++
+				}
+				continue
+			}
 			scalars[key] = v
 		}
 	}
-	return scalars, profiles
+	return scalars, profiles, placeholders
 }
 
 func sortedKeys(fields map[string]interface{}) []string {
@@ -1091,6 +1202,14 @@ func (dw *DataWriter) deduplicateWrites(writes []*PendingWrite, tolerance float6
 // Close stops the background flusher, flushes all pending writes, and closes
 // all connections. Ensures data is on disk and WAL files are cleaned up.
 func (dw *DataWriter) Close() error {
+	dw.closeOnce.Do(func() { dw.closeErr = dw.close() })
+	return dw.closeErr
+}
+
+// close does the actual shutdown, once. Close is idempotent so a test that also
+// closes via t.Cleanup, or a second call after an error path, cannot panic on a
+// closed stop channel.
+func (dw *DataWriter) close() error {
 	dw.debugPrint("DataWriter: Closing - flushing all pending writes", "writer")
 
 	// Stop the background flusher first so it doesn't race with final flushes
