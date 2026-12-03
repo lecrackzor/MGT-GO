@@ -989,12 +989,15 @@ function captureWindow() {
             }
 
             // The level transforms live in js/shared/levels.js (loaded before this
-            // file and unit-tested with `node --test`). Fall back to a no-op that
-            // keeps the raw series if the script did not load, so a stale page
+            // file and unit-tested with `node --test`). MGT-014: the "5-minute
+            // average" is a 300-SECOND window, not 300 samples, so a sparse day
+            // and a 1 Hz day give the same average at the same timestamps. Fall
+            // back to the raw series if the script did not load, so a stale page
             // still draws rather than throwing.
+            const LEVEL_AVERAGE_WINDOW_SECONDS = 300;
             function movingAverage(times, values) {
                 const T = (typeof window !== 'undefined' && window.LevelTransforms) || null;
-                if (T) return T.movingAverageSeconds(times, values, 300, levelHistoryWarmupDrop());
+                if (T) return T.movingAverageSeconds(times, values, LEVEL_AVERAGE_WINDOW_SECONDS, levelHistoryWarmupDrop());
                 return values.slice(0);
             }
 
