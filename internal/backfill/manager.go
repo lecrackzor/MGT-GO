@@ -779,6 +779,13 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	if err := m.writeRecovered(ticker, date, settings, scalars, flat, report); err != nil {
 		return report.Scalars, report.Ladders, report.LadderBytes, 1, err
 	}
+	// A settled day is never retried. If the pass recovered nothing — every
+	// sample filtered out, or a payload whose timestamp key was missing — that
+	// is a silent parse failure, not a completed download, so leave the day
+	// open and let the next pass retry instead of recording success.
+	if report.Scalars+report.Ladders == 0 {
+		return 0, 0, 0, 1, fmt.Errorf("archive for %s recovered no rows", dateStr)
+	}
 	store.set(dateStr, ticker, record{
 		Source:      "eod",
 		ArchiveDate: dateStr,
