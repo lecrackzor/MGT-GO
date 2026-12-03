@@ -508,10 +508,26 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		return result, nil
 	}
 
+	// The newest row's own timestamp, used as the as-of time for every field
+	// that carries a value from that row.
+	var rowTS float64
+	if idx := indexOf(existingRequiredColumns, "timestamp"); idx >= 0 {
+		if f, ok := values[idx].(float64); ok {
+			rowTS = f
+		}
+	}
+
 	// Add to result - only for columns that exist and were queried. A level
 	// field stored as 0 by an older build reads back as NULL, the same "missing"
 	// the new ingest path writes, so the main window shows "—" not a fake level.
+	// A field's own as-of timestamp is reported in "<field>_asof" so the UI can
+	// show its age.
+	missing := make([]string, 0, 4)
 	for i, col := range existingRequiredColumns {
+		if col == "timestamp" {
+			result[col] = []interface{}{values[i]}
+			continue
+		}
 		v := values[i]
 		if f, ok := v.(float64); ok {
 			if lv := levelValue(col, f); math.IsNaN(lv) {
@@ -519,13 +535,42 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 			}
 		}
 		result[col] = []interface{}{v}
+		if v != nil {
+			result[col+"_asof"] = []interface{}{rowTS}
+		} else {
+			missing = append(missing, col)
+		}
 	}
-	// Missing columns already have empty arrays from initialization above
 
-	// A NULL in the newest row is reported as NULL. Substituting an older value
-	// here would pair a stale number with this row's timestamp, so the main
-	// window would show a price from another minute as the current one. The UI
-	// renders "—" for a null instead.
+	// For a field that is NULL in the newest row, look back for the last non-null
+	// value, but only if it is recent (≤ MainWindowFallbackMaxAge). The value and
+	// its OWN timestamp are returned together in "<field>_asof", so the UI shows
+	// the real age; a fallback older than the window is dropped and the field
+	// stays null rather than pretending a stale number is current.
+	for _, col := range missing {
+		fieldCol := sanitizeFieldName(col)
+		q := fmt.Sprintf("SELECT %s, timestamp FROM ticker_data WHERE %s IS NOT NULL AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 1",
+			fieldCol, fieldCol)
+		var val, ts sql.NullFloat64
+		err := db.QueryRow(q, openAt, closeAt).Scan(&val, &ts)
+		if err != nil {
+			continue
+		}
+		if !val.Valid || !ts.Valid {
+			continue
+		}
+		// A stored level 0 is the vendor placeholder, not a value; it cannot be
+		// the fallback either.
+		if math.IsNaN(levelValue(col, val.Float64)) {
+			continue
+		}
+		if rowTS-ts.Float64 > MainWindowFallbackMaxAge {
+			dl.logf("loader", "LoadTickerData: %s %s fallback is %.0fs old, dropped", ticker, col, rowTS-ts.Float64)
+			continue
+		}
+		result[col] = []interface{}{val.Float64}
+		result[col+"_asof"] = []interface{}{ts.Float64}
+	}
 
 	result["out_of_session"] = outOfSession
 	if outOfSession > 0 {

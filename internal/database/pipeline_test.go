@@ -440,9 +440,11 @@ func TestLoadChartDataExcludesOutOfSessionRows(t *testing.T) {
 	}
 }
 
-// MGT-002: a NULL on the newest row must not be filled from an older row.
-// Pairing 5000 with the newest timestamp would show a stale price as current.
-func TestLoadTickerDataDoesNotSubstituteStaleValue(t *testing.T) {
+// MGT-002 + MGT-013: a NULL on the newest row may fall back to an older value,
+// but never as if it were current. The value must be paired with its OWN as-of
+// timestamp, not the newest row's, and beyond the 15-minute window it is
+// dropped entirely (TestMainWindowReportsFallbackAge covers the drop).
+func TestLoadTickerDataFallbackCarriesItsOwnAge(t *testing.T) {
 	dir := t.TempDir()
 	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
 	dw := NewDataWriter(settings, func(string, string) {})
@@ -471,15 +473,15 @@ func TestLoadTickerDataDoesNotSubstituteStaleValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := json.Marshal(latestData["spot"])
-	if err != nil {
-		t.Fatal(err)
+	spot, _ := latestData["spot"].([]interface{})
+	if len(spot) != 1 || spot[0] != 5000.0 {
+		t.Fatalf("spot = %#v, want 5000 within the 15-minute window", latestData["spot"])
 	}
-	if bytes.Contains(encoded, []byte("5000")) {
-		t.Fatalf("spot was filled from an older row: %s", encoded)
-	}
-	if string(encoded) != "[null]" {
-		t.Fatalf("spot = %s, want [null]", encoded)
+	// The critical guarantee: 5000 is labelled with the EARLY row's time, so the
+	// UI shows its real age, never the newest timestamp.
+	asof, _ := latestData["spot_asof"].([]interface{})
+	if len(asof) != 1 || asof[0] != early {
+		t.Fatalf("spot_asof = %#v, want the early row %v (not the newest %v)", latestData["spot_asof"], early, latest)
 	}
 }
 
@@ -617,12 +619,17 @@ func TestLoadTickerDataDropsPlaceholderZeroGamma(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if zg, ok := latest["zero_gamma"].([]interface{}); ok {
-		for _, v := range zg {
-			if v != nil {
-				t.Fatalf("placeholder zero_gamma reached the DB as %#v", v)
-			}
-		}
+	// The newest row's zero_gamma is NULL (the placeholder was dropped at
+	// ingest), so the main window falls back to the real 12 one second earlier —
+	// legitimate under MGT-013 — but must label it with that earlier row's time,
+	// never the newest row's.
+	zg, _ := latest["zero_gamma"].([]interface{})
+	if len(zg) != 1 || zg[0] != 12.0 {
+		t.Fatalf("zero_gamma = %#v, want the real 12 within the window", latest["zero_gamma"])
+	}
+	asof, _ := latest["zero_gamma_asof"].([]interface{})
+	if len(asof) != 1 || asof[0] != base {
+		t.Fatalf("zero_gamma_asof = %#v, want the real level's row %v", latest["zero_gamma_asof"], base)
 	}
 	// The first row's real level must still be stored.
 	chart, _, err := dl.LoadChartData("SPX", date, 10, nil)

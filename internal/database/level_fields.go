@@ -31,6 +31,21 @@ func IsLevelField(field string) bool {
 	return LevelFields[field]
 }
 
+// MainWindowFallbackMaxAge bounds how old the last non-null value may be to
+// stand in for a NULL in the newest row. Older than this, the main window shows
+// "—" rather than a value whose real age the user cannot see.
+const MainWindowFallbackMaxAge = 15 * 60 // seconds
+
+// indexOf returns the position of name in list, or -1.
+func indexOf(list []string, name string) int {
+	for i, v := range list {
+		if v == name {
+			return i
+		}
+	}
+	return -1
+}
+
 // levelValue maps a level field's literal 0 to NaN (which encodes as JSON null
 // and draws as a gap) and leaves every other value alone. A non-level field is
 // returned unchanged so its real zeros survive the read.

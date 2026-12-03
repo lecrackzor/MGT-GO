@@ -1180,13 +1180,14 @@ function updateTickerRow(ticker, data) {
     const negGamma = getLatestValue(data, 'major_neg_vol');
     const netGamma = computeNetGamma(spot, posGamma, negGamma);
 
-    // The newest row can leave a field NULL. Show "—" for it instead of keeping
-    // whatever was on screen, so an old value is never read as the current one.
-    setCell(`${ticker}-spot`, spot);
-    setCell(`${ticker}-zero-gamma`, zeroGamma);
-    setCell(`${ticker}-pos-gamma`, posGamma);
-    setCell(`${ticker}-neg-gamma`, negGamma);
-    setCell(`${ticker}-net`, netGamma);
+    // Each field carries its own as-of time. A value older than three polling
+    // intervals is greyed with its age so a stale number is not read as live;
+    // "—" means no recent value at all.
+    setCell(`${ticker}-spot`, spot, asOfAgeSeconds(data, 'spot'));
+    setCell(`${ticker}-zero-gamma`, zeroGamma, asOfAgeSeconds(data, 'zero_gamma'));
+    setCell(`${ticker}-pos-gamma`, posGamma, asOfAgeSeconds(data, 'major_pos_vol'));
+    setCell(`${ticker}-neg-gamma`, negGamma, asOfAgeSeconds(data, 'major_neg_vol'));
+    setCell(`${ticker}-net`, netGamma, null);
     
     // Get API timestamp from data (when the data was actually collected)
     const timestamps = data.timestamp;
@@ -1210,13 +1211,50 @@ function getLatestValue(data, field) {
     return values[values.length - 1];
 }
 
-// Write a value into a table cell, or "—" when the field is null.
-function setCell(elementId, value) {
+// Age in seconds of a field's own value, from "<field>_asof", or null when the
+// field has no value or no as-of time.
+function asOfAgeSeconds(data, field) {
+    const asof = data[field + '_asof'];
+    if (!Array.isArray(asof) || asof.length === 0 || asof[0] == null) {
+        return null;
+    }
+    const ts = Number(asof[0]);
+    if (!Number.isFinite(ts)) {
+        return null;
+    }
+    return Math.max(0, Math.round(Date.now() / 1000 - ts));
+}
+
+// Write a value into a table cell, or "—" when the field is null. When the value
+// is stale (older than STALE_AFTER_SECONDS) grey it and append its age.
+const STALE_AFTER_SECONDS = 15; // 3 x a ~5 s refreshed row; the server also drops >15 min fallbacks
+function setCell(elementId, value, ageSeconds) {
     const cell = document.getElementById(elementId);
     if (!cell) {
         return;
     }
-    cell.textContent = value === null || value === undefined ? '—' : formatNumber(value);
+    if (value === null || value === undefined) {
+        cell.textContent = '—';
+        cell.className = '';
+        return;
+    }
+    if (typeof ageSeconds === 'number' && ageSeconds > STALE_AFTER_SECONDS) {
+        cell.textContent = `${formatNumber(value)} (${formatAge(ageSeconds)})`;
+        cell.className = 'stale';
+    } else {
+        cell.textContent = formatNumber(value);
+        cell.className = '';
+    }
+}
+
+// A compact age label: 45s, 12m, 1h05m.
+function formatAge(seconds) {
+    if (seconds < 60) return `${seconds}s`;
+    const m = Math.floor(seconds / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    const rem = m % 60;
+    return rem ? `${h}h${String(rem).padStart(2, '0')}m` : `${h}h`;
 }
 
 // Format number for display
