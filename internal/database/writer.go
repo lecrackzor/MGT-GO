@@ -1044,7 +1044,7 @@ func (dw *DataWriter) getDBPath(ticker string, date time.Time) string {
 	if dw.settings != nil {
 		dataDir = dw.settings.DataDirectory
 	}
-	return DBPath(dataDir, ticker, date, dw.debugPrint, "writer")
+	return EnsureDBDir(dataDir, ticker, date, dw.debugPrint, "writer")
 }
 
 // deduplicateWrites removes duplicate timestamps within tolerance
