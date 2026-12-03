@@ -220,6 +220,9 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 		delete(data, "_endpoint_ts")
 	}
 	scalars, profiles, placeholders := splitCollectedFieldsCounted(data)
+	// MGT-018: mark the row's provenance. A live poll is source 0. The backfill
+	// writer sets 1 (intraday) or 2 (eod) on the rows it inserts.
+	scalars["src"] = RowSourceLive
 	scalarCount := len(scalars)
 	profileCount := len(profiles)
 	if placeholders > 0 {
@@ -574,6 +577,7 @@ func (dw *DataWriter) writeChartRows(ticker string, date time.Time, writes []*Pe
 	// Pre-create expected chart columns even if not in current batch
 	// This prevents "no such column" errors when reading data before all fields are written
 	expectedChartColumns := []string{
+		"src", // MGT-018: row provenance
 		"spot",
 		"zero_gamma",
 		"major_pos_vol",

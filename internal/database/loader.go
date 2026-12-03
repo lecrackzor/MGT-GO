@@ -119,6 +119,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	// Only load columns needed for charts (explicitly exclude profiles_blob)
 	requiredColumns := []string{
 		"timestamp",
+		"src", // MGT-018: row provenance (0 live, 1 intraday, 2 eod)
 		"spot",
 		"zero_gamma",
 		"major_pos_vol",     // Positive gamma

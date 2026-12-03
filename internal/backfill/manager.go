@@ -493,7 +493,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 		}
 	}
 
-	if err := m.writeRecovered(ticker, date, settings, scalars, fills, report); err != nil {
+	if err := m.writeRecovered(ticker, date, settings, scalars, fills, report, database.RowSourceIntraday); err != nil {
 		return err
 	}
 	report.Majors += m.fillTickerMajors(ctx, ticker, date, nil)
@@ -794,7 +794,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	for _, endpoint := range endpoints {
 		flat = append(flat, fills[endpoint]...)
 	}
-	if err := m.writeRecovered(ticker, date, settings, scalars, flat, report); err != nil {
+	if err := m.writeRecovered(ticker, date, settings, scalars, flat, report, database.RowSourceEOD); err != nil {
 		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
 	}
 	// A settled day is never retried. If the pass recovered nothing — every
@@ -817,10 +817,10 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 
 // writeRecovered writes the chart rows first, then the ladders into the
 // additive fill table. Neither write can change a live row or a live chain.
-func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config.Settings, scalars map[float64]map[string]interface{}, fills []database.LadderFill, report *Report) error {
+func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config.Settings, scalars map[float64]map[string]interface{}, fills []database.LadderFill, report *Report, source int) error {
 	rows := flattenScalars(scalars)
 	if len(rows) > 0 {
-		written, err := m.writer.WriteBackfillScalars(ticker, date, rows)
+		written, err := m.writer.WriteBackfillScalars(ticker, date, rows, source)
 		if err != nil {
 			return fmt.Errorf("chart rows: %w", err)
 		}
