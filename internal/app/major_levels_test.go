@@ -48,11 +48,13 @@ func TestMajorLevelsFromSamplesKeepsOneSidedLevels(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("levels = %+v, want 2 bars (the empty sample is skipped)", got)
 	}
-	if got[0].Call != 100 || got[0].Put != 0 {
-		t.Fatalf("bar 0 = %+v, want call only", got[0])
+	// MGT-005: a missing side is the NaN sentinel (written as NULL), not 0. A
+	// fabricated 0 would be a real level and could never be refilled.
+	if got[0].Call != 100 || !math.IsNaN(got[0].Put) {
+		t.Fatalf("bar 0 = %+v, want call 100 with a missing put", got[0])
 	}
-	if got[1].Call != 0 || got[1].Put != 90 {
-		t.Fatalf("bar 1 = %+v, want put only", got[1])
+	if !math.IsNaN(got[1].Call) || got[1].Put != 90 {
+		t.Fatalf("bar 1 = %+v, want put 90 with a missing call", got[1])
 	}
 }
 
