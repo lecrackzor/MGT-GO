@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -122,19 +123,27 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 		return archiveDate, &ArchiveNotPublishedError{Requested: expect, Served: archiveDate}
 	}
 
+	// Stream the body to a temp file rather than buffering it in RAM. A
+	// session archive can be hundreds of MB, and two recovery workers run at
+	// once; the file also lets zip.NewReader seek without a full copy. The cap
+	// still bounds it.
 	const maxArchiveBytes = 512 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxArchiveBytes+1))
+	spooled, size, err := spoolToTempFile(resp.Body, maxArchiveBytes)
 	if err != nil {
-		return archiveDate, fmt.Errorf("archive read failed: %w", err)
+		return archiveDate, err
 	}
-	if len(raw) > maxArchiveBytes {
-		return archiveDate, fmt.Errorf("archive is larger than %d MB", maxArchiveBytes>>20)
-	}
+	defer func() {
+		spooled.Close()
+		os.Remove(spooled.Name())
+	}()
 
-	reader, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	reader, err := zip.NewReader(spooled, size)
 	if err != nil {
 		// Some deployments answer the route with a single JSON stream.
-		err = parseHistoryStream(bytes.NewReader(raw), func(sample HistorySample) error {
+		if _, seekErr := spooled.Seek(0, io.SeekStart); seekErr != nil {
+			return archiveDate, fmt.Errorf("archive rewind failed: %w", seekErr)
+		}
+		err = parseHistoryStream(spooled, func(sample HistorySample) error {
 			return visit("", sample)
 		})
 		if err != nil {
@@ -186,6 +195,34 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 		}
 	}
 	return archiveDate, nil
+}
+
+// spoolToTempFile copies body into a temp file, up to max bytes, and returns
+// the open file positioned at its start with its size. The caller owns the
+// file and must close and remove it. Reading to disk instead of RAM keeps a
+// 300 MB archive from costing 300 MB of heap per recovery worker.
+func spoolToTempFile(body io.Reader, max int64) (*os.File, int64, error) {
+	f, err := os.CreateTemp("", "eod-archive-*.zip")
+	if err != nil {
+		return nil, 0, fmt.Errorf("archive temp file: %w", err)
+	}
+	written, err := io.Copy(f, io.LimitReader(body, max+1))
+	if err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, fmt.Errorf("archive read failed: %w", err)
+	}
+	if written > max {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, fmt.Errorf("archive is larger than %d MB", max>>20)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, fmt.Errorf("archive rewind failed: %w", err)
+	}
+	return f, written, nil
 }
 
 func historyStatusError(resp *http.Response, what string) error {

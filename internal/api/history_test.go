@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -236,6 +238,60 @@ func TestReadEODArchiveAbortsBeforeBodyWhenNotPublished(t *testing.T) {
 	if read != 0 {
 		t.Fatalf("client read %d body bytes of an unpublished archive; want 0", read)
 	}
+}
+
+// MGT-009: the archive body is streamed to a temp file, not buffered in RAM.
+// spoolToTempFile must not allocate in proportion to the body size.
+func TestSpoolToTempFileBoundedMemory(t *testing.T) {
+	const size = 128 << 20
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	// A reader that produces `size` bytes without holding them in RAM.
+	f, written, err := spoolToTempFile(io.LimitReader(zeroReader{}, size), size+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		f.Close()
+		os.Remove(f.Name())
+	}()
+
+	runtime.ReadMemStats(&after)
+	if written != size {
+		t.Fatalf("spooled %d bytes, want %d", written, size)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != size {
+		t.Fatalf("temp file size = %d, want %d", info.Size(), size)
+	}
+	// Buffering would allocate ~128 MB; spooling should stay far under.
+	const budget = 16 << 20
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > budget {
+		t.Fatalf("spool allocated %d MB, want under %d MB", delta>>20, budget>>20)
+	}
+}
+
+// The cap still rejects an oversized archive without buffering it.
+func TestSpoolToTempFileRejectsOversize(t *testing.T) {
+	_, _, err := spoolToTempFile(io.LimitReader(zeroReader{}, 2048), 1024)
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("err = %v, want an oversize error", err)
+	}
+}
+
+// zeroReader yields an endless run of zero bytes for sizing tests.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
 }
 
 // A gateway blip must be retried, not surfaced as a permanent failure.
