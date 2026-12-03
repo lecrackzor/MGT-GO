@@ -742,13 +742,10 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return nil
 	}
 
-	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, visit)
+	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visit)
 	if err != nil {
-		if isRateLimited(err) {
-			return 0, 0, 0, 1, err
-		}
-		// A 404 or 503 can be transient, so no ledger entry is written and the
-		// next scheduled pass retries.
+		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient:
+		// no ledger entry is written and the next scheduled pass retries.
 		return 0, 0, 0, 1, err
 	}
 	// Without a date from Content-Disposition the pass cannot prove the archive

@@ -81,8 +81,13 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 // ReadEODArchive downloads the latest archive for one ticker and hands every
 // sample to visit as it is decoded, so a large day never has to sit in memory
 // as decoded maps. The archive date comes from Content-Disposition.
+//
+// expect is the session the caller wants ("2006-01-02"), or "" to accept
+// whatever the server serves. When the served archive is for an older session
+// (not published yet) the body is not read: an *ArchiveNotPublishedError is
+// returned so the caller can retry later without downloading it.
 // GET /hist/eod/{ticker}
-func (c *Client) ReadEODArchive(ctx context.Context, ticker string, visit func(endpoint string, sample HistorySample) error) (string, error) {
+func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visit func(endpoint string, sample HistorySample) error) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -109,6 +114,13 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker string, visit func(e
 		return "", err
 	}
 	archiveDate := archiveDateFromDisposition(resp.Header.Get("Content-Disposition"))
+
+	// Abort before reading the body when the archive is for an earlier session.
+	// The archive route serves only the latest completed session, so a date
+	// header older than the requested one means this session is not published.
+	if expect != "" && archiveDate != "" && archiveDate < expect {
+		return archiveDate, &ArchiveNotPublishedError{Requested: expect, Served: archiveDate}
+	}
 
 	const maxArchiveBytes = 512 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxArchiveBytes+1))
