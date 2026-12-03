@@ -245,7 +245,10 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 		}
 		for i, col := range existingRequiredColumns {
 			if holders[i].Valid && !math.IsNaN(holders[i].Float64) && !math.IsInf(holders[i].Float64, 0) {
-				result[col] = append(result[col], holders[i].Float64)
+				// A level field stored as 0 by an older build is the vendor
+				// placeholder, not a price: mask it to NaN so the chart shows a
+				// gap rather than a level at 0.
+				result[col] = append(result[col], levelValue(col, holders[i].Float64))
 			} else {
 				result[col] = append(result[col], math.NaN())
 			}
@@ -505,9 +508,17 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		return result, nil
 	}
 
-	// Add to result - only for columns that exist and were queried
+	// Add to result - only for columns that exist and were queried. A level
+	// field stored as 0 by an older build reads back as NULL, the same "missing"
+	// the new ingest path writes, so the main window shows "—" not a fake level.
 	for i, col := range existingRequiredColumns {
-		result[col] = []interface{}{values[i]}
+		v := values[i]
+		if f, ok := v.(float64); ok {
+			if lv := levelValue(col, f); math.IsNaN(lv) {
+				v = nil
+			}
+		}
+		result[col] = []interface{}{v}
 	}
 	// Missing columns already have empty arrays from initialization above
 
@@ -754,8 +765,9 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 		snap.Spot = &v
 	}
 	if zeroGamma.Valid {
-		v := zeroGamma.Float64
-		snap.ZeroGamma = &v
+		if v := levelValue("zero_gamma", zeroGamma.Float64); !math.IsNaN(v) {
+			snap.ZeroGamma = &v
+		}
 	}
 	return snap, nil
 }
@@ -1015,8 +1027,11 @@ func (dl *DataLoader) attachChartLevels(snap *ProfileSnapshot, chartPath string)
 		snap.Spot = &v
 	}
 	if zeroGamma.Valid {
-		v := zeroGamma.Float64
-		snap.ZeroGamma = &v
+		// A stored 0 is the vendor placeholder; leave ZeroGamma nil so the
+		// profile pane draws no level instead of a crossing at 0.
+		if v := levelValue("zero_gamma", zeroGamma.Float64); !math.IsNaN(v) {
+			snap.ZeroGamma = &v
+		}
 	}
 }
 
