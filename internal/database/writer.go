@@ -112,6 +112,11 @@ type PendingWrite struct {
 	Scalars   map[string]interface{}
 	Profiles  map[string]interface{}
 	Date      time.Time
+	// EndpointTS is each endpoint's own vendor timestamp for this sample. A
+	// ladder is stored at its endpoint's timestamp, not the merged row
+	// timestamp, so a stale ladder is not stamped fresh by a faster sibling.
+	// Empty when the caller did not supply per-endpoint times.
+	EndpointTS map[string]float64
 }
 
 // NewDataWriter creates a new data writer
@@ -206,6 +211,14 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	// Note: We unlock before calling shouldFlush() to avoid deadlock
 	// shouldFlush() needs its own read lock, and we can't hold a write lock while acquiring a read lock
 
+	// Pull the per-endpoint vendor times out before the split: they are not a
+	// scalar or a ladder, they tell flushProfiles which timestamp each ladder
+	// belongs at.
+	var endpointTS map[string]float64
+	if m, ok := data["_endpoint_ts"].(map[string]float64); ok {
+		endpointTS = m
+		delete(data, "_endpoint_ts")
+	}
 	scalars, profiles, placeholders := splitCollectedFieldsCounted(data)
 	scalarCount := len(scalars)
 	profileCount := len(profiles)
@@ -245,11 +258,12 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	}
 
 	queued := &PendingWrite{
-		Ticker:    ticker,
-		Timestamp: timestamp,
-		Scalars:   scalars,
-		Profiles:  profiles,
-		Date:      entryDate,
+		Ticker:     ticker,
+		Timestamp:  timestamp,
+		Scalars:    scalars,
+		Profiles:   profiles,
+		Date:       entryDate,
+		EndpointTS: endpointTS,
 	}
 	dw.pendingWrites[ticker] = append(dw.pendingWrites[ticker], queued)
 
@@ -704,7 +718,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			list := samples[endpoint]
 			key := profileHeadKey(path, endpoint)
 			head, ok := dw.cachedProfileHead(key)
-			if !ok || head.at <= 0 || list[len(list)-1].write.Timestamp-head.at >= sampleSeconds-profileSampleSlack {
+			if !ok || head.at <= 0 || list[len(list)-1].ts-head.at >= sampleSeconds-profileSampleSlack {
 				due = true
 				break
 			}
@@ -780,7 +794,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			// The last sample of a forced flush is always stored so a day never
 			// ends on a skipped cadence tick.
 			if !force || i != len(list)-1 {
-				if head.at > 0 && sample.write.Timestamp-head.at < sampleSeconds-profileSampleSlack {
+				if head.at > 0 && sample.ts-head.at < sampleSeconds-profileSampleSlack {
 					continue
 				}
 			}
@@ -797,7 +811,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			}
 			head.body = next
 			head.chain = nextChain
-			head.at = sample.write.Timestamp
+			head.at = sample.ts
 			if skip {
 				continue
 			}
@@ -805,7 +819,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			if err != nil {
 				return err
 			}
-			if _, err := stmt.Exec(sample.write.Timestamp, endpoint, payload); err != nil {
+			if _, err := stmt.Exec(sample.ts, endpoint, payload); err != nil {
 				tx.Rollback()
 				dw.pool.Discard(path)
 				dw.forgetProfileHeads(path)
@@ -872,7 +886,15 @@ func profileSamples(settings *config.Settings, pending []*PendingWrite) (map[str
 			if _, ok := samples[endpoint]; !ok {
 				order = append(order, endpoint)
 			}
-			samples[endpoint] = append(samples[endpoint], profileSample{write: write, value: write.Profiles[endpoint]})
+			// Each ladder is stamped at its endpoint's own vendor time when the
+			// caller supplied it; a stale gamma_zero ladder must not inherit the
+			// newer time of classic_zero. The merged row timestamp is the
+			// fallback for a caller that did not record per-endpoint times.
+			ts := write.Timestamp
+			if t, ok := write.EndpointTS[endpoint]; ok && t > 0 {
+				ts = t
+			}
+			samples[endpoint] = append(samples[endpoint], profileSample{write: write, value: write.Profiles[endpoint], ts: ts})
 		}
 	}
 	sort.Strings(order)
@@ -882,6 +904,9 @@ func profileSamples(settings *config.Settings, pending []*PendingWrite) (map[str
 type profileSample struct {
 	write *PendingWrite
 	value interface{}
+	// ts is the timestamp this ladder is stored at: the endpoint's own vendor
+	// time, not the merged row time.
+	ts float64
 }
 
 // ProfileSampleSeconds reads the ladder cadence. 1 restores per-poll ladders.

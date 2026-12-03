@@ -571,6 +571,10 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 	newest := make(map[string]float64)
 	haveTS := make(map[string]bool)
 	scalarRank := make(map[string]map[string]int)
+	// Per-ticker map of endpoint -> that endpoint's own vendor timestamp. It is
+	// carried out of the merge under "_endpoint_ts" so the writer can stamp
+	// each ladder correctly.
+	endpointTS := make(map[string]map[string]float64)
 
 	for _, query := range queries {
 		data, exists := tickerData[query.Ticker]
@@ -584,6 +588,14 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 		}
 		if ts, ok := floatFrom(result["timestamp"]); ok {
 			ts = unixSeconds(ts)
+			// Keep each endpoint's own vendor timestamp alongside the merged row
+			// time, so a stale ladder is stored at its real time, not the newest.
+			m := endpointTS[query.Ticker]
+			if m == nil {
+				m = make(map[string]float64)
+				endpointTS[query.Ticker] = m
+			}
+			m[query.Endpoint] = ts
 			if !haveTS[query.Ticker] || ts > newest[query.Ticker] {
 				newest[query.Ticker] = ts
 				haveTS[query.Ticker] = true
@@ -632,6 +644,11 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 	for ticker, data := range tickerData {
 		if haveTS[ticker] {
 			data["timestamp"] = newest[ticker]
+		}
+		// The per-endpoint times ride out of the merge under a private key. The
+		// writer reads and removes it; it must never be stored as a scalar.
+		if m := endpointTS[ticker]; len(m) > 0 {
+			data["_endpoint_ts"] = m
 		}
 	}
 
