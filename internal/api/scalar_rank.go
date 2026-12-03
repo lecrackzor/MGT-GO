@@ -66,3 +66,61 @@ func ChartScalarSource(field string) (ranks map[string]int, ok bool) {
 	ranks, ok = chartScalarSources[field]
 	return ranks, ok
 }
+
+// OwnerEndpoint returns the single endpoint that must write a chart column for
+// the account's tiers, and whether the column has an owner at all.
+//
+// When the account has a Classic tier, only classic_* may write the shared
+// columns; classic_zero is the rank-0 classic owner and wins. When it has no
+// Classic but a State tier, state_zero is the owner. This stops a State
+// snapshot — whose own comment says it "often reports them as 0 (or as the 1
+// DTE level)" — from writing a Classic column when classic_zero failed.
+func OwnerEndpoint(field string, tiers []string) (endpoint string, ok bool) {
+	ranks, owned := chartScalarSources[field]
+	if !owned {
+		return "", false
+	}
+	has := func(tier string) bool {
+		for _, t := range tiers {
+			if t == tier {
+				return true
+			}
+		}
+		return false
+	}
+	// The owner is the lowest-ranked endpoint in the table that belongs to a
+	// tier the account has. "Belongs to" means the endpoint's tier group
+	// (classic_*, state_*, gamma/delta/vanna/charm, orderflow), not the column
+	// class: a gamma field's owner is gamma_zero, which needs the State tier.
+	best := ""
+	bestRank := 1 << 30
+	for name, rank := range ranks {
+		if !endpointTierEnabled(name, has) {
+			continue
+		}
+		if rank < bestRank {
+			best, bestRank = name, rank
+		}
+	}
+	return best, best != ""
+}
+
+// endpointTierEnabled reports whether an endpoint's tier group is one the
+// account has. The greek endpoints ride the State tier; orderflow its own.
+func endpointTierEnabled(endpoint string, has func(string) bool) bool {
+	switch {
+	case len(endpoint) >= 8 && endpoint[:8] == "classic_":
+		return has("classic")
+	case len(endpoint) >= 6 && endpoint[:6] == "state_":
+		return has("state")
+	case endpoint == "orderflow":
+		return has("orderflow")
+	}
+	if len(endpoint) >= 5 {
+		switch endpoint[:5] {
+		case "gamma", "delta", "vanna", "charm":
+			return has("state")
+		}
+	}
+	return false
+}

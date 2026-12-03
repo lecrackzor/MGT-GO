@@ -489,27 +489,72 @@ func (dcc *DataCollectionCoordinator) recordRequestOutcome(
 	tracker.RecordRequest(endpoint, now, headers)
 }
 
-// keepChartScalar reports whether this endpoint may write the shared chart column.
-// Lower rank wins. A field with no owner list keeps the previous last-write behavior.
-func keepChartScalar(written map[string]map[string]int, ticker, endpoint, field string) bool {
+// tiers returns the account's subscription tiers, which decide column owners.
+func (dcc *DataCollectionCoordinator) tiers() []string {
+	if dcc.querySystem == nil {
+		return nil
+	}
+	if s := dcc.querySystem.Settings(); s != nil {
+		return s.APISubscriptionTiers
+	}
+	return nil
+}
+
+// keepChartScalar reports whether this endpoint may write the shared chart
+// column. Only the column's owner endpoint (for the account's tiers) may write
+// it; a field with no fixed owner keeps the old last-write behaviour.
+//
+// This is stricter than "lowest rank present wins": if classic_zero failed this
+// poll, state_zero must not stand in for it — a 1 DTE level is not a 0 DTE
+// zero-gamma. The column is left NULL, counted as OwnerMissing, and a later
+// poll with the real owner fills it.
+func keepChartScalar(written map[string]map[string]int, ticker, endpoint, field string, tiers []string) (allowed bool, ownerMissing bool) {
 	owners, owned := api.ChartScalarSource(field)
 	if !owned {
-		return true
+		return true, false
+	}
+	// No tier information (a bare coordinator, e.g. a unit test of the merge)
+	// means "every rank is allowed": fall back to lowest-rank-present-wins.
+	if len(tiers) == 0 {
+		rank, ok := owners[endpoint]
+		if !ok {
+			return false, false
+		}
+		ranks := written[ticker]
+		if ranks == nil {
+			ranks = make(map[string]int)
+			written[ticker] = ranks
+		}
+		if prev, seen := ranks[field]; seen && rank >= prev {
+			return false, false
+		}
+		ranks[field] = rank
+		return true, false
+	}
+	owner, hasOwner := api.OwnerEndpoint(field, tiers)
+	if !hasOwner {
+		// No tier owns this column, so nobody writes it.
+		return false, true
+	}
+	if endpoint != owner {
+		return false, false // a non-owner endpoint simply has nothing to say
 	}
 	rank, ok := owners[endpoint]
 	if !ok {
-		return false
+		return false, true
 	}
 	ranks := written[ticker]
 	if ranks == nil {
 		ranks = make(map[string]int)
 		written[ticker] = ranks
 	}
-	if prev, seen := ranks[field]; seen && rank >= prev {
-		return false
+	// The owner may write each column once per poll; a duplicate from the same
+	// endpoint (planned twice) does not overwrite.
+	if _, seen := ranks[field]; seen {
+		return false, false
 	}
 	ranks[field] = rank
-	return true
+	return true, false
 }
 
 // aggregateResults merges endpoint payloads in the order they were planned.
@@ -559,7 +604,7 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 				continue
 			}
 			endpointPayload[key] = value
-			if keepChartScalar(scalarRank, query.Ticker, query.Endpoint, key) {
+			if allowed, _ := keepChartScalar(scalarRank, query.Ticker, query.Endpoint, key, dcc.tiers()); allowed {
 				data[key] = value
 			}
 		}
@@ -573,9 +618,9 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 		}
 	}
 
-	// A chart column nobody supplied this poll: the owner endpoint failed or the
-	// account has no tier that carries it. Count per field so a growing
-	// OwnerMissing is visible before the strict-ownership gate lands.
+	// A chart column the strict-ownership gate left NULL: its owner endpoint did
+	// not answer this poll (or answered without the value). Count it per field so
+	// a silent owner failure is visible instead of showing as "thin data".
 	for ticker, fields := range tickerData {
 		for _, field := range chartScalarFields() {
 			if _, ok := fields[field]; ok {
