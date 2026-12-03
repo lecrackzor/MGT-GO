@@ -109,6 +109,12 @@ main {
     border-bottom: 1px solid #2a2a2a;
 }
 
+/* MGT-013: a value older than a few polling intervals is greyed with its age. */
+#ticker-table td.stale {
+    color: #8a8a8a;
+    font-style: italic;
+}
+
 #ticker-table tbody tr:hover {
     background-color: #2a2a2a;
 }

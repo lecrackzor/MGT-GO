@@ -33,8 +33,8 @@ func (a *App) GetTickerData(ticker string, dateStr string) (map[string]interface
 		var err error
 		date, err = utils.ParseDateInET(dateStr)
 		if err != nil {
-			md := utils.GetMarketDate()
-			date = time.Date(md.Year(), md.Month(), md.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
+			// MGT-015: a bad date is an error, not a silent fallback to today.
+			return nil, fmt.Errorf("invalid date %q", dateStr)
 		}
 	}
 
@@ -69,15 +69,19 @@ func (a *App) GetChartData(ticker string, dateStr string, sinceStr string) (map[
 	if !config.ValidTicker(ticker) {
 		return nil, fmt.Errorf("unknown ticker %q", ticker)
 	}
-	// Parse date string in ET (not UTC)
-	date, err := utils.ParseDateInET(dateStr)
-	if err != nil {
-		a.debugPrint(fmt.Sprintf("GetChartData: Failed to parse date '%s', using current market date: %v", dateStr, err), "error")
-		// Try current market date if parsing fails
-		date = utils.GetMarketDate()
-		// Extract just the date part at midnight ET
-		date = time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
-		dateStr = date.Format("2006-01-02")
+	// MGT-015: an empty date means today; anything else must parse. A bad date
+	// used to silently become today and return data as if it answered the
+	// request, which is a wrong number with no error.
+	var date time.Time
+	var err error
+	if strings.TrimSpace(dateStr) == "" {
+		md := utils.GetMarketDate()
+		date = time.Date(md.Year(), md.Month(), md.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
+	} else {
+		date, err = utils.ParseDateInET(dateStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid date %q", dateStr)
+		}
 	}
 	a.debugPrint(fmt.Sprintf("GetChartData: Parsed date for %s: %s (original: %s, ET: %s)",
 		ticker, date.Format("2006-01-02"), dateStr, date.Format("2006-01-02 15:04:05 MST")), "app")
@@ -287,10 +291,18 @@ func (a *App) GetProfile(ticker string, dateStr string, atStr string, endpointsS
 	if !config.ValidTicker(ticker) {
 		return nil, fmt.Errorf("unknown ticker %q", ticker)
 	}
-	date, err := utils.ParseDateInET(dateStr)
-	if err != nil {
-		date = utils.GetMarketDate()
-		date = time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
+	// MGT-015: an empty date means today; a bad date is an error, not a silent
+	// fallback to today.
+	var date time.Time
+	var err error
+	if strings.TrimSpace(dateStr) == "" {
+		md := utils.GetMarketDate()
+		date = time.Date(md.Year(), md.Month(), md.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
+	} else {
+		date, err = utils.ParseDateInET(dateStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid date %q", dateStr)
+		}
 	}
 	var at *float64
 	if strings.TrimSpace(atStr) != "" {
