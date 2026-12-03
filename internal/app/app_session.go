@@ -139,6 +139,16 @@ func (a *App) IngestStats() interface{} {
 	return a.coordinator.IngestSnapshot()
 }
 
+// WriterHealth reports, per ticker, the newest committed vendor timestamp and
+// the write-error count (MGT-019). The main header greys/reds a chip when a
+// ticker stops committing during a session.
+func (a *App) WriterHealth() interface{} {
+	if a.dataWriter == nil {
+		return nil
+	}
+	return a.dataWriter.WriterHealthSnapshot()
+}
+
 // logIngestStats writes one [INGEST] line when any reject or placeholder count
 // is non-zero, so the counters of any ticker with a problem are visible without
 // opening the report.

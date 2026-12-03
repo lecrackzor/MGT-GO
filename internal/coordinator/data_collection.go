@@ -806,9 +806,14 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 		// still counts the sample; there is simply nowhere to put it.
 		return
 	}
-	go func() {
-		if err := dcc.dataWriter.WriteDataEntry(ticker, timestampSeconds, data, isActive); err != nil {
-			dcc.logf("error", "Write failed for %s: %v", ticker, err)
-		}
-	}()
+	// MGT-019: hand the sample to the ticker's single bounded writer queue
+	// instead of a fire-and-forget goroutine. Writes per ticker stay ordered, a
+	// full queue is counted, and the writer records lastCommitted/writeErrors so
+	// the UI can show when writes stop landing.
+	dcc.dataWriter.Enqueue(database.WriteRequest{
+		Ticker:    ticker,
+		Timestamp: timestampSeconds,
+		Data:      data,
+		IsActive:  isActive,
+	})
 }
