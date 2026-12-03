@@ -970,23 +970,9 @@ function captureWindow() {
         
         const datasetLabels = datasetLabelsFromMetadata();
         
-        // Replace 0 values with the last previously known non-zero (forward-fill). Used so y-axis and labels never show 0 when we have a prior value.
-            function forwardFillZeros(values) {
-                if (!values || values.length === 0) return values;
-                const out = values.slice(0);
-                let lastNonZero = null;
-                for (let i = 0; i < out.length; i++) {
-                    const v = out[i];
-                    const num = v === null || v === undefined ? NaN : (typeof v === 'number' ? v : (typeof v === 'object' && v != null && 'value' in v ? Number(v.value) : Number(v)));
-                    if (typeof num === 'number' && !isNaN(num) && isFinite(num) && num !== 0) {
-                        lastNonZero = num;
-                    } else if (lastNonZero != null && typeof num === 'number' && num === 0) {
-                        out[i] = lastNonZero;
-                    }
-                }
-                return out;
-            }
-
+            // MGT-012: level series are NOT forward-filled. A null (the vendor's
+            // "not computed" masked to a gap on read) stays a gap, so the line
+            // breaks instead of borrowing an old level and drawing it as current.
             const LEVEL_HISTORY_ENDPOINTS = { zero_gamma: true, major_call_gamma: true, major_put_gamma: true };
 
             function levelHistoryStyle() {
@@ -1002,34 +988,14 @@ function captureWindow() {
                 return !!(currentChartPrefs && currentChartPrefs.levelHistoryWarmupDrop);
             }
 
-            function movingAverage(values, windowSize, dropWarmup) {
-                const out = new Array(values.length);
-                const window = [];
-                let sum = 0;
-                let last = null;
-                for (let i = 0; i < values.length; i++) {
-                    const raw = values[i];
-                    let n = NaN;
-                    if (typeof raw === 'number') n = raw;
-                    else if (raw != null && typeof raw === 'object' && typeof raw.value === 'number') n = raw.value;
-                    else if (raw != null && raw !== '') n = Number(raw);
-                    // Older sessions leave zero gamma empty on many rows. Hold the last
-                    // level through those gaps so the average is not restarted each time.
-                    if (typeof n !== 'number' || !isFinite(n)) {
-                        if (last == null) {
-                            out[i] = null;
-                            continue;
-                        }
-                        n = last;
-                    } else {
-                        last = n;
-                    }
-                    window.push(n);
-                    sum += n;
-                    if (window.length > windowSize) sum -= window.shift();
-                    out[i] = (dropWarmup && window.length < windowSize) ? null : (sum / window.length);
-                }
-                return out;
+            // The level transforms live in js/shared/levels.js (loaded before this
+            // file and unit-tested with `node --test`). Fall back to a no-op that
+            // keeps the raw series if the script did not load, so a stale page
+            // still draws rather than throwing.
+            function movingAverage(times, values) {
+                const T = (typeof window !== 'undefined' && window.LevelTransforms) || null;
+                if (T) return T.movingAverageSeconds(times, values, 300, levelHistoryWarmupDrop());
+                return values.slice(0);
             }
 
             const LEVEL_HISTORY_NAMES = ['zero_gamma', 'major_call_gamma', 'major_put_gamma'];
@@ -1039,8 +1005,8 @@ function captureWindow() {
                 const times = chartDataCache.timestamp;
                 const raw = chartDataCache[endpoint];
                 if (!Array.isArray(raw) || raw.length === 0) return [];
-                const filled = forwardFillZeros(raw.slice(0, times.length));
-                const values = scatter ? filled : movingAverage(filled, 300, levelHistoryWarmupDrop());
+                const rawValues = raw.slice(0, times.length);
+                const values = scatter ? rawValues : movingAverage(times, rawValues);
                 const byTime = new Map();
                 const n = Math.min(times.length, values.length);
                 for (let i = 0; i < n; i++) {
@@ -1488,7 +1454,7 @@ function captureWindow() {
                         const labelsLength = optimizedLabels.length;
                         const minLength = Math.min(valuesLength, labelsLength);
                         const labelsToUse = optimizedLabels.slice(0, minLength);
-                        const valuesForEndpoint = forwardFillZeros(optimizedData[endpoint].slice(0, minLength));
+                        const valuesForEndpoint = optimizedData[endpoint].slice(0, minLength);
                         if (valuesLength !== labelsLength) {
                             await logToBackend('warn', `[Chart] Data length mismatch for ${endpoint}: ${valuesLength} values vs ${labelsLength} labels`);
                         }
@@ -1499,7 +1465,7 @@ function captureWindow() {
                         let dataPoints;
                         
                         if (isSpot || isLevelHistory) {
-                            const rawSpot = isLevelHistory && !historyScatter ? movingAverage(valuesForEndpoint, 300, levelHistoryWarmupDrop()) : valuesForEndpoint;
+                            const rawSpot = isLevelHistory && !historyScatter ? movingAverage(labelsToUse, valuesForEndpoint) : valuesForEndpoint;
                             dataPoints = rawSpot
                                 .map((value, idx) => {
                                     if (value === null || value === undefined) return null;
