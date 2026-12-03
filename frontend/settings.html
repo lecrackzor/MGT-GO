@@ -76,6 +76,11 @@
                     <div class="help">A relative path resolves next to the executable.</div>
                 </div>
                 <div class="field">
+                    <label>Disk usage</label>
+                    <div class="row"><span class="help" id="data-usage-total" style="margin:0">—</span></div>
+                    <div class="help" id="data-usage-days">Counting day folders…</div>
+                </div>
+                <div class="field">
                     <label>Retention (days)</label>
                     <div class="row"><input type="number" class="small" id="data-retention-days" min="0" value="0"><span class="help" style="margin:0">0 = keep every day folder</span></div>
                     <div class="help">Folders older than this are pruned at startup. This deletes, it does not compress.</div>
@@ -86,8 +91,8 @@
                     <div class="help">Fills gaps the live poll missed from the end-of-day archive, which is available from 17:00 ET.</div>
                     <div class="sub-rows">
                         <div class="row"><label style="margin:0;width:180px">Archive time (ET)</label><input type="text" class="small" id="eod-backfill-time" placeholder="17:15" style="width:80px"></div>
-                        <div class="row" style="margin-top:.25rem"><label style="margin:0;width:180px" title="Per-strike profile data recovered for one ticker-day. 0 = no cap.">Ladder budget (MB)</label><input type="number" class="small" id="eod-max-ladder-mb" min="0" value="0" style="width:80px" title="Max megabytes of per-strike profile data to recover per ticker, per day. When a ticker's day would exceed this, recovery stops early for that ticker to save disk. 0 = no limit (recover the full day)."></div>
-                        <div class="help">Caps how much per-strike profile data one ticker's after-hours recovery may write. 0 = no limit.</div>
+                        <div class="row" style="margin-top:.25rem"><label style="margin:0;width:180px" title="Per-strike profile data recovered for one ticker-day. 0 = the default cap.">Ladder budget (MB)</label><input type="number" class="small" id="eod-max-ladder-mb" min="0" value="0" style="width:80px" title="Max megabytes of per-strike profile data to recover per ticker, per day. When a ticker's day would exceed this, recovery stops early for that ticker to save disk. 0 = the default 200 MB cap."></div>
+                        <div class="help">Caps how much per-strike profile data one ticker's after-hours recovery may write. 0 = the default 200 MB cap.</div>
                     </div>
                 </div>
                 <div class="field">

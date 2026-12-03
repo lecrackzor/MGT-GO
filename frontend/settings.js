@@ -285,6 +285,36 @@ function renderStorage(settings) {
     $('intraday-fill-min-gap').value = settings.IntradayFillMinGapSeconds || 45;
     $('archive-task-enabled').checked = settings.ArchiveTaskEnabled === true;
     $('archive-task-time').value = settings.ArchiveTaskTime || '17:15';
+    renderDataUsage();
+}
+
+// Show the on-disk size of the day folders, matching a directory listing.
+async function renderDataUsage() {
+    const totalEl = $('data-usage-total');
+    const daysEl = $('data-usage-days');
+    if (!totalEl || !daysEl) {
+        return;
+    }
+    if (typeof App.GetDataUsage !== 'function') {
+        totalEl.textContent = '—';
+        daysEl.textContent = 'Unavailable in this build';
+        return;
+    }
+    try {
+        const usage = await App.GetDataUsage();
+        const totalGB = (Number(usage.total_bytes) || 0) / (1024 * 1024 * 1024);
+        totalEl.textContent = `${totalGB.toFixed(2)} GB across ${usage.folder_count || 0} day folder(s)`;
+        const names = Object.keys(usage.folders || {}).sort().reverse().slice(0, 3);
+        if (names.length === 0) {
+            daysEl.textContent = 'No day folders yet';
+            return;
+        }
+        const newest = names.map(n => `${n}: ${((usage.folders[n] || 0) / (1024 * 1024)).toFixed(0)} MB`).join(' · ');
+        daysEl.textContent = `Newest: ${newest}`;
+    } catch (err) {
+        totalEl.textContent = '—';
+        daysEl.textContent = `Could not read disk usage: ${err && err.message ? err.message : err}`;
+    }
 }
 
 function renderApi(settings) {
