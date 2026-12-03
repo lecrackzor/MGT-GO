@@ -61,9 +61,10 @@ config.yml
 *.yaml.bak
 *.yml.bak
 
-# Wails build output
-app.exe
-app
+# Wails build output. Anchor to the repo root so the "app" pattern does not
+# also match the internal/app package directory.
+/app.exe
+/app
 dist/
 
 # Windows resource .syso (generated from winres/ + gex2.ico by go-winres make)
