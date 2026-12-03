@@ -44,6 +44,11 @@ const (
 	// not start, so a full disk stops collection instead of filling up. A
 	// configured 0 or negative value uses this default.
 	DefaultMinFreeGB = 20
+
+	// DefaultAssumedLimitPerMin is the request ceiling the scheduler assumes
+	// when the API sends no X-RateLimit-Limit header. Without it a poll can run
+	// all endpoints once a second, unbounded. A configured 0 uses this default.
+	DefaultAssumedLimitPerMin = 600
 )
 
 // Config Directory and Environment Variables

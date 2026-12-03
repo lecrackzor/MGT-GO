@@ -96,6 +96,35 @@ func TestCalculateIntervalScalesOpenChartByTickerCount(t *testing.T) {
 	}
 }
 
+// MGT-015: with no rate-limit header at all, an open chart must not poll every
+// endpoint once a second. The assumed ceiling bounds the poll.
+func TestCalculateIntervalUsesAssumedLimitWithoutHeaders(t *testing.T) {
+	settings := &config.Settings{
+		CollectAllEndpoints:  true,
+		APISubscriptionTiers: []string{"classic"},
+		AssumedLimitPerMin:   60,
+	}
+	uas := NewUnifiedAdaptiveScheduler(settings)
+	uas.SetEnabledTickers([]string{"SPX"})
+
+	// No RecordRequest means no X-RateLimit-Limit was ever seen. Three classic
+	// endpoints on an assumed 60/min pool for one ticker need a 3s gap, so an
+	// open chart's 1s base is raised to 3s.
+	interval := uas.CalculateInterval("SPX", []interface{}{"SPX"})
+	if interval != 3 {
+		t.Fatalf("open chart with assumed limit = %v, want 3s", interval)
+	}
+}
+
+// With no headers and no assumed limit, the old behaviour (0 floor) is kept so
+// a caller that never configures a ceiling is not silently slowed.
+func TestGetMinimumIntervalZeroWhenNoBudgetAndNoAssumedLimit(t *testing.T) {
+	rlt := NewRateLimitTracker()
+	if got := rlt.GetMinimumInterval(2, []string{"classic_zero"}); got != 0 {
+		t.Fatalf("interval = %v, want 0 with no budget and no assumed limit", got)
+	}
+}
+
 func TestCalculateIntervalKeepsLiveTiersWithoutRateLimit(t *testing.T) {
 	settings := &config.Settings{
 		CollectAllEndpoints:  true,
