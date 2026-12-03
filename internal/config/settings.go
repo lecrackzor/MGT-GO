@@ -61,6 +61,7 @@ type Settings struct {
 	ArchiveTaskTime                    string                  `yaml:"archive_task_time"`    // ET, when the headless archive run starts
 	EODMaxLadderMB                     int                     `yaml:"eod_max_ladder_mb"`
 	DataRetentionDays                  int                     `yaml:"data_retention_days"` // 0 keeps every day folder
+	MinFreeGB                          int                     `yaml:"min_free_gb"`         // below this free space the archive pass is held; 0 uses the default
 	Classic                            map[string]interface{}  `yaml:"classic"`
 	State                              map[string]interface{}  `yaml:"state"`
 	Orderflow                          map[string]interface{}  `yaml:"orderflow"`
@@ -252,6 +253,11 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 	// ticker-day add hundreds of MB. Treat it as the explicit default instead.
 	if settings.EODMaxLadderMB <= 0 {
 		settings.EODMaxLadderMB = DefaultEODMaxLadderMB
+	}
+	// A 0 free-space floor would disable the watermark; use the default so the
+	// archive pass always has a floor unless a positive value overrides it.
+	if settings.MinFreeGB <= 0 {
+		settings.MinFreeGB = DefaultMinFreeGB
 	}
 
 	// Load API key from environment variable first, fallback to config file

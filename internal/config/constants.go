@@ -39,6 +39,11 @@ const (
 	// "unlimited": unbounded full-ladder recovery is what grew the archive by
 	// gigabytes per session. Unlimited is opt-in with a positive override.
 	DefaultEODMaxLadderMB = 200
+
+	// DefaultMinFreeGB is the free-space floor. Below it the archive pass does
+	// not start, so a full disk stops collection instead of filling up. A
+	// configured 0 or negative value uses this default.
+	DefaultMinFreeGB = 20
 )
 
 // Config Directory and Environment Variables
