@@ -528,6 +528,62 @@ func TestFlushProfilesStoresEachEndpointAtItsOwnTimestamp(t *testing.T) {
 	}
 }
 
+// MGT-010 acceptance: three identical ladders 5 s apart store one
+// endpoint_profile row (an unchanged ladder is skipped) but endpoint_seen
+// advances to the third vendor timestamp, so "unchanged" is distinguishable
+// from "no longer collected".
+func TestEndpointSeenAdvancesEvenWhenLadderUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers"), CollectAllEndpoints: true, ProfileSampleSeconds: 5}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 10, 0, 0, 0, et).Unix())
+	ladder := json.RawMessage(`{"strikes":[[6000,1,0,[1,2,3,4,5]]]}`)
+
+	for i := 0; i < 3; i++ {
+		ts := base + float64(5*i)
+		dw.mu.Lock()
+		dw.pendingWrites["SPX"] = []*PendingWrite{{
+			Ticker:     "SPX",
+			Timestamp:  ts,
+			Scalars:    map[string]interface{}{"spot": 7400.0},
+			Profiles:   map[string]interface{}{"classic_zero": ladder},
+			Date:       date,
+			EndpointTS: map[string]float64{"classic_zero": ts},
+		}}
+		dw.mu.Unlock()
+		if err := dw.FlushTicker("SPX"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path := ProfileDBPath(dw.getDBPath("SPX", date))
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile WHERE endpoint = 'classic_zero'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	// The first is a full ladder; the next two are identical and skipped.
+	if rows != 1 {
+		t.Fatalf("endpoint_profile rows = %d, want 1 (identical ladders skipped)", rows)
+	}
+	var vendorTS float64
+	if err := db.QueryRow(`SELECT vendor_ts FROM endpoint_seen WHERE endpoint = 'classic_zero'`).Scan(&vendorTS); err != nil {
+		t.Fatal(err)
+	}
+	if vendorTS != base+10 {
+		t.Fatalf("endpoint_seen vendor_ts = %v, want the third timestamp %v", vendorTS, base+10)
+	}
+}
+
 // MGT-004: a level field that arrives as 0 is the vendor placeholder and must
 // not reach the database. Writing through the ingest path (WriteDataEntry) drops
 // it, so the newest row reads back as NULL, not 0. This replaces the assertion

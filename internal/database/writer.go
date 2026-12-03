@@ -781,12 +781,49 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 	}
 	defer stmt.Close()
 
+	// endpoint_seen records, per endpoint, the newest vendor timestamp and fetch
+	// time seen. It is upserted for every endpoint in the batch *before* the
+	// cadence and unchanged-skip checks below, so "unchanged since 10:02" and
+	// "collection stopped at 10:02" are distinguishable. endpoint_profile only
+	// shows the second case.
+	// Older profile files predate endpoint_seen; create it here so the upsert
+	// below always has a table to write.
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS endpoint_seen (
+			endpoint TEXT PRIMARY KEY,
+			vendor_ts REAL NOT NULL,
+			fetched_at REAL NOT NULL
+		) WITHOUT ROWID
+	`); err != nil {
+		return fmt.Errorf("failed to ensure endpoint_seen table: %w", err)
+	}
+	seenStmt, err := tx.Prepare(`
+		INSERT INTO endpoint_seen (endpoint, vendor_ts, fetched_at) VALUES (?, ?, ?)
+		ON CONFLICT(endpoint) DO UPDATE SET
+			vendor_ts = excluded.vendor_ts, fetched_at = excluded.fetched_at
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to prepare endpoint_seen insert: %w", err)
+	}
+	fetchedAt := float64(time.Now().Unix())
+
 	for _, endpoint := range order {
 		head := heads[endpoint]
 		list := samples[endpoint]
+		if len(list) > 0 {
+			newest := list[len(list)-1].ts
+			if newest <= 0 {
+				newest = fetchedAt
+			}
+			if _, err := seenStmt.Exec(endpoint, newest, fetchedAt); err != nil {
+				seenStmt.Close()
+				return fmt.Errorf("failed to record endpoint_seen %s: %w", endpoint, err)
+			}
+		}
 		for i, sample := range list {
 			next, err := json.Marshal(sample.value)
 			if err != nil {
+				seenStmt.Close()
 				return err
 			}
 			next = normalizeProfile(next)
