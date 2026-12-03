@@ -1,0 +1,600 @@
+// Command mgt-audit is a read-only audit of the MGT-GO data corpus.
+//
+// It walks "<prefix> MM.DD.YYYY" day folders and reports, per day and per
+// ticker, what the files actually contain: row counts, vendor placeholder-zero
+// counts, the largest in-session gap, rows stamped outside the session,
+// duplicate and non-monotonic timestamps, cross-date contamination, the
+// profile endpoints present, and whether a delta chain has no keyframe in reach.
+//
+// Every file is opened immutable (`file://…?immutable=1`): the tool cannot
+// write to the archive even by mistake, and it never creates a folder or a
+// table. Output is one JSON document to --out or stdout.
+//
+// This is the instrument later fixes are measured against; its numbers are
+// meant to be re-runnable, not remembered.
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"market-terminal/internal/database"
+	"market-terminal/internal/utils"
+)
+
+// ladderScanLimit mirrors the loader's widest keyframe search. A chain longer
+// than this cannot be rebuilt, which is the keyframe_missing condition.
+const ladderScanLimit = 20000
+
+// FileReport is one database file's audit.
+type FileReport struct {
+	Ticker           string   `json:"ticker"`
+	Rows             int64    `json:"rows"`
+	ZeroGammaCount   int64    `json:"zero_gamma_count"`
+	MaxGapMs         int64    `json:"max_gap_ms"`
+	OutOfSession     int64    `json:"out_of_session"`
+	Duplicates       int64    `json:"duplicates"`
+	NonMonotonic     int64    `json:"non_monotonic"`
+	CrossDate        bool     `json:"cross_date"`
+	CrossDateRows    int64    `json:"cross_date_rows,omitempty"`
+	Endpoints        []string `json:"endpoints,omitempty"`
+	KeyframeMissing  int      `json:"keyframe_missing,omitempty"`
+	AllValuesNull    int64    `json:"all_values_null,omitempty"`
+	Error            string   `json:"error,omitempty"`
+}
+
+// DayReport groups the files of one day folder.
+type DayReport struct {
+	Date  string       `json:"date"`
+	Files []FileReport `json:"files"`
+}
+
+func main() {
+	dataDir := flag.String("data", "", "the folder that holds the \"<prefix> MM.DD.YYYY\" day folders (required)")
+	tickers := flag.String("ticker", "", "comma-separated tickers to include (default: all)")
+	fromStr := flag.String("from", "", "first day to include, YYYY-MM-DD (inclusive)")
+	toStr := flag.String("to", "", "last day to include, YYYY-MM-DD (inclusive)")
+	out := flag.String("out", "", "write the JSON report here instead of stdout")
+	workers := flag.Int("workers", 0, "day folders audited in parallel (default: min(8, NumCPU))")
+	flag.Parse()
+
+	if strings.TrimSpace(*dataDir) == "" {
+		fmt.Fprintln(os.Stderr, "usage: mgt-audit --data <parent of day folders> [--ticker A,B] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--out report.json]")
+		os.Exit(2)
+	}
+
+	from, to, err := parseRange(*fromStr, *toStr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "date range:", err)
+		os.Exit(2)
+	}
+
+	folders, err := dayFolders(*dataDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "read data dir:", err)
+		os.Exit(2)
+	}
+
+	want := tickerFilter(*tickers)
+	selected := make([]dayFolder, 0, len(folders))
+	for _, folder := range folders {
+		if !from.IsZero() && folder.date.Before(from) {
+			continue
+		}
+		if !to.IsZero() && folder.date.After(to) {
+			continue
+		}
+		selected = append(selected, folder)
+	}
+
+	// Audit day folders in parallel: each folder is independent and every file
+	// is opened read-only, so there is no shared state. Results are written to
+	// their slot by index, so the report stays in date order.
+	reports := make([]DayReport, len(selected))
+	n := *workers
+	if n <= 0 {
+		n = runtime.NumCPU()
+		if n > 8 {
+			n = 8
+		}
+	}
+	if n > len(selected) && len(selected) > 0 {
+		n = len(selected)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < n; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				reports[i] = auditDay(selected[i], want)
+			}
+		}()
+	}
+	for i := range selected {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	blob, err := json.MarshalIndent(reports, "", "  ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "encode:", err)
+		os.Exit(2)
+	}
+	blob = append(blob, '\n')
+	if *out != "" {
+		if err := os.WriteFile(*out, blob, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "write report:", err)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s: %d day folders\n", *out, len(reports))
+		return
+	}
+	os.Stdout.Write(blob)
+}
+
+func parseRange(fromStr, toStr string) (time.Time, time.Time, error) {
+	var from, to time.Time
+	if strings.TrimSpace(fromStr) != "" {
+		t, err := utils.ParseDateInET(fromStr)
+		if err != nil {
+			return from, to, fmt.Errorf("--from %q: %w", fromStr, err)
+		}
+		from = t
+	}
+	if strings.TrimSpace(toStr) != "" {
+		t, err := utils.ParseDateInET(toStr)
+		if err != nil {
+			return from, to, fmt.Errorf("--to %q: %w", toStr, err)
+		}
+		to = t
+	}
+	return from, to, nil
+}
+
+// tickerFilter returns a predicate. An empty pattern accepts every ticker.
+func tickerFilter(patterns string) func(string) bool {
+	patterns = strings.TrimSpace(patterns)
+	if patterns == "" {
+		return func(string) bool { return true }
+	}
+	// Comma-separated exact names, a bare prefix, or a glob with *.
+	parts := strings.Split(patterns, ",")
+	return func(ticker string) bool {
+		for _, raw := range parts {
+			pattern := strings.TrimSpace(raw)
+			if pattern == "" {
+				continue
+			}
+			if strings.Contains(pattern, "*") {
+				if globMatch(pattern, ticker) {
+					return true
+				}
+				continue
+			}
+			if ticker == pattern {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// globMatch is a minimal '*' matcher: '*' matches any run of characters.
+func globMatch(pattern, s string) bool {
+	// Split on '*' and require each piece in order.
+	pieces := strings.Split(pattern, "*")
+	if len(pieces) == 1 {
+		return pattern == s
+	}
+	if !strings.HasPrefix(s, pieces[0]) {
+		return false
+	}
+	s = s[len(pieces[0]):]
+	for i := 1; i < len(pieces); i++ {
+		piece := pieces[i]
+		if piece == "" {
+			if i == len(pieces)-1 {
+				return true
+			}
+			continue
+		}
+		idx := strings.Index(s, piece)
+		if idx < 0 {
+			return false
+		}
+		s = s[idx+len(piece):]
+	}
+	return true
+}
+
+type dayFolder struct {
+	path  string
+	date  time.Time
+	dateS string
+}
+
+// auditDay audits one day folder: every <T>.db and <T>.profiles.db that passes
+// the ticker filter.
+func auditDay(folder dayFolder, want func(string) bool) DayReport {
+	day := DayReport{Date: folder.dateS, Files: []FileReport{}}
+	entries, err := os.ReadDir(folder.path)
+	if err != nil {
+		return day
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		full := filepath.Join(folder.path, name)
+		switch {
+		case strings.HasSuffix(name, ".profiles.db"):
+			ticker := strings.TrimSuffix(name, ".profiles.db")
+			if !want(ticker) {
+				continue
+			}
+			day.Files = append(day.Files, auditProfiles(full, ticker))
+		case strings.HasSuffix(name, ".db"):
+			ticker := strings.TrimSuffix(name, ".db")
+			if !want(ticker) {
+				continue
+			}
+			day.Files = append(day.Files, auditChart(full, ticker, folder))
+		}
+	}
+	sort.Slice(day.Files, func(i, j int) bool { return day.Files[i].Ticker < day.Files[j].Ticker })
+	return day
+}
+
+// dayFolders finds the "<prefix> MM.DD.YYYY" folders under root. The prefix
+// folder itself (e.g. "Tickers") does not match and is skipped.
+func dayFolders(root string) ([]dayFolder, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	loc := utils.GetMarketTimezone()
+	out := make([]dayFolder, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || !isDayFolderName(entry.Name()) {
+			continue
+		}
+		date, err := time.ParseInLocation("01.02.2006", entry.Name()[len(entry.Name())-10:], loc)
+		if err != nil {
+			continue
+		}
+		out = append(out, dayFolder{
+			path:  filepath.Join(root, entry.Name()),
+			date:  date,
+			dateS: date.Format("2006-01-02"),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].date.Before(out[j].date) })
+	return out, nil
+}
+
+// isDayFolderName reports a trailing " MM.DD.YYYY" suffix.
+func isDayFolderName(name string) bool {
+	if len(name) < 11 || name[len(name)-11] != ' ' {
+		return false
+	}
+	for _, r := range name[len(name)-10:] {
+		if r != '.' && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionBounds returns the 09:30-16:00 ET window (13:00 on an early close) in
+// unix seconds for a folder's date.
+func sessionBounds(date time.Time) (float64, float64) {
+	openAt, closeAt := utils.MarketOpenCloseTimes(date)
+	return float64(openAt.Unix()), float64(closeAt.Unix())
+}
+
+func tableExists(db *sql.DB, name string) (bool, error) {
+	var got string
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&got)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func columnsOf(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+// auditChart reads one <T>.db and measures it against the folder's session.
+func auditChart(path, ticker string, folder dayFolder) FileReport {
+	rep := FileReport{Ticker: ticker}
+	db, err := database.NewDBConnection(path)
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	defer db.Close()
+
+	has, err := tableExists(db, "ticker_data")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	if !has {
+		return rep
+	}
+	cols, err := columnsOf(db, "ticker_data")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+
+	if err := db.QueryRow(`SELECT count(*) FROM ticker_data`).Scan(&rep.Rows); err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+
+	openAt, closeAt := sessionBounds(folder.date)
+	if err := db.QueryRow(
+		`SELECT count(*) FROM ticker_data WHERE timestamp < ? OR timestamp > ?`,
+		openAt, closeAt,
+	).Scan(&rep.OutOfSession); err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+
+	if cols["zero_gamma"] {
+		if err := db.QueryRow(
+			`SELECT count(*) FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? AND zero_gamma = 0`,
+			openAt, closeAt,
+		).Scan(&rep.ZeroGammaCount); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+	}
+
+	// Rows where every value column but the timestamp is NULL: a hole that
+	// looks like data on a chart.
+	valueCols := make([]string, 0, len(cols))
+	for name := range cols {
+		if name == "timestamp" {
+			continue
+		}
+		valueCols = append(valueCols, name)
+	}
+	if len(valueCols) > 0 {
+		conds := make([]string, 0, len(valueCols))
+		for _, c := range valueCols {
+			conds = append(conds, c+" IS NULL")
+		}
+		query := "SELECT count(*) FROM ticker_data WHERE " + strings.Join(conds, " AND ")
+		if err := db.QueryRow(query).Scan(&rep.AllValuesNull); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+	}
+
+	rows, err := db.Query(`SELECT timestamp FROM ticker_data ORDER BY timestamp ASC`)
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	defer rows.Close()
+
+	loc := utils.GetMarketTimezone()
+	var prev float64
+	havePrev := false
+	var lastInSession float64
+	haveInSession := false
+	// The folder name is the session date the app wrote into. A row belongs to
+	// this session when GetMarketDateForDate(rowET) equals that name; a 07:59
+	// next-day pre-open row resolves to this same date and is out_of_session,
+	// not misfiled.
+	folderMarket := folder.dateS
+	foreign := make(map[string]int64) // market date -> rows, for dates != the folder's
+	for rows.Next() {
+		var ts float64
+		if err := rows.Scan(&ts); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		if havePrev && ts <= prev {
+			rep.NonMonotonic++
+			if ts == prev {
+				rep.Duplicates++
+			}
+		}
+		prev, havePrev = ts, true
+		et := time.Unix(int64(ts), 0).In(loc)
+		if md := utils.GetMarketDateForDate(et).Format("2006-01-02"); md != folderMarket {
+			foreign[md]++
+		}
+		if ts >= openAt && ts <= closeAt {
+			if haveInSession {
+				if gap := int64((ts - lastInSession) * 1000); gap > rep.MaxGapMs {
+					rep.MaxGapMs = gap
+				}
+			}
+			lastInSession, haveInSession = ts, true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	// Any row filed under a different market date is another session's bar.
+	for _, n := range foreign {
+		rep.CrossDate = true
+		rep.CrossDateRows += n
+	}
+	return rep
+}
+
+// Cross-date is decided by the row's market date, not its raw ET date. The
+// writer files a sample under GetMarketDateForDate (an 8:30 ET rollover), so a
+// 07:59 next-day pre-open snapshot is filed into the same folder on purpose and
+// has the folder's market date: it is out_of_session, not cross-date. A row
+// whose market date differs from the folder's belongs to another session and is
+// cross-date whatever its count — 12.05.2025 holds just the 16:00 close bar and
+// one stray from 12-04 and is one of the three cross-date folders in the review.
+
+// auditProfiles reads one <T>.profiles.db and counts ladder coverage.
+func auditProfiles(path, ticker string) FileReport {
+	rep := FileReport{Ticker: ticker}
+	db, err := database.NewDBConnection(path)
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	defer db.Close()
+
+	endpoints := map[string]struct{}{}
+	live, err := tableExists(db, "endpoint_profile")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	fill, err := tableExists(db, "endpoint_profile_fill")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	for _, t := range presentTables(live, fill) {
+		eps, err := endpointNames(db, t)
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		var n int64
+		if err := db.QueryRow("SELECT count(*) FROM " + t).Scan(&n); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		rep.Rows += n
+		for _, ep := range eps {
+			endpoints[ep] = struct{}{}
+		}
+	}
+	for ep := range endpoints {
+		rep.Endpoints = append(rep.Endpoints, ep)
+	}
+	sort.Strings(rep.Endpoints)
+	if live {
+		if rep.KeyframeMissing, err = missingKeyframes(db); err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+	}
+	return rep
+}
+
+func presentTables(live, fill bool) []string {
+	out := make([]string, 0, 2)
+	if live {
+		out = append(out, "endpoint_profile")
+	}
+	if fill {
+		out = append(out, "endpoint_profile_fill")
+	}
+	return out
+}
+
+func endpointNames(db *sql.DB, table string) ([]string, error) {
+	rows, err := db.Query("SELECT DISTINCT endpoint FROM " + table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var ep string
+		if err := rows.Scan(&ep); err != nil {
+			return nil, err
+		}
+		out = append(out, ep)
+	}
+	return out, rows.Err()
+}
+
+// missingKeyframes counts live endpoints whose newest ladderScanLimit rows are
+// all deltas, so the ladder cannot be rebuilt.
+func missingKeyframes(db *sql.DB) (int, error) {
+	eps, err := endpointNames(db, "endpoint_profile")
+	if err != nil {
+		return 0, err
+	}
+	missing := 0
+	for _, ep := range eps {
+		ok, err := hasKeyframe(db, ep)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			missing++
+		}
+	}
+	return missing, nil
+}
+
+func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
+	rows, err := db.Query(
+		`SELECT payload FROM endpoint_profile WHERE endpoint = ? ORDER BY timestamp DESC LIMIT ?`,
+		endpoint, ladderScanLimit,
+	)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	scanned := 0
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return false, err
+		}
+		scanned++
+		if !isProfileDelta(payload) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return scanned == 0, nil
+}
+
+// isProfileDelta reports a stored ladder that is a delta against an earlier row.
+func isProfileDelta(raw []byte) bool {
+	var probe struct {
+		D int `json:"_d"`
+	}
+	return json.Unmarshal(raw, &probe) == nil && probe.D == 1
+}

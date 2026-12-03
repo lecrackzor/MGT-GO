@@ -1,0 +1,203 @@
+package main
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"market-terminal/internal/database"
+	"market-terminal/internal/utils"
+)
+
+// seedChart creates a chart file with the given rows (timestamp, zero_gamma).
+func seedChart(t *testing.T, path string, rows []struct{ ts, zg float64 }) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE ticker_data (timestamp REAL PRIMARY KEY, spot REAL, zero_gamma REAL)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if _, err := db.Exec(`INSERT INTO ticker_data (timestamp, spot, zero_gamma) VALUES (?, 7400, ?)`, r.ts, r.zg); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// MGT-001 core: a folder that holds two ET dates is flagged cross_date; rows
+// outside the session, placeholder zeros and a gap are all counted; and the
+// immutable connection refuses a write.
+func TestAuditChartCounts(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2026, 1, 23, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+
+	at := func(h, m, s int) float64 { return float64(time.Date(2026, 1, 23, h, m, s, 0, loc).Unix()) }
+	monday := float64(time.Date(2026, 1, 26, 9, 30, 0, 0, loc).Unix())
+	// A real second session: Monday bars whose market date is Monday, so the
+	// file is cross-date (they are filed under a different market date).
+	rows := []struct{ ts, zg float64 }{
+		{at(9, 30, 0), 0}, // placeholder zero in session
+		{at(9, 30, 30), 0},
+		{at(11, 0, 0), 42}, // 90-minute gap after 09:30:30
+	}
+	const foreignRows = 3
+	for i := 0; i < foreignRows; i++ {
+		rows = append(rows, struct{ ts, zg float64 }{monday + float64(i), 42})
+	}
+	seedChart(t, filepath.Join(dir, "SPX.db"), rows)
+
+	folders, err := dayFolders(root)
+	if err != nil || len(folders) != 1 {
+		t.Fatalf("folders = %+v err = %v", folders, err)
+	}
+	rep := auditChart(filepath.Join(dir, "SPX.db"), "SPX", folders[0])
+	if rep.Error != "" {
+		t.Fatalf("audit error: %s", rep.Error)
+	}
+	if rep.Rows != 3+int64(foreignRows) {
+		t.Fatalf("rows = %d, want %d", rep.Rows, 3+foreignRows)
+	}
+	if rep.ZeroGammaCount != 2 {
+		t.Fatalf("zero_gamma_count = %d, want 2 (the two in-session zeros)", rep.ZeroGammaCount)
+	}
+	if rep.OutOfSession != int64(foreignRows) {
+		t.Fatalf("out_of_session = %d, want %d (the Monday bars)", rep.OutOfSession, foreignRows)
+	}
+	if !rep.CrossDate {
+		t.Fatal("cross_date not detected for a whole second session")
+	}
+	if rep.CrossDateRows != int64(foreignRows) {
+		t.Fatalf("cross_date_rows = %d, want %d", rep.CrossDateRows, foreignRows)
+	}
+	// 09:30:30 to 11:00:00 is 5,370,000 ms.
+	if rep.MaxGapMs != 5370000 {
+		t.Fatalf("max_gap_ms = %d, want 5370000", rep.MaxGapMs)
+	}
+
+	// The audit must not be able to write: the immutable handle refuses.
+	db, err := database.NewDBConnection(filepath.Join(dir, "SPX.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO ticker_data (timestamp) VALUES (1)`); err == nil {
+		t.Fatal("immutable connection accepted a write")
+	}
+}
+
+// MGT-001 definition: a 07:59 next-day pre-open row is filed into the previous
+// session on purpose (the 8:30 ET rollover), so its MARKET date is the folder's:
+// it is out_of_session, NOT cross_date. A row whose market date differs (a
+// trailing 16:00 close bar from the prior day, or whole foreign bars) is
+// cross_date. This is what separates the 78 stray files from the 3 cross-date
+// folders in the review.
+func TestAuditPreOpenStrayIsNotCrossDate(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2026, 11, 24, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+	rows := []struct{ ts, zg float64 }{
+		{float64(time.Date(2026, 11, 24, 10, 0, 0, 0, loc).Unix()), 42},
+		// 07:59 pre-open snapshot for the next calendar day: market date 11-24.
+		{float64(time.Date(2026, 11, 25, 7, 59, 0, 0, loc).Unix()), 42},
+	}
+	seedChart(t, filepath.Join(dir, "ES_SPX.db"), rows)
+
+	folders, _ := dayFolders(root)
+	rep := auditChart(filepath.Join(dir, "ES_SPX.db"), "ES_SPX", folders[0])
+	if rep.CrossDate {
+		t.Fatalf("a pre-open next-day stray tripped cross_date: %+v", rep)
+	}
+	if rep.OutOfSession != 1 {
+		t.Fatalf("out_of_session = %d, want 1 (the stray is reported there)", rep.OutOfSession)
+	}
+}
+
+// A trailing 16:00 close bar from the prior ET day has a different market date
+// and IS cross-date — the reason 12.05.2025 is one of the three flagged folders.
+func TestAuditPriorDayCloseBarIsCrossDate(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2025, 12, 5, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+	rows := []struct{ ts, zg float64 }{
+		{float64(time.Date(2025, 12, 5, 10, 0, 0, 0, loc).Unix()), 42},
+		{float64(time.Date(2025, 12, 4, 16, 0, 0, 0, loc).Unix()), 42},
+	}
+	seedChart(t, filepath.Join(dir, "ES_SPX.db"), rows)
+
+	folders, _ := dayFolders(root)
+	rep := auditChart(filepath.Join(dir, "ES_SPX.db"), "ES_SPX", folders[0])
+	if !rep.CrossDate || rep.CrossDateRows != 1 {
+		t.Fatalf("prior-day close bar not flagged cross_date: %+v", rep)
+	}
+}
+
+// A clean same-session day with no placeholders is not flagged.
+func TestAuditCleanDay(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2026, 11, 18, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+	rows := []struct{ ts, zg float64 }{}
+	for s := 0; s < 5; s++ {
+		rows = append(rows, struct{ ts, zg float64 }{float64(time.Date(2026, 11, 18, 10, 0, s, 0, loc).Unix()), 42})
+	}
+	seedChart(t, filepath.Join(dir, "SPX.db"), rows)
+
+	folders, _ := dayFolders(root)
+	rep := auditChart(filepath.Join(dir, "SPX.db"), "SPX", folders[0])
+	if rep.CrossDate || rep.OutOfSession != 0 || rep.ZeroGammaCount != 0 {
+		t.Fatalf("clean day flagged: %+v", rep)
+	}
+	if rep.MaxGapMs != 1000 {
+		t.Fatalf("max_gap_ms = %d, want 1000", rep.MaxGapMs)
+	}
+}
+
+func TestTickerFilterPatterns(t *testing.T) {
+	all := tickerFilter("")
+	if !all("SPX") || !all("ES_SPX") {
+		t.Fatal("empty filter should accept all")
+	}
+	exact := tickerFilter("SPX, ES_SPX")
+	if !exact("SPX") || !exact("ES_SPX") || exact("QQQ") {
+		t.Fatal("exact filter wrong")
+	}
+	glob := tickerFilter("ES_*")
+	if !glob("ES_SPX") || glob("SPX") {
+		t.Fatal("glob filter wrong")
+	}
+}
+
+func TestIsDayFolderName(t *testing.T) {
+	if !isDayFolderName("Tickers 01.23.2026") {
+		t.Fatal("a day folder was rejected")
+	}
+	for _, bad := range []string{"Tickers", "Tickers 1.2.2026x", "readme"} {
+		if isDayFolderName(bad) {
+			t.Fatalf("%q accepted as a day folder", bad)
+		}
+	}
+}
+
+func TestImmutableDSNHidesDriveLetter(t *testing.T) {
+	// A Windows path must become file:///C:/... so "C:" is not a URI authority.
+	got := database.ImmutableDSN(`C:\Users\x\Tickers 01.23.2026\SPX.db`)
+	if got[:8] != "file:///" {
+		t.Fatalf("dsn = %q, want a file:/// URI", got)
+	}
+	if !filepath.IsAbs(`C:\x`) {
+		t.Skip("not windows")
+	}
+}
