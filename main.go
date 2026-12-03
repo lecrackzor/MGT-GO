@@ -40,7 +40,20 @@ func archiveRunRequested(args []string) bool {
 	return false
 }
 
+func versionRequested(args []string) bool {
+	for _, arg := range args {
+		if arg == "--version" || arg == "-version" {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
+	if versionRequested(os.Args[1:]) {
+		fmt.Println(app.Version)
+		return
+	}
 	if archiveRunRequested(os.Args[1:]) {
 		archiverun.Run()
 		return

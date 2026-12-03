@@ -1,0 +1,18 @@
+# Normalize line endings so `gofmt -l` is meaningful on a Windows clone.
+# Go and Markdown sources are stored and checked out with LF; binary assets are
+# left untouched.
+*.go   text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.js   text eol=lf
+
+*.exe   binary
+*.ico   binary
+*.icns  binary
+*.syso  binary
+*.png   binary
+*.db    binary

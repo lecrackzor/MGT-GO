@@ -113,8 +113,9 @@ func MarketDataDir(dataDir string, date time.Time) string {
 	return fmt.Sprintf("%s %s", dataDir, marketDate.Format("01.02.2006"))
 }
 
-// DBPath returns the SQLite file path for a ticker and date, creating the
-// directory when it does not exist.
+// DBPath returns the SQLite file path for a ticker and date. It is pure: it
+// never creates a directory or touches the disk, so a read of a day that does
+// not exist leaves no folder behind. The write path calls EnsureDBDir first.
 func DBPath(dataDir, ticker string, date time.Time, debugPrint func(string, string), category string) string {
 	if !config.ValidTicker(ticker) {
 		if debugPrint != nil {
@@ -126,10 +127,23 @@ func DBPath(dataDir, ticker string, date time.Time, debugPrint func(string, stri
 	if debugPrint != nil {
 		debugPrint(fmt.Sprintf("getDBPath: %s -> %s", ticker, dir), category)
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil && debugPrint != nil {
-		debugPrint(fmt.Sprintf("getDBPath: WARNING - Failed to create directory %s: %v", dir, err), "error")
-	}
 	return filepath.Join(dir, fmt.Sprintf("%s.db", ticker))
+}
+
+// EnsureDBDir creates the day folder for a ticker's date when it does not
+// exist. Only the write path calls this; a read must not create folders.
+func EnsureDBDir(dataDir, ticker string, date time.Time, debugPrint func(string, string), category string) string {
+	path := DBPath(dataDir, ticker, date, debugPrint, category)
+	if path == "" {
+		return ""
+	}
+	dir := filepath.Dir(path)
+	if _, err := os.Stat(dir); err != nil {
+		if mkErr := os.MkdirAll(dir, 0755); mkErr != nil && debugPrint != nil {
+			debugPrint(fmt.Sprintf("EnsureDBDir: WARNING - Failed to create directory %s: %v", dir, mkErr), "error")
+		}
+	}
+	return path
 }
 
 // ProfileDBPath is the sibling file that holds one gzipped ladder per endpoint.

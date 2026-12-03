@@ -1179,22 +1179,14 @@ function updateTickerRow(ticker, data) {
     const posGamma = getLatestValue(data, 'major_pos_vol');
     const negGamma = getLatestValue(data, 'major_neg_vol');
     const netGamma = computeNetGamma(spot, posGamma, negGamma);
-    
-    if (spot !== null) {
-        document.getElementById(`${ticker}-spot`).textContent = formatNumber(spot);
-    }
-    if (zeroGamma !== null) {
-        document.getElementById(`${ticker}-zero-gamma`).textContent = formatNumber(zeroGamma);
-    }
-    if (posGamma !== null) {
-        document.getElementById(`${ticker}-pos-gamma`).textContent = formatNumber(posGamma);
-    }
-    if (negGamma !== null) {
-        document.getElementById(`${ticker}-neg-gamma`).textContent = formatNumber(negGamma);
-    }
-    if (netGamma !== null) {
-        document.getElementById(`${ticker}-net`).textContent = formatNumber(netGamma);
-    }
+
+    // The newest row can leave a field NULL. Show "—" for it instead of keeping
+    // whatever was on screen, so an old value is never read as the current one.
+    setCell(`${ticker}-spot`, spot);
+    setCell(`${ticker}-zero-gamma`, zeroGamma);
+    setCell(`${ticker}-pos-gamma`, posGamma);
+    setCell(`${ticker}-neg-gamma`, negGamma);
+    setCell(`${ticker}-net`, netGamma);
     
     // Get API timestamp from data (when the data was actually collected)
     const timestamps = data.timestamp;
@@ -1216,6 +1208,15 @@ function getLatestValue(data, field) {
     }
     const values = data[field];
     return values[values.length - 1];
+}
+
+// Write a value into a table cell, or "—" when the field is null.
+function setCell(elementId, value) {
+    const cell = document.getElementById(elementId);
+    if (!cell) {
+        return;
+    }
+    cell.textContent = value === null || value === undefined ? '—' : formatNumber(value);
 }
 
 // Format number for display

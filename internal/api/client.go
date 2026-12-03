@@ -34,6 +34,30 @@ type Client struct {
 	sessionStartTime time.Time
 	stop             chan struct{}
 	stopOnce         sync.Once
+
+	// limiterStatus, when set, describes what the scheduler's rate limiter
+	// believes (limit, remaining, interval). It is appended to the usage line so
+	// the effective budget is visible even when the API sends no headers.
+	limiterMu     sync.RWMutex
+	limiterStatus func() string
+}
+
+// SetLimiterStatus installs a callback that returns the limiter's current view
+// as a short "limit=… remaining=… interval=…" string. It is logged once a minute.
+func (c *Client) SetLimiterStatus(fn func() string) {
+	c.limiterMu.Lock()
+	c.limiterStatus = fn
+	c.limiterMu.Unlock()
+}
+
+func (c *Client) limiterLine() string {
+	c.limiterMu.RLock()
+	fn := c.limiterStatus
+	c.limiterMu.RUnlock()
+	if fn == nil {
+		return "limit=unknown remaining=unknown interval=unknown"
+	}
+	return fn()
 }
 
 // NewClient creates a new API client with connection pooling
@@ -101,8 +125,8 @@ func (c *Client) usageLogger() {
 
 			elapsed := time.Since(c.sessionStartTime)
 			perMinute := total - last
-			utils.Logf("[API-USAGE] %d requests this session (%.1fh) | %d in last minute | projected %d/hour",
-				total, elapsed.Hours(), perMinute, perMinute*60)
+			utils.Logf("[API-USAGE] %d requests this session (%.1fh) | %d in last minute | projected %d/hour | %s",
+				total, elapsed.Hours(), perMinute, perMinute*60, c.limiterLine())
 		}
 	}
 }

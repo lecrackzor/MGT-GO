@@ -6,9 +6,13 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"market-terminal/internal/config"
@@ -149,7 +153,7 @@ func TestReadEODArchiveSkipsUnknownEntries(t *testing.T) {
 	client := NewClient("test-key", func(string, string) {})
 	client.SetBaseURL(server.URL)
 	var endpoints []string
-	date, err := client.ReadEODArchive(context.Background(), "SPX", func(endpoint string, sample HistorySample) error {
+	date, err := client.ReadEODArchive(context.Background(), "SPX", "", func(endpoint string, sample HistorySample) error {
 		endpoints = append(endpoints, endpoint)
 		return nil
 	})
@@ -166,6 +170,143 @@ func TestReadEODArchiveSkipsUnknownEntries(t *testing.T) {
 		if endpoint == "" {
 			t.Fatal("unknown archive entry was decoded")
 		}
+	}
+}
+
+// countingBody records how many bytes the client reads from a response body.
+type countingBody struct {
+	r     io.Reader
+	read  *int64
+	close []func()
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	atomic.AddInt64(b.read, int64(n))
+	return n, err
+}
+
+func (b *countingBody) Close() error {
+	for _, fn := range b.close {
+		fn()
+	}
+	return nil
+}
+
+type countingTransport struct {
+	read   *int64
+	status int
+	header http.Header
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := &countingBody{r: bytes.NewReader(make([]byte, 4<<20)), read: t.read}
+	return &http.Response{
+		StatusCode: t.status,
+		Header:     t.header,
+		Body:       body,
+		Request:    req,
+	}, nil
+}
+
+// MGT-008: when the server still serves an older session, the reader must
+// abort from the date header before reading the body.
+func TestReadEODArchiveAbortsBeforeBodyWhenNotPublished(t *testing.T) {
+	var read int64
+	client := NewClient("test-key", func(string, string) {})
+	defer client.Close()
+	client.httpClient.Transport = &countingTransport{
+		read:   &read,
+		status: http.StatusOK,
+		header: http.Header{"Content-Disposition": {`attachment; filename="SPX_2026-11-17.zip"`}},
+	}
+
+	served, err := client.ReadEODArchive(context.Background(), "SPX", "2026-11-18", func(string, HistorySample) error {
+		t.Fatal("visit called for an archive that was not published")
+		return nil
+	})
+	var notPublished *ArchiveNotPublishedError
+	if !errors.As(err, &notPublished) {
+		t.Fatalf("error = %v, want *ArchiveNotPublishedError", err)
+	}
+	if notPublished.Served != "2026-11-17" || notPublished.Requested != "2026-11-18" {
+		t.Fatalf("error = %+v", notPublished)
+	}
+	if served != "2026-11-17" {
+		t.Fatalf("served date = %q", served)
+	}
+	if read != 0 {
+		t.Fatalf("client read %d body bytes of an unpublished archive; want 0", read)
+	}
+}
+
+// MGT-009: the archive body is streamed to a temp file, not buffered in RAM.
+// spoolToTempFile must not allocate in proportion to the body size.
+func TestSpoolToTempFileBoundedMemory(t *testing.T) {
+	const size = 128 << 20
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	// A reader that produces `size` bytes without holding them in RAM.
+	f, written, err := spoolToTempFile(io.LimitReader(zeroReader{}, size), size+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		f.Close()
+		os.Remove(f.Name())
+	}()
+
+	runtime.ReadMemStats(&after)
+	if written != size {
+		t.Fatalf("spooled %d bytes, want %d", written, size)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != size {
+		t.Fatalf("temp file size = %d, want %d", info.Size(), size)
+	}
+	// Buffering would allocate ~128 MB; spooling should stay far under.
+	const budget = 16 << 20
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > budget {
+		t.Fatalf("spool allocated %d MB, want under %d MB", delta>>20, budget>>20)
+	}
+}
+
+// The cap still rejects an oversized archive without buffering it.
+func TestSpoolToTempFileRejectsOversize(t *testing.T) {
+	_, _, err := spoolToTempFile(io.LimitReader(zeroReader{}, 2048), 1024)
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("err = %v, want an oversize error", err)
+	}
+}
+
+// zeroReader yields an endless run of zero bytes for sizing tests.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+// MGT-016: the usage line's limiter field is "unknown" with no callback and the
+// callback's text once one is installed.
+func TestLimiterLineReportsUnknownAndCallback(t *testing.T) {
+	client := NewClient("test-key", func(string, string) {})
+	defer client.Close()
+
+	if got := client.limiterLine(); !strings.Contains(got, "limit=unknown") {
+		t.Fatalf("default limiter line = %q, want limit=unknown", got)
+	}
+
+	client.SetLimiterStatus(func() string { return "limit=120 remaining=90 interval=2.00s" })
+	if got := client.limiterLine(); got != "limit=120 remaining=90 interval=2.00s" {
+		t.Fatalf("limiter line = %q", got)
 	}
 }
 

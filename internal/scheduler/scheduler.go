@@ -19,8 +19,12 @@ type UnifiedAdaptiveScheduler struct {
 
 // NewUnifiedAdaptiveScheduler creates a new unified adaptive scheduler
 func NewUnifiedAdaptiveScheduler(settings *config.Settings) *UnifiedAdaptiveScheduler {
+	tracker := NewRateLimitTracker()
+	if settings != nil {
+		tracker.SetAssumedLimit(settings.AssumedLimitPerMin)
+	}
 	return &UnifiedAdaptiveScheduler{
-		rateLimitTracker: NewRateLimitTracker(),
+		rateLimitTracker: tracker,
 		enabledTickers:   make([]string, 0),
 		settings:         settings,
 	}
@@ -39,6 +43,23 @@ func (uas *UnifiedAdaptiveScheduler) SetSettings(settings *config.Settings) {
 	uas.mu.Lock()
 	defer uas.mu.Unlock()
 	uas.settings = settings
+	if settings != nil {
+		uas.rateLimitTracker.SetAssumedLimit(settings.AssumedLimitPerMin)
+	}
+}
+
+// LimiterStatusLine reports the rate limiter's current belief for the usage
+// log. The ticker count and endpoints are taken from the scheduler's own state.
+func (uas *UnifiedAdaptiveScheduler) LimiterStatusLine() string {
+	uas.mu.RLock()
+	count := len(uas.enabledTickers)
+	settings := uas.settings
+	uas.mu.RUnlock()
+	var planned []string
+	if settings != nil {
+		planned = api.PlannedEndpoints(settings)
+	}
+	return uas.rateLimitTracker.StatusLine(count, planned)
 }
 
 // CalculateInterval calculates the polling interval for a ticker based on priority

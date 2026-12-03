@@ -61,7 +61,9 @@ func TestMarketDataDirEmptyUsesTickers(t *testing.T) {
 	}
 }
 
-func TestDBPathCreatesDailyFile(t *testing.T) {
+// MGT-024: DBPath is pure. It returns the path for the prior trading day but
+// creates no folder, so a read of a missing day leaves nothing behind.
+func TestDBPathDoesNotCreateDirectory(t *testing.T) {
 	loc := utils.GetMarketTimezone()
 	root := t.TempDir()
 	day := time.Date(2026, 10, 17, 12, 0, 0, 0, loc) // Saturday → Friday
@@ -70,7 +72,18 @@ func TestDBPathCreatesDailyFile(t *testing.T) {
 	if got != want {
 		t.Fatalf("DBPath() = %q, want %q", got, want)
 	}
+	if _, err := os.Stat(filepath.Dir(got)); !os.IsNotExist(err) {
+		t.Fatalf("DBPath created a directory for a missing day: %v", err)
+	}
+}
+
+// EnsureDBDir is the write path's entry point and does create the folder.
+func TestEnsureDBDirCreatesDailyFolder(t *testing.T) {
+	loc := utils.GetMarketTimezone()
+	root := t.TempDir()
+	day := time.Date(2026, 10, 16, 12, 0, 0, 0, loc)
+	got := EnsureDBDir(root, "SPX", day, nil, "test")
 	if info, err := os.Stat(filepath.Dir(got)); err != nil || !info.IsDir() {
-		t.Fatalf("data dir not created: %v", err)
+		t.Fatalf("EnsureDBDir did not create the folder: %v", err)
 	}
 }

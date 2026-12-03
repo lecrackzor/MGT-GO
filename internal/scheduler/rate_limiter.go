@@ -26,6 +26,7 @@ type RateLimitTracker struct {
 	buckets         map[string]*endpointBucket
 	sharedTimes     []float64 // all requests, used only while no budget is known
 	sharedLimit     int       // largest limit seen, for the fallback estimate
+	assumedLimit    int       // requests/minute ceiling used until a header is seen
 	rateLimitWindow float64   // Default 60 second window
 	isRateLimited   bool      // Currently rate limited
 	retryAfter      float64   // When to retry after rate limit error
@@ -38,6 +39,17 @@ func NewRateLimitTracker() *RateLimitTracker {
 		sharedTimes:     make([]float64, 0, 2000),
 		rateLimitWindow: 60.0,
 	}
+}
+
+// SetAssumedLimit sets the requests-per-minute ceiling used until the API sends
+// a real X-RateLimit-Limit header. A non-positive value is ignored so the
+// caller's default already applies.
+func (rlt *RateLimitTracker) SetAssumedLimit(perMinute int) {
+	rlt.mu.Lock()
+	if perMinute > 0 {
+		rlt.assumedLimit = perMinute
+	}
+	rlt.mu.Unlock()
 }
 
 // RecordRequest records a successful API request and any rate-limit headers.
@@ -182,16 +194,22 @@ func (rlt *RateLimitTracker) GetMinimumInterval(tickerCount int, endpoints []str
 		return tightest
 	}
 
-	// No per-pool budget yet. Assume one shared pool and count every call
-	// the poll makes.
-	if rlt.sharedLimit <= 0 {
+	// No per-pool budget yet. Assume one shared pool and count every call the
+	// poll makes. When the API has sent no limit header at all, fall back to the
+	// assumed ceiling rather than 0: returning 0 leaves the poll unbounded, which
+	// is how six tickers once drove 3,528 requests a minute.
+	limit := rlt.sharedLimit
+	if limit <= 0 {
+		limit = rlt.assumedLimit
+	}
+	if limit <= 0 {
 		return 0
 	}
 	callCount := len(endpoints)
 	if callCount == 0 {
 		callCount = 1
 	}
-	interval := rlt.rateLimitWindow / float64(rlt.sharedLimit)
+	interval := rlt.rateLimitWindow / float64(limit)
 	interval *= float64(callCount)
 	interval *= float64(tickerCount)
 	return interval
@@ -203,6 +221,30 @@ func (rlt *RateLimitTracker) GetMinimumInterval(tickerCount int, endpoints []str
 // sub-routes use separate pools the app never requests.
 func endpointPool(endpoint string) string {
 	return "api_default"
+}
+
+// StatusLine describes what the limiter currently believes, for the usage log.
+// limit is the learned shared limit, or "assumed <n>" when none was seen, or
+// "unknown"; interval is GetMinimumInterval for one ticker.
+func (rlt *RateLimitTracker) StatusLine(tickerCount int, endpoints []string) string {
+	rlt.mu.RLock()
+	limit := rlt.sharedLimit
+	assumed := rlt.assumedLimit
+	var remaining int
+	if bucket := rlt.buckets["api_default"]; bucket != nil {
+		remaining = bucket.remaining
+	}
+	rlt.mu.RUnlock()
+
+	limitStr := "unknown"
+	switch {
+	case limit > 0:
+		limitStr = fmt.Sprintf("%d", limit)
+	case assumed > 0:
+		limitStr = fmt.Sprintf("assumed %d", assumed)
+	}
+	interval := rlt.GetMinimumInterval(tickerCount, endpoints)
+	return fmt.Sprintf("limit=%s remaining=%d interval=%.2fs", limitStr, remaining, interval)
 }
 
 // BucketSnapshot reports what is known about one endpoint's pool budget. Tests

@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"market-terminal/internal/config"
+	"market-terminal/internal/database"
 	"market-terminal/internal/platform"
 	"market-terminal/internal/utils"
 )
@@ -67,6 +69,18 @@ func (a *App) watchBackfill() {
 		return
 	}
 	go func() {
+		// A full disk is why the archive pass is held, not a reason to prune.
+		// Skip the recovery work and say so; collection data is never deleted.
+		if settings := a.settingsManager.GetSettings(); settings != nil {
+			ok, freeGB, minGB, err := database.DiskWatermarkStatus(settings.DataDirectory, settings.MinFreeGB)
+			if err != nil {
+				utils.Logf("[system] Disk watermark check failed: %v", err)
+			} else if !ok {
+				utils.Logf("[system] Archive pass held: only %.1f GB free, floor is %d GB. No data was deleted.", freeGB, minGB)
+				a.debugPrint(fmt.Sprintf("Archive pass held: %.1f GB free, floor %d GB", freeGB, minGB), "system")
+				return
+			}
+		}
 		a.backfillManager.CatchUp(a.ctx)
 		// After the archive catch-up, top up the historical major levels for
 		// any recent session that still has empty columns. The feed keeps only

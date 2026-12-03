@@ -35,6 +35,9 @@ type Report struct {
 	FinishedAt  time.Time `json:"finished_at"`
 	// Majors counts bars that gained a historical major level during the pass.
 	Majors int `json:"majors"`
+	// LadderCapHit counts ticker-days whose ladder write stopped at the per-day
+	// byte cap, so a truncated recovery is visible instead of silent.
+	LadderCapHit int `json:"ladder_cap_hit,omitempty"`
 }
 
 // Manager runs both recovery passes. It never assumes a Quant key: every
@@ -642,7 +645,8 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				if ctx.Err() != nil {
 					continue
 				}
-				scalars, ladders, bytes, requests, err := m.recoverTickerEOD(ctx, settings, store, ticker, date)
+				got := m.recoverTickerEOD(ctx, settings, store, ticker, date)
+				scalars, ladders, bytes, requests, err := got.scalars, got.ladders, got.bytes, got.requests, got.err
 				// The majors feed is independent of the archive, so this runs
 				// even when the ledger already considers the day settled: a day
 				// recovered before this fill existed still has empty columns.
@@ -654,6 +658,7 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				report.Scalars += scalars
 				report.Ladders += ladders
 				report.LadderBytes += bytes
+				report.LadderCapHit += got.capHit
 				done := report.Tickers
 				if err != nil {
 					report.Skipped = append(report.Skipped, ticker+": "+err.Error())
@@ -687,16 +692,26 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	return m.finish(report)
 }
 
-func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) (int, int, int64, int, error) {
+// recoveryResult is the outcome of one ticker's archive recovery.
+type recoveryResult struct {
+	scalars  int
+	ladders  int
+	bytes    int64
+	requests int
+	capHit   int
+	err      error
+}
+
+func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) recoveryResult {
 	dateStr := date.Format("2006-01-02")
 	if rec, ok := store.record(dateStr, ticker); ok && rec.Source == "eod" {
 		// A ledger record means this ticker-day is settled: either recovered
 		// successfully, or permanently skipped because the archive moved past
 		// this session. Neither is worth another download.
-		return 0, 0, 0, 0, nil
+		return recoveryResult{}
 	}
 	if ctx.Err() != nil {
-		return 0, 0, 0, 0, ctx.Err()
+		return recoveryResult{err: ctx.Err()}
 	}
 
 	open, closeAt := sessionBounds(date)
@@ -742,27 +757,30 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return nil
 	}
 
-	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, visit)
+	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visit)
 	if err != nil {
-		if isRateLimited(err) {
-			return 0, 0, 0, 1, err
-		}
-		// A 404 or 503 can be transient, so no ledger entry is written and the
-		// next scheduled pass retries.
-		return 0, 0, 0, 1, err
+		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient:
+		// no ledger entry is written and the next scheduled pass retries.
+		return recoveryResult{requests: 1, err: err}
 	}
-	if archiveDate != "" && archiveDate != dateStr {
+	// Without a date from Content-Disposition the pass cannot prove the archive
+	// is for the session it asked for. Treat that as an error and do not settle,
+	// rather than accepting whatever rows came back as this day's.
+	if archiveDate == "" {
+		return recoveryResult{requests: 1, err: fmt.Errorf("archive date unknown for %s", dateStr)}
+	}
+	if archiveDate != dateStr {
 		want, wantErr := time.Parse("2006-01-02", dateStr)
 		got, gotErr := time.Parse("2006-01-02", archiveDate)
 		switch {
 		case wantErr == nil && gotErr == nil && got.Before(want):
 			// The server has not published this session yet. Retry later.
-			return 0, 0, 0, 1, fmt.Errorf("archive still serves %s", archiveDate)
+			return recoveryResult{requests: 1, err: fmt.Errorf("archive still serves %s", archiveDate)}
 		case wantErr == nil && gotErr == nil && got.After(want):
 			// The window closed. This day cannot be recovered without a Quant
 			// key, so record it once instead of burning requests.
 			store.set(dateStr, ticker, record{Source: "eod", ArchiveDate: archiveDate, At: time.Now(), Skipped: true, Reason: "archive moved past this session"})
-			return 0, 0, 0, 1, fmt.Errorf("archive is for %s", archiveDate)
+			return recoveryResult{requests: 1, err: fmt.Errorf("archive is for %s", archiveDate)}
 		}
 	}
 
@@ -777,7 +795,14 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		flat = append(flat, fills[endpoint]...)
 	}
 	if err := m.writeRecovered(ticker, date, settings, scalars, flat, report); err != nil {
-		return report.Scalars, report.Ladders, report.LadderBytes, 1, err
+		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+	}
+	// A settled day is never retried. If the pass recovered nothing — every
+	// sample filtered out, or a payload whose timestamp key was missing — that
+	// is a silent parse failure, not a completed download, so leave the day
+	// open and let the next pass retry instead of recording success.
+	if report.Scalars+report.Ladders == 0 {
+		return recoveryResult{requests: 1, capHit: report.LadderCapHit, err: fmt.Errorf("archive for %s recovered no rows", dateStr)}
 	}
 	store.set(dateStr, ticker, record{
 		Source:      "eod",
@@ -787,7 +812,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		LadderBytes: report.LadderBytes,
 		At:          time.Now(),
 	})
-	return report.Scalars, report.Ladders, report.LadderBytes, 1, nil
+	return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit}
 }
 
 // writeRecovered writes the chart rows first, then the ladders into the
@@ -802,12 +827,17 @@ func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config
 		report.Scalars += written
 	}
 	if len(fills) > 0 {
-		written, bytes, err := m.writer.WriteFillLadders(ticker, date, fills, settings.EODMaxLadderMB)
+		res, err := m.writer.WriteFillLadders(ticker, date, fills, settings.EODMaxLadderMB)
 		if err != nil {
 			return fmt.Errorf("ladders: %w", err)
 		}
-		report.Ladders += written
-		report.LadderBytes += bytes
+		report.Ladders += res.Written
+		report.LadderBytes += res.Bytes
+		if res.CapHit {
+			report.LadderCapHit += 1
+			m.log("backfill", "ladder cap hit for %s on %s: kept %d ladders (%d KB), the rest of this day's ladders were dropped",
+				ticker, date.Format("2006-01-02"), res.Written, res.Bytes/1024)
+		}
 	}
 	return nil
 }

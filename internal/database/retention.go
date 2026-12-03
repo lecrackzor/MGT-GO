@@ -7,11 +7,43 @@ import (
 	"strings"
 	"time"
 
+	"market-terminal/internal/config"
 	"market-terminal/internal/utils"
 )
 
 // dayFolderLayout is the "01.02.2006" suffix of a day folder name.
 const dayFolderLayout = "01.02.2006"
+
+// FreeBytes returns how many bytes are free on the volume that holds path.
+func FreeBytes(path string) (int64, error) {
+	// The stat call needs a path that exists; walk up to the nearest existing
+	// ancestor so a day folder that has not been created yet still resolves.
+	for probe := filepath.Clean(path); ; probe = filepath.Dir(probe) {
+		info, err := os.Stat(probe)
+		if err == nil && info.IsDir() {
+			return freeBytesOnVolume(probe)
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return 0, fmt.Errorf("no existing ancestor for %s", path)
+		}
+	}
+}
+
+// DiskWatermarkStatus reports whether the archive pass may start given the
+// configured free-space floor. It never deletes anything: a full disk is a
+// reason to stop writing, not to prune silently.
+func DiskWatermarkStatus(dataDir string, minFreeGB int) (ok bool, freeGB float64, minGB int, err error) {
+	if minFreeGB <= 0 {
+		minFreeGB = config.DefaultMinFreeGB
+	}
+	free, err := FreeBytes(DataRoot(dataDir))
+	if err != nil {
+		return false, 0, minFreeGB, err
+	}
+	freeGB = float64(free) / (1 << 30)
+	return freeGB >= float64(minFreeGB), freeGB, minFreeGB, nil
+}
 
 // PruneOldDays removes whole day folders older than keepDays and returns the
 // folders it removed. keepDays <= 0 keeps everything. The current market date

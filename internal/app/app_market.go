@@ -28,6 +28,61 @@ func (a *App) GetCurrentMarketDate() string {
 	return marketDate.Format("2006-01-02")
 }
 
+// DataUsage is the total on-disk size of the day folders and the size of each,
+// newest first. It is read-only: it stats files and never opens or writes them.
+type DataUsage struct {
+	TotalBytes  int64            `json:"total_bytes"`
+	FolderCount int              `json:"folder_count"`
+	Folders     map[string]int64 `json:"folders"`
+}
+
+// GetDataUsage reports how much disk the day folders take, per folder and in
+// total, so Settings can show the same figure as a directory listing.
+func (a *App) GetDataUsage() DataUsage {
+	usage := DataUsage{Folders: map[string]int64{}}
+	settings := a.settingsManager.GetSettings()
+	if settings == nil {
+		return usage
+	}
+	dataDir := settings.DataDirectory
+	if dataDir == "" {
+		dataDir = "Tickers"
+	}
+	root := database.DataRoot(dataDir)
+	prefix := filepath.Base(root) + " "
+	parent := filepath.Dir(root)
+
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		a.debugPrint(fmt.Sprintf("GetDataUsage: %v", err), "error")
+		return usage
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		size := dirSize(filepath.Join(parent, entry.Name()))
+		usage.Folders[entry.Name()] = size
+		usage.TotalBytes += size
+		usage.FolderCount++
+	}
+	return usage
+}
+
+// dirSize sums the file sizes under dir. Symlinks are not followed and errors
+// are skipped, so one unreadable file does not hide the rest of the figure.
+func dirSize(dir string) int64 {
+	var total int64
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		total += info.Size()
+		return nil
+	})
+	return total
+}
+
 // GetAvailableDates returns a list of available dates (newest first) from data directories
 // Scans for directories matching "Tickers MM.DD.YYYY" pattern
 // Returns dates in "YYYY-MM-DD" format, sorted newest first

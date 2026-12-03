@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -93,6 +94,61 @@ func TestCalculateIntervalScalesOpenChartByTickerCount(t *testing.T) {
 	interval := uas.CalculateInterval("SPX", []interface{}{"SPX"})
 	if interval != 6 {
 		t.Fatalf("interval = %v, want 6", interval)
+	}
+}
+
+// MGT-015: with no rate-limit header at all, an open chart must not poll every
+// endpoint once a second. The assumed ceiling bounds the poll.
+func TestCalculateIntervalUsesAssumedLimitWithoutHeaders(t *testing.T) {
+	settings := &config.Settings{
+		CollectAllEndpoints:  true,
+		APISubscriptionTiers: []string{"classic"},
+		AssumedLimitPerMin:   60,
+	}
+	uas := NewUnifiedAdaptiveScheduler(settings)
+	uas.SetEnabledTickers([]string{"SPX"})
+
+	// No RecordRequest means no X-RateLimit-Limit was ever seen. Three classic
+	// endpoints on an assumed 60/min pool for one ticker need a 3s gap, so an
+	// open chart's 1s base is raised to 3s.
+	interval := uas.CalculateInterval("SPX", []interface{}{"SPX"})
+	if interval != 3 {
+		t.Fatalf("open chart with assumed limit = %v, want 3s", interval)
+	}
+}
+
+// MGT-016: the status line must always say something definite about the limit,
+// including "unknown" when nothing has been seen.
+func TestLimiterStatusLineReportsLimit(t *testing.T) {
+	rlt := NewRateLimitTracker()
+	if got := rlt.StatusLine(1, []string{"classic_zero"}); !strings.Contains(got, "limit=unknown") {
+		t.Fatalf("fresh tracker line = %q, want limit=unknown", got)
+	}
+
+	rlt.SetAssumedLimit(600)
+	if got := rlt.StatusLine(1, []string{"classic_zero"}); !strings.Contains(got, "limit=assumed 600") {
+		t.Fatalf("assumed line = %q, want limit=assumed 600", got)
+	}
+
+	rlt.RecordRequest("classic_zero", float64(time.Now().Unix()), map[string]string{
+		"X-RateLimit-Limit":     "120",
+		"X-RateLimit-Remaining": "90",
+	})
+	got := rlt.StatusLine(1, []string{"classic_zero"})
+	if !strings.Contains(got, "limit=120") || !strings.Contains(got, "remaining=90") {
+		t.Fatalf("learned line = %q, want limit=120 remaining=90", got)
+	}
+	if !strings.Contains(got, "interval=") {
+		t.Fatalf("line = %q, want an interval", got)
+	}
+}
+
+// With no headers and no assumed limit, the old behaviour (0 floor) is kept so
+// a caller that never configures a ceiling is not silently slowed.
+func TestGetMinimumIntervalZeroWhenNoBudgetAndNoAssumedLimit(t *testing.T) {
+	rlt := NewRateLimitTracker()
+	if got := rlt.GetMinimumInterval(2, []string{"classic_zero"}); got != 0 {
+		t.Fatalf("interval = %v, want 0 with no budget and no assumed limit", got)
 	}
 }
 

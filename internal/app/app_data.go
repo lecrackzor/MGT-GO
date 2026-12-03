@@ -95,7 +95,7 @@ func (a *App) GetChartData(ticker string, dateStr string, sinceStr string) (map[
 		a.debugPrint(fmt.Sprintf("GetChartData: Loading chart data for %s on %s (max %d rows, skipping profiles)", ticker, dateStr, maxRows), "app")
 	}
 
-	data, err := a.dataLoader.LoadChartData(ticker, date, maxRows, since)
+	data, outOfSession, err := a.dataLoader.LoadChartData(ticker, date, maxRows, since)
 	if err != nil {
 		a.debugPrint(fmt.Sprintf("GetChartData: Error loading data for %s: %v", ticker, err), "error")
 		return nil, err
@@ -135,6 +135,9 @@ func (a *App) GetChartData(ticker string, dateStr string, sinceStr string) (map[
 	if since != nil {
 		result["incremental"] = true
 	}
+	// Rows stamped outside this session were excluded by the loader. Report the
+	// count so the chart header can say the folder holds another day's bars.
+	result["out_of_session"] = outOfSession
 
 	pointCount := 0
 	if timestamps, ok := result["timestamp"].(database.ChartSeries); ok {

@@ -130,6 +130,9 @@ func NewApp() *App {
 	// Initialize scheduler (interval policy + rate limiter; loops are per-ticker)
 	adaptiveScheduler := scheduler.NewUnifiedAdaptiveScheduler(settings)
 	adaptiveScheduler.SetEnabledTickers(enabledTickers)
+	// Log what the limiter believes alongside the request rate, so an unknown
+	// limit is visible in the session log rather than implied by silence.
+	apiClient.SetLimiterStatus(adaptiveScheduler.LimiterStatusLine)
 
 	// Initialize chart tracker
 	chartTracker := charts.NewChartTracker()
@@ -495,9 +498,17 @@ func (a *App) ServiceShutdown() error {
 	return nil
 }
 
-// GetVersion returns the application version
+// Version is the application version. It is "dev" in a plain `go build` and is
+// replaced at build time with the release tag:
+//
+//	go build -ldflags "-X market-terminal/internal/app.Version=$(git describe --tags --dirty)"
+//
+// so the displayed version and the tag cannot drift apart.
+var Version = "dev"
+
+// GetVersion returns the application version.
 func (a *App) GetVersion() string {
-	return "1.2.2"
+	return Version
 }
 
 // FocusMainWindow brings the main window to the foreground.

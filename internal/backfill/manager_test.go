@@ -131,7 +131,7 @@ func TestFilledLadderIsServed(t *testing.T) {
 	writer := database.NewDataWriter(settings, func(string, string) {})
 	defer writer.Close()
 	payload := []byte(`{"strikes":[[6000,11,0,[1,2,3,4,5]]]}`)
-	if _, _, err := writer.WriteFillLadders("SPX", date, []database.LadderFill{{
+	if _, err := writer.WriteFillLadders("SPX", date, []database.LadderFill{{
 		Timestamp: base,
 		Endpoint:  "classic_zero",
 		Payload:   payload,
@@ -226,6 +226,141 @@ func buildArchive(t *testing.T, ticker, pkg, category string, date time.Time, ba
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+// buildEmptyArchive builds a zip whose classic entry carries samples the
+// decoder skips: every payload lacks a timestamp key, so the pass recovers
+// nothing. That is the silent-parse-failure shape.
+func buildEmptyArchive(t *testing.T, ticker, pkg, category string, date time.Time) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	name := fmt.Sprintf("%s/%s/%s/%s_%s.json.gz", ticker, pkg, category, date.Format("2006-01-02"), category)
+	entry, err := zw.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(entry)
+	for i := int64(0); i < 10; i++ {
+		// "time" is not "timestamp": decodeHistorySample skips the line.
+		line := fmt.Sprintf(`{"time":%d,"spot":6000.0,"zero_gamma":5990.0}`, i)
+		if _, err := gz.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// MGT-006: a pass that recovered zero rows must not settle the day. The next
+// pass has to run again instead of trusting a record that says "done".
+func TestEODEmptyRecoveryDoesNotSettle(t *testing.T) {
+	dir := t.TempDir()
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+
+	archive := buildEmptyArchive(t, "SPX", "classic", "gex_zero", date)
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hist/eod/SPX" {
+			http.NotFound(w, r)
+			return
+		}
+		requests++
+		w.Header().Set("Content-Disposition", `attachment; filename="SPX_2026-11-17.zip"`)
+		w.Header().Set("Content-Type", "application/zip")
+		w.Write(archive)
+	}))
+	defer server.Close()
+
+	settings := &config.Settings{
+		DataDirectory:        filepath.Join(dir, "Tickers"),
+		APISubscriptionTiers: []string{"classic"},
+		CollectAllEndpoints:  true,
+		EODBackfillEnabled:   true,
+		EODMaxLadderMB:       200,
+		ProfileSampleSeconds: 1,
+		TickerConfigs:        map[string]config.TickerConfig{"SPX": {CollectionEnabled: true}},
+	}
+	client := api.NewClient("test-key", func(string, string) {})
+	client.SetBaseURL(server.URL)
+	defer client.Close()
+	writer := database.NewDataWriter(settings, func(string, string) {})
+	defer writer.Close()
+
+	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
+	first := manager.RunEOD(context.Background(), date)
+	if first.Scalars != 0 || first.Ladders != 0 {
+		t.Fatalf("empty archive recovered scalars=%d ladders=%d", first.Scalars, first.Ladders)
+	}
+	if first.LastError == "" {
+		t.Fatal("empty recovery reported no error; a settle with zero rows is silent loss")
+	}
+
+	store := manager.state(settings)
+	if _, ok := store.record("2026-11-17", "SPX"); ok {
+		t.Fatal("ledger settled a day that recovered nothing")
+	}
+
+	// A second pass must ask the archive again, because the day is still open.
+	before := requests
+	second := manager.RunEOD(context.Background(), date)
+	if requests == before {
+		t.Fatalf("second pass made no archive request; the day was treated as settled (last error: %s)", second.LastError)
+	}
+}
+
+// MGT-007: without a Content-Disposition date the pass cannot prove the archive
+// is for the requested session. It must error and leave the day unsettled.
+func TestEODMissingArchiveDateDoesNotSettle(t *testing.T) {
+	dir := t.TempDir()
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	open, _ := utils.MarketOpenCloseTimes(date)
+	archive := buildArchive(t, "SPX", "classic", "gex_zero", date, open.Unix())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hist/eod/SPX" {
+			http.NotFound(w, r)
+			return
+		}
+		// No Content-Disposition: the archive date is unknown.
+		w.Header().Set("Content-Type", "application/zip")
+		w.Write(archive)
+	}))
+	defer server.Close()
+
+	settings := &config.Settings{
+		DataDirectory:        filepath.Join(dir, "Tickers"),
+		APISubscriptionTiers: []string{"classic"},
+		CollectAllEndpoints:  true,
+		EODBackfillEnabled:   true,
+		EODMaxLadderMB:       200,
+		ProfileSampleSeconds: 1,
+		TickerConfigs:        map[string]config.TickerConfig{"SPX": {CollectionEnabled: true}},
+	}
+	client := api.NewClient("test-key", func(string, string) {})
+	client.SetBaseURL(server.URL)
+	defer client.Close()
+	writer := database.NewDataWriter(settings, func(string, string) {})
+	defer writer.Close()
+
+	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
+	report := manager.RunEOD(context.Background(), date)
+	if report.LastError == "" {
+		t.Fatal("missing archive date reported no error")
+	}
+	if !strings.Contains(report.LastError, "archive date unknown") {
+		t.Fatalf("last error = %q, want an archive-date-unknown error", report.LastError)
+	}
+	if _, ok := manager.state(settings).record("2026-11-17", "SPX"); ok {
+		t.Fatal("ledger settled a day with no known archive date")
+	}
 }
 
 // The ledger lives next to the day folders and survives a restart.

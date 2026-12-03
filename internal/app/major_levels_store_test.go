@@ -97,12 +97,14 @@ func TestStoreMajorLevelsFillsAndThenRefillsABlankedBlock(t *testing.T) {
 		t.Fatalf("second store filled %d, want 0", again.Filled)
 	}
 
-	// Blank a block, the way a recovery pass or a repair would leave rows.
+	// Blank a block the way a recovery pass or a repair would leave rows: the
+	// columns set to NULL. Under MGT-025 a stored 0 is a real level, so NULL is
+	// the only "unknown" the fill will replace.
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE ticker_data SET major_call_gamma = 0, major_put_gamma = 0 WHERE timestamp >= ? AND timestamp <= ?`, ts[10], ts[59]); err != nil {
+	if _, err := db.Exec(`UPDATE ticker_data SET major_call_gamma = NULL, major_put_gamma = NULL WHERE timestamp >= ? AND timestamp <= ?`, ts[10], ts[59]); err != nil {
 		db.Close()
 		t.Fatalf("blank: %v", err)
 	}

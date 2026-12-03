@@ -30,6 +30,13 @@ func NewQuerySystem(settings *config.Settings, client *Client) *QuerySystem {
 	}
 }
 
+// Settings returns the current settings used for endpoint planning.
+func (qs *QuerySystem) Settings() *config.Settings {
+	qs.mu.RLock()
+	defer qs.mu.RUnlock()
+	return qs.settings
+}
+
 // SetSettings updates the settings used for endpoint planning.
 func (qs *QuerySystem) SetSettings(settings *config.Settings) {
 	qs.mu.Lock()

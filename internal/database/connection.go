@@ -4,11 +4,43 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // Pure Go SQLite driver - full memory visibility
 )
+
+// ImmutableDSN builds a read-only SQLite URI that opens path without taking a
+// write lock and without creating anything. immutable=1 makes SQLite skip the
+// lock files entirely, so it is safe on a read-only volume or an archive that
+// must never be written. A Windows drive-letter path and a forward-slash path
+// both become the file:/// form the driver accepts.
+func ImmutableDSN(path string) string {
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		// C:/dir/x.db -> /C:/dir/x.db so the URI authority is not "C:".
+		p = "/" + p
+	}
+	// Escape characters that would end the path inside a URI.
+	p = strings.ReplaceAll(p, " ", "%20")
+	p = strings.ReplaceAll(p, "?", "%3F")
+	p = strings.ReplaceAll(p, "#", "%23")
+	return "file://" + p + "?immutable=1"
+}
+
+// NewDBConnection opens path as a strictly read-only, immutable database. Any
+// write returns "attempt to write a readonly database". Callers close the *sql.DB.
+// This is the connection every read-only tool and audit uses.
+func NewDBConnection(path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", ImmutableDSN(path))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
 
 // ConnectionPool manages database connections with idle timeout
 type ConnectionPool struct {

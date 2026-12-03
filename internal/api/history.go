@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -81,8 +82,13 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 // ReadEODArchive downloads the latest archive for one ticker and hands every
 // sample to visit as it is decoded, so a large day never has to sit in memory
 // as decoded maps. The archive date comes from Content-Disposition.
+//
+// expect is the session the caller wants ("2006-01-02"), or "" to accept
+// whatever the server serves. When the served archive is for an older session
+// (not published yet) the body is not read: an *ArchiveNotPublishedError is
+// returned so the caller can retry later without downloading it.
 // GET /hist/eod/{ticker}
-func (c *Client) ReadEODArchive(ctx context.Context, ticker string, visit func(endpoint string, sample HistorySample) error) (string, error) {
+func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visit func(endpoint string, sample HistorySample) error) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -110,19 +116,34 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker string, visit func(e
 	}
 	archiveDate := archiveDateFromDisposition(resp.Header.Get("Content-Disposition"))
 
-	const maxArchiveBytes = 512 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxArchiveBytes+1))
-	if err != nil {
-		return archiveDate, fmt.Errorf("archive read failed: %w", err)
-	}
-	if len(raw) > maxArchiveBytes {
-		return archiveDate, fmt.Errorf("archive is larger than %d MB", maxArchiveBytes>>20)
+	// Abort before reading the body when the archive is for an earlier session.
+	// The archive route serves only the latest completed session, so a date
+	// header older than the requested one means this session is not published.
+	if expect != "" && archiveDate != "" && archiveDate < expect {
+		return archiveDate, &ArchiveNotPublishedError{Requested: expect, Served: archiveDate}
 	}
 
-	reader, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	// Stream the body to a temp file rather than buffering it in RAM. A
+	// session archive can be hundreds of MB, and two recovery workers run at
+	// once; the file also lets zip.NewReader seek without a full copy. The cap
+	// still bounds it.
+	const maxArchiveBytes = 512 << 20
+	spooled, size, err := spoolToTempFile(resp.Body, maxArchiveBytes)
+	if err != nil {
+		return archiveDate, err
+	}
+	defer func() {
+		spooled.Close()
+		os.Remove(spooled.Name())
+	}()
+
+	reader, err := zip.NewReader(spooled, size)
 	if err != nil {
 		// Some deployments answer the route with a single JSON stream.
-		err = parseHistoryStream(bytes.NewReader(raw), func(sample HistorySample) error {
+		if _, seekErr := spooled.Seek(0, io.SeekStart); seekErr != nil {
+			return archiveDate, fmt.Errorf("archive rewind failed: %w", seekErr)
+		}
+		err = parseHistoryStream(spooled, func(sample HistorySample) error {
 			return visit("", sample)
 		})
 		if err != nil {
@@ -174,6 +195,34 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker string, visit func(e
 		}
 	}
 	return archiveDate, nil
+}
+
+// spoolToTempFile copies body into a temp file, up to max bytes, and returns
+// the open file positioned at its start with its size. The caller owns the
+// file and must close and remove it. Reading to disk instead of RAM keeps a
+// 300 MB archive from costing 300 MB of heap per recovery worker.
+func spoolToTempFile(body io.Reader, max int64) (*os.File, int64, error) {
+	f, err := os.CreateTemp("", "eod-archive-*.zip")
+	if err != nil {
+		return nil, 0, fmt.Errorf("archive temp file: %w", err)
+	}
+	written, err := io.Copy(f, io.LimitReader(body, max+1))
+	if err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, fmt.Errorf("archive read failed: %w", err)
+	}
+	if written > max {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, fmt.Errorf("archive is larger than %d MB", max>>20)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, 0, fmt.Errorf("archive rewind failed: %w", err)
+	}
+	return f, written, nil
 }
 
 func historyStatusError(resp *http.Response, what string) error {

@@ -32,6 +32,25 @@ const (
 	APIBaseURL = "https://api.gexbot.com/v2"
 )
 
+// Archive Recovery Limits
+const (
+	// DefaultEODMaxLadderMB caps how much ladder data one recovered ticker-day
+	// may add. A configured 0 or negative value means "use this default", not
+	// "unlimited": unbounded full-ladder recovery is what grew the archive by
+	// gigabytes per session. Unlimited is opt-in with a positive override.
+	DefaultEODMaxLadderMB = 200
+
+	// DefaultMinFreeGB is the free-space floor. Below it the archive pass does
+	// not start, so a full disk stops collection instead of filling up. A
+	// configured 0 or negative value uses this default.
+	DefaultMinFreeGB = 20
+
+	// DefaultAssumedLimitPerMin is the request ceiling the scheduler assumes
+	// when the API sends no X-RateLimit-Limit header. Without it a poll can run
+	// all endpoints once a second, unbounded. A configured 0 uses this default.
+	DefaultAssumedLimitPerMin = 600
+)
+
 // Config Directory and Environment Variables
 const (
 	// ConfigDirName is the name of the config directory in user's home/config directory

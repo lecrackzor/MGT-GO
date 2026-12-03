@@ -143,7 +143,7 @@ func TestFlushKeepsZeroAndDoesNotWipeOtherColumns(t *testing.T) {
 
 	dl := NewDataLoader(settings, func(string, string) {})
 	t.Cleanup(func() { _ = dl.Close() })
-	loaded, err := dl.LoadChartData(ticker, date, 100, nil)
+	loaded, _, err := dl.LoadChartData(ticker, date, 100, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestProfileEndpointsMergeOnSameTimestamp(t *testing.T) {
 		t.Fatalf("spot = %v", snap.Spot)
 	}
 
-	chart, err := dl.LoadChartData(ticker, date, 100, nil)
+	chart, _, err := dl.LoadChartData(ticker, date, 100, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestLoadChartDataKeepsNewestRows(t *testing.T) {
 
 	dl := NewDataLoader(settings, func(string, string) {})
 	t.Cleanup(func() { _ = dl.Close() })
-	loaded, err := dl.LoadChartData("SPX", date, 3, nil)
+	loaded, _, err := dl.LoadChartData("SPX", date, 3, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,6 +381,91 @@ func TestLoadChartDataKeepsNewestRows(t *testing.T) {
 	}
 	if loaded["spot"][0] != 3 || loaded["spot"][2] != 5 {
 		t.Fatalf("spots = %v", loaded["spot"])
+	}
+}
+
+// MGT-001: a day folder that holds another session's bars must not draw them
+// under this date. One in-session row and one 16 h later: the chart gets the
+// first and reports the other as out of session.
+func TestLoadChartDataExcludesOutOfSessionRows(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	when := time.Date(2026, 10, 16, 10, 0, 0, 0, et)
+	date := time.Date(when.Year(), when.Month(), when.Day(), 0, 0, 0, 0, et)
+	inSession := float64(when.Unix())
+	outOfSession := float64(when.Add(16 * time.Hour).Unix())
+
+	dw.mu.Lock()
+	dw.pendingWrites["SPX"] = []*PendingWrite{
+		{Ticker: "SPX", Timestamp: inSession, Scalars: map[string]interface{}{"spot": 5000.0}, Date: date},
+		{Ticker: "SPX", Timestamp: outOfSession, Scalars: map[string]interface{}{"spot": 5010.0}, Date: date},
+	}
+	dw.mu.Unlock()
+	if err := dw.FlushTicker("SPX"); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+	loaded, excluded, err := dl.LoadChartData("SPX", date, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded["timestamp"]; len(got) != 1 || got[0] != inSession {
+		t.Fatalf("timestamps = %v, want only the in-session row", got)
+	}
+	if got := loaded["spot"]; len(got) != 1 || got[0] != 5000 {
+		t.Fatalf("spots = %v, want only the in-session spot", got)
+	}
+	if excluded != 1 {
+		t.Fatalf("out_of_session = %d, want 1", excluded)
+	}
+}
+
+// MGT-002: a NULL on the newest row must not be filled from an older row.
+// Pairing 5000 with the newest timestamp would show a stale price as current.
+func TestLoadTickerDataDoesNotSubstituteStaleValue(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	when := time.Date(2026, 10, 16, 10, 0, 0, 0, et)
+	date := time.Date(when.Year(), when.Month(), when.Day(), 0, 0, 0, 0, et)
+	early := float64(when.Unix())
+	latest := early + 60
+
+	dw.mu.Lock()
+	dw.pendingWrites["SPX"] = []*PendingWrite{
+		{Ticker: "SPX", Timestamp: early, Scalars: map[string]interface{}{"spot": 5000.0}, Date: date},
+		// The newest row carries zero_gamma only, so its spot stays NULL.
+		{Ticker: "SPX", Timestamp: latest, Scalars: map[string]interface{}{"zero_gamma": 12.0}, Date: date},
+	}
+	dw.mu.Unlock()
+	if err := dw.FlushTicker("SPX"); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+	latestData, err := dl.LoadTickerData("SPX", date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(latestData["spot"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("5000")) {
+		t.Fatalf("spot was filled from an older row: %s", encoded)
+	}
+	if string(encoded) != "[null]" {
+		t.Fatalf("spot = %s, want [null]", encoded)
 	}
 }
 
@@ -456,7 +541,7 @@ func TestLoadStoredSession(t *testing.T) {
 	t.Cleanup(func() { _ = dl.Close() })
 
 	when := time.Date(2026, 10, 16, 0, 0, 0, 0, utils.GetMarketTimezone())
-	loaded, err := dl.LoadChartData("SPY", when, 30000, nil)
+	loaded, _, err := dl.LoadChartData("SPY", when, 30000, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

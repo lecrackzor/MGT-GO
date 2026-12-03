@@ -532,7 +532,7 @@ func TestReadExistingDayIsStable(t *testing.T) {
 		t.Cleanup(func() { _ = dl.Close() })
 		date := time.Date(day.date.Year(), day.date.Month(), day.date.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
 
-		chart, err := dl.LoadChartData("SPY", date, 5000, nil)
+		chart, _, err := dl.LoadChartData("SPY", date, 5000, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

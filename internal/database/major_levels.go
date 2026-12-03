@@ -76,21 +76,22 @@ func (dw *DataWriter) updateMajorLevelChunk(db *sql.DB, levels []MajorLevel) (in
 	}
 	defer tx.Rollback()
 
-	// A stored value wins. Only a null or zero column is filled, which keeps
-	// the pass idempotent and never overwrites a level that was already known.
+	// A stored value wins. Only a NULL column is filled: a stored 0 is a real
+	// level (no long or short gamma at that bar), not "unknown", so refilling
+	// it would rewrite an answer the feed already gave. This keeps the pass
+	// idempotent and lets an all-zero day settle as complete.
 	stmt, err := tx.Prepare(`
 		UPDATE ticker_data
 		   SET major_call_gamma = CASE
-		         WHEN major_call_gamma IS NULL OR major_call_gamma = 0 THEN ?
+		         WHEN major_call_gamma IS NULL THEN ?
 		         ELSE major_call_gamma
 		       END,
 		       major_put_gamma = CASE
-		         WHEN major_put_gamma IS NULL OR major_put_gamma = 0 THEN ?
+		         WHEN major_put_gamma IS NULL THEN ?
 		         ELSE major_put_gamma
 		       END
 		 WHERE timestamp = ?
-		   AND ((major_call_gamma IS NULL OR major_call_gamma = 0)
-		     OR (major_put_gamma IS NULL OR major_put_gamma = 0))`)
+		   AND (major_call_gamma IS NULL OR major_put_gamma IS NULL)`)
 	if err != nil {
 		return 0, fmt.Errorf("failed to prepare major level update: %w", err)
 	}
