@@ -8,9 +8,12 @@ tasks:
 
   windows:build:
     desc: Build for Windows (with embedded icon and version info)
+    vars:
+      VERSION:
+        sh: git describe --tags --dirty
     cmds:
       - go-winres make
-      - go build -ldflags="-H=windowsgui" -o bin/market-terminal.exe .
+      - go build -ldflags="-H=windowsgui -X market-terminal/internal/app.Version={{.VERSION}}" -o bin/market-terminal.exe .
 
   dev:
     desc: Run the application in development mode (fast iteration)
