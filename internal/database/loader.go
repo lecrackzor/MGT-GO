@@ -949,8 +949,15 @@ func (dl *DataLoader) profileWithPriors(db profileQuery, endpoint string, rowTS 
 			if target <= 0 {
 				break
 			}
-			prev, _, _, err := profileAt(db, endpoint, &target)
+			prev, prevTS, _, err := profileAt(db, endpoint, &target)
 			if err != nil || prev == nil {
+				break
+			}
+			// MGT-017: only use a prior row that is close to the target. After a
+			// gap, the nearest row at or before target can be far earlier; drawing
+			// it as "5 minutes ago" would be an hour-old dot under a 5-minute
+			// label. Accept within offset/2, otherwise stop adding priors.
+			if target-prevTS > float64(offset)/2 {
 				break
 			}
 			values, ok := ladderValues(prev, shape.key, shape.valueIndex)
