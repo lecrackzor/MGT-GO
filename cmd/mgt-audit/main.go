@@ -60,6 +60,8 @@ type FileReport struct {
 	ZeroGammaCount  int64            `json:"zero_gamma_count"`
 	MajorZeroCount  int64            `json:"major_zero_count,omitempty"`
 	MaxGapMs        int64            `json:"max_gap_ms"`
+	HeadGapMs       int64            `json:"head_gap_ms"`
+	TailGapMs       int64            `json:"tail_gap_ms"`
 	OutOfSession    int64            `json:"out_of_session"`
 	Duplicates      int64            `json:"duplicates"`
 	NonMonotonic    int64            `json:"non_monotonic"`
@@ -403,10 +405,21 @@ func buildSummary(days []DayReport) Summary {
 				f.Duplicates > 0 || f.KeyframeMissing > 0 || f.AllValuesNull > 0 {
 				dayWarn = true
 			}
+			// A keyframe miss lives only in a profiles file, but it is the
+			// ticker's, so accumulate it before the chart-only skip. It used to
+			// be skipped with everything else under f.Kind != "chart", leaving
+			// the summary count permanently 0 (A1).
+			if f.KeyframeMissing > 0 {
+				a := byTicker[f.Ticker]
+				if a == nil {
+					a = &acc{}
+					byTicker[f.Ticker] = a
+				}
+				a.keyframeMissing += f.KeyframeMissing
+			}
 			// Only chart files are the per-ticker session data. A profiles file
 			// shares the ticker name but holds ladders, so counting it here would
-			// double the ticker's file total. Its keyframe misses still surface
-			// through the day warning above.
+			// double the ticker's file total.
 			if f.Kind != "chart" {
 				continue
 			}
@@ -756,10 +769,12 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	}
 
 	// Rows where every value column but the timestamp is NULL: a hole that
-	// looks like data on a chart.
+	// looks like data on a chart. src is provenance, not a value (MGT-018 runs
+	// after the columns existed), so a hole row written by the new ingest — its
+	// scalars all dropped, only src=0 — must still count as all-null (A2).
 	valueCols := make([]string, 0, len(cols))
 	for name := range cols {
-		if name == "timestamp" {
+		if name == "timestamp" || name == "src" {
 			continue
 		}
 		valueCols = append(valueCols, name)
@@ -786,7 +801,7 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	loc := utils.GetMarketTimezone()
 	var prev float64
 	havePrev := false
-	var lastInSession float64
+	var firstInSession, lastInSession float64
 	haveInSession := false
 	// The folder name is the session date the app wrote into. A row belongs to
 	// this session when GetMarketDateForDate(rowET) equals that name; a 07:59
@@ -816,6 +831,8 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 				if gap := int64((ts - lastInSession) * 1000); gap > rep.MaxGapMs {
 					rep.MaxGapMs = gap
 				}
+			} else {
+				firstInSession = ts
 			}
 			lastInSession, haveInSession = ts, true
 		}
@@ -823,6 +840,17 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	if err := rows.Err(); err != nil {
 		rep.Error = err.Error()
 		return rep
+	}
+	// A gap at the head or tail of the session is invisible to the
+	// between-rows maximum (A3). A ticker that stopped at 11:00 with no close
+	// bar reports a large tail gap here, not just its largest internal gap.
+	if haveInSession {
+		if head := int64((firstInSession - openAt) * 1000); head > 0 {
+			rep.HeadGapMs = head
+		}
+		if tail := int64((closeAt - lastInSession) * 1000); tail > 0 {
+			rep.TailGapMs = tail
+		}
 	}
 	// Any row filed under a different market date is another session's bar.
 	for _, n := range foreign {
