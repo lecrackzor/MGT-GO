@@ -15,6 +15,10 @@ import (
 // and after this many deltas. Reads walk back only as far as that full ladder.
 const profileKeyframeEvery = 40
 
+// maxScanRows bounds how far back profileAtLive widens hunting for a keyframe.
+// It is a var so a test can lower it instead of seeding 20k rows.
+var maxScanRows = 20000
+
 // profileFormatVersion 2 keeps only the values the chart draws in each ladder
 // row. Lookbacks (classic priors, greek prior values) are rebuilt from stored
 // history on read, and the constant fields the API always sends empty are
@@ -270,15 +274,24 @@ func profileAtLive(db profileQuery, endpoint string, at *float64) ([]byte, float
 	// longer run of deltas (its flushes were dropped by lock contention), so the
 	// window widens until a full ladder is found. The common case reads only the
 	// short window; the widen path is rare.
-	const maxScanRows = 20000
 	limit := profileKeyframeEvery + 2
 	for {
 		body, ts, chain, found, err := profileAtLiveWindow(db, endpoint, at, limit)
 		if err != nil {
 			return nil, 0, 0, err
 		}
-		if found || limit >= maxScanRows {
+		if found {
 			return body, ts, chain, nil
+		}
+		if limit >= maxScanRows {
+			// MGT-020: rows exist but none in this window is a full ladder, so the
+			// chain cannot be rebuilt. An error naming the endpoint beats a layer
+			// that silently disappears (Opus §2.3-N).
+			where := "the newest row"
+			if at != nil {
+				where = fmt.Sprintf("%v", *at)
+			}
+			return nil, 0, 0, fmt.Errorf("profile %s: no keyframe within %d rows before %s", endpoint, maxScanRows, where)
 		}
 		limit *= 4
 		if limit > maxScanRows {
