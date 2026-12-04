@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,28 +13,48 @@ import (
 	_ "modernc.org/sqlite" // Pure Go SQLite driver - full memory visibility
 )
 
-// ImmutableDSN builds a read-only SQLite URI that opens path without taking a
-// write lock and without creating anything. immutable=1 makes SQLite skip the
-// lock files entirely, so it is safe on a read-only volume or an archive that
-// must never be written. A Windows drive-letter path and a forward-slash path
-// both become the file:/// form the driver accepts.
+// ImmutableDSN builds a strictly read-only SQLite URI that never writes and
+// never creates anything.
+//
+// Two options matter here:
+//   - mode=ro refuses to create a file. Without it a missing path becomes a
+//     0-byte database, which turns a typo or a race into silent data loss (A4).
+//   - immutable=1 skips the lock files and takes no write lock, so the file is
+//     safe to open on a read-only volume and every write is refused.
+//
+// A live WAL is not readable through this DSN: immutable=1 ignores the -wal
+// file, so an uncheckpointed session reads short by the rows still in WAL (A4).
+// That is documented, not fixed: reading the WAL would require taking a lock on
+// a file the audit must never touch. A caller that needs the full live file
+// opens it through the write path, which checkpoints.
+//
+// The path is percent-encoded (% first, so a literal %41 in a filename is not
+// decoded into 'A') (A5). A Windows drive-letter path becomes file:///C:/... so
+// "C:" is not read as a URI authority.
 func ImmutableDSN(path string) string {
 	p := filepath.ToSlash(path)
 	if !strings.HasPrefix(p, "/") {
 		// C:/dir/x.db -> /C:/dir/x.db so the URI authority is not "C:".
 		p = "/" + p
 	}
-	// Escape characters that would end the path inside a URI.
+	// Escape characters that would end or change the path inside a URI. % must
+	// be escaped first: doing it after the others would double-encode them.
+	p = strings.ReplaceAll(p, "%", "%25")
 	p = strings.ReplaceAll(p, " ", "%20")
 	p = strings.ReplaceAll(p, "?", "%3F")
 	p = strings.ReplaceAll(p, "#", "%23")
-	return "file://" + p + "?immutable=1"
+	return "file://" + p + "?mode=ro&immutable=1"
 }
 
 // NewDBConnection opens path as a strictly read-only, immutable database. Any
-// write returns "attempt to write a readonly database". Callers close the *sql.DB.
+// write returns "attempt to write a readonly database". A missing path is an
+// error and is never created (A4): the existence check plus mode=ro in the DSN
+// means a typo or a race leaves no empty .db behind. Callers close the *sql.DB.
 // This is the connection every read-only tool and audit uses.
 func NewDBConnection(path string) (*sql.DB, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("open read-only %s: %w", path, err)
+	}
 	db, err := sql.Open("sqlite", ImmutableDSN(path))
 	if err != nil {
 		return nil, err
