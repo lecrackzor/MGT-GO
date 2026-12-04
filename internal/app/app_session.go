@@ -9,6 +9,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"market-terminal/internal/config"
+	"market-terminal/internal/coordinator"
 	"market-terminal/internal/database"
 	"market-terminal/internal/platform"
 	"market-terminal/internal/utils"
@@ -147,6 +148,54 @@ func (a *App) WriterHealth() interface{} {
 		return nil
 	}
 	return a.dataWriter.WriterHealthSnapshot()
+}
+
+// HealthStatus is everything the header needs to say whether the feed is
+// trustworthy right now: the server clock (so a chart window ages the feed
+// against the backend, not its own clock), whether the session is open, the
+// per-ticker write health of D1/MGT-019, and the ingest-gate counters of
+// MGT-003. It is the one payload both windows poll.
+type HealthStatus struct {
+	Now        float64                 `json:"now"`
+	MarketOpen bool                    `json:"market_open"`
+	Writer     database.WriterHealth   `json:"writer"`
+	Ingest     coordinator.IngestStats `json:"ingest"`
+}
+
+// HealthStatus serves the feed/write health the header renders. The counters
+// already exist; this binding is what puts them on screen instead of leaving
+// them in the log.
+func (a *App) HealthStatus() HealthStatus {
+	h := HealthStatus{
+		Now:        float64(time.Now().Unix()),
+		MarketOpen: utils.IsMarketOpen(),
+		Writer: database.WriterHealth{
+			LastCommitted: map[string]float64{},
+			WriteErrors:   map[string]int64{},
+		},
+		Ingest: newIngestSnapshot(),
+	}
+	if a.dataWriter != nil {
+		h.Writer = a.dataWriter.WriterHealthSnapshot()
+	}
+	if a.coordinator != nil {
+		h.Ingest = a.coordinator.IngestSnapshot()
+	}
+	return h
+}
+
+// newIngestSnapshot allocates the counter maps so an app without a coordinator
+// still answers with empty objects instead of JSON null.
+func newIngestSnapshot() coordinator.IngestStats {
+	empty := func() map[string]int64 { return map[string]int64{} }
+	return coordinator.IngestStats{
+		Accepted:             empty(),
+		RejectedStale:        empty(),
+		RejectedOutOfSession: empty(),
+		RejectedNoTimestamp:  empty(),
+		PlaceholderZero:      empty(),
+		OwnerMissing:         empty(),
+	}
 }
 
 // logIngestStats writes one [INGEST] line when any reject or placeholder count

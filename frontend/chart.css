@@ -76,6 +76,32 @@
             cursor: default;
         }
 
+        #chart-header .feed-chip {
+            font-size: 11px;
+            line-height: 1.1;
+            padding: 3px 9px;
+            border-radius: 5px;
+            white-space: nowrap;
+            border: 1px solid #3a3a3a;
+            background: #232323;
+            color: #8b8b8b;
+        }
+
+        #chart-header .feed-chip.ok {
+            color: #7cd690;
+            border-color: #2e5a38;
+        }
+
+        #chart-header .feed-chip.warn {
+            color: #ffd67c;
+            border-color: #6b5320;
+        }
+
+        #chart-header .feed-chip.err {
+            color: #f48a8a;
+            border-color: #6b2e2e;
+        }
+
         #chart-header .spot {
             font-size: 14px;
             font-weight: 600;
@@ -84,6 +110,11 @@
             align-items: baseline;
             gap: 6px;
             color: #e0e0e0;
+        }
+
+        /* A stalled feed greys the spot readout so a frozen price is not read as live. */
+        #chart-header .spot.stale {
+            opacity: 0.45;
         }
 
         #chart-header .spot.up .spot-price,

@@ -170,6 +170,13 @@ func main() {
 			return
 		}
 
+		if r.URL.Path == "/api/health" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(appInstance.HealthStatus())
+			return
+		}
+
 		if r.URL.Path == "/api/backfill-status" {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")

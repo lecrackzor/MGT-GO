@@ -1,4 +1,5 @@
 import { logToBackend, setChartDebug } from '../shared/logging.js';
+import { describeHealth } from '../shared/health.js';
 import { getDefaultChartColors, datasetLabelsFromMetadata, priceScaleTag, isChartColorOffValue } from '../shared/series.js';
 import { splitSegmentsToLwArrays, SegmentPrimitive, segmentPairsToLineDataWithGaps, HorizontalSegmentsPaneView } from './series.js';
 import { optimizeDataPoints, getMarketDate, getMarketHoursLocal, filterToMarketHours } from './data.js';
@@ -1908,6 +1909,29 @@ function captureWindow() {
                 } catch (e) {}
             }
 
+            // M2: show a stalled feed or a failing writer in the header, and grey
+            // the spot readout while the feed is stalled so a frozen price is not
+            // read as live. Aged against the server clock, not this window's.
+            async function pollFeedHealth() {
+                let payload = null;
+                try {
+                    const res = await fetch('/api/health', { cache: 'no-store' });
+                    if (res.ok) payload = await res.json();
+                } catch (e) {}
+                const d = describeHealth(payload);
+                const chip = document.getElementById('feed-health-chip');
+                if (chip) {
+                    chip.className = 'feed-chip' + (d.level ? ' ' + d.level : '');
+                    chip.textContent = d.text;
+                    chip.title = d.title;
+                }
+                const wrap = document.getElementById('spot-readout');
+                if (wrap) {
+                    wrap.classList.toggle('stale', !!d.stalled);
+                    wrap.title = d.stalled ? d.title : '';
+                }
+            }
+
             function setupHeaderReadouts() {
                 getMarketHoursLocal().then((mh) => {
                     marketHoursLocal = mh;
@@ -1916,6 +1940,8 @@ function captureWindow() {
                 }).catch(() => {});
                 pollRequestCount();
                 setInterval(pollRequestCount, 5000);
+                pollFeedHealth();
+                setInterval(pollFeedHealth, 5000);
                 const pinBtn = document.getElementById('pin-btn');
                 if (pinBtn) {
                     pinBtn.addEventListener('click', async () => {
