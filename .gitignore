@@ -42,6 +42,10 @@ Thumbs.db
 *.db-shm
 *.db-wal
 
+# Golden-day regression fixtures (MGT-024) are deliberately committed: small,
+# read-only extracts used by internal/database tests.
+!internal/database/testdata/*.db
+
 # Ticker data directories (live data and legacy day folders, never commit)
 Tickers/
 Tickers*/
