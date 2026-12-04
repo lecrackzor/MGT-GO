@@ -94,11 +94,20 @@ func TestEODPassIsIdempotent(t *testing.T) {
 	}
 	defer fillDB.Close()
 	var ladders int
-	if err := fillDB.QueryRow(`SELECT count(*) FROM endpoint_profile_fill WHERE endpoint = 'classic_zero'`).Scan(&ladders); err != nil {
+	if err := fillDB.QueryRow(`SELECT count(*) FROM endpoint_profile_fill2 WHERE endpoint = 'classic_zero'`).Scan(&ladders); err != nil {
 		t.Fatal(err)
 	}
 	if ladders != 10 {
 		t.Fatalf("filled ladders = %d", ladders)
+	}
+	// M1: the v1.3.0-compatible table holds full ladders only, and at least the
+	// chain's keyframe is mirrored there.
+	var legacy int
+	if err := fillDB.QueryRow(`SELECT count(*) FROM endpoint_profile_fill WHERE endpoint = 'classic_zero'`).Scan(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy < 1 || legacy >= 10 {
+		t.Fatalf("legacy mirror rows = %d, want 1..9 full ladders", legacy)
 	}
 	var live int
 	if err := fillDB.QueryRow(`SELECT count(*) FROM endpoint_profile`).Scan(&live); err != nil && !strings.Contains(err.Error(), "no such table") {

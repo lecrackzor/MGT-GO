@@ -55,11 +55,43 @@ func TestWriteFillLaddersIsAtomicAndIdempotent(t *testing.T) {
 	}
 	defer db.Close()
 	var rows int
-	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill`).Scan(&rows); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill2`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != n {
 		t.Fatalf("stored rows = %d, want %d", rows, n)
+	}
+
+	// M1: the v1.3.0-readable table receives full ladders only, so a rollback
+	// cannot serve a delta as a complete profile. It is intentionally sparser.
+	legacyRows, err := db.Query(`SELECT payload FROM endpoint_profile_fill`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCount := 0
+	for legacyRows.Next() {
+		var payload []byte
+		if err := legacyRows.Scan(&payload); err != nil {
+			legacyRows.Close()
+			t.Fatal(err)
+		}
+		raw, err := gunzipBytes(payload)
+		if err != nil {
+			legacyRows.Close()
+			t.Fatal(err)
+		}
+		if isProfileDelta(raw) {
+			legacyRows.Close()
+			t.Fatalf("delta row mirrored into endpoint_profile_fill: %s", raw)
+		}
+		legacyCount++
+	}
+	legacyRows.Close()
+	if legacyCount == 0 {
+		t.Fatal("no full ladder mirrored into endpoint_profile_fill; a rollback would read nothing")
+	}
+	if legacyCount >= n {
+		t.Fatalf("legacy mirror stored %d rows, want fewer than %d (full ladders only)", legacyCount, n)
 	}
 
 	// A retry with the same fills must add nothing.
@@ -70,7 +102,7 @@ func TestWriteFillLaddersIsAtomicAndIdempotent(t *testing.T) {
 	if again.Written != 0 {
 		t.Fatalf("retry wrote %d rows, want 0", again.Written)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill`).Scan(&rows); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill2`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != n {
