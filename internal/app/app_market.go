@@ -83,6 +83,28 @@ func dirSize(dir string) int64 {
 	return total
 }
 
+// dayFolderHasData reports whether dir holds at least one non-empty *.db file.
+// A *.db pair with -shm/-wal siblings but no real row data is still a *.db of
+// size 0 and is skipped.
+func dayFolderHasData(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if !strings.HasSuffix(entry.Name(), ".db") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // GetAvailableDates returns a list of available dates (newest first) from data directories
 // Scans for directories matching "Tickers MM.DD.YYYY" pattern
 // Returns dates in "YYYY-MM-DD" format, sorted newest first
@@ -131,23 +153,13 @@ func (a *App) GetAvailableDates() []string {
 		if date.Weekday() == time.Saturday || date.Weekday() == time.Sunday {
 			continue
 		}
-		dirPath := filepath.Join(currentDir, name)
-		files, err := os.ReadDir(dirPath)
-		if err != nil {
+
+		// MGT-023: only offer a day that actually holds data. An empty folder, or
+		// one with only orphan -shm/-wal files, would open a blank chart.
+		if !dayFolderHasData(filepath.Join(currentDir, name)) {
 			continue
 		}
-
-		hasData := false
-		for _, file := range files {
-			if !file.IsDir() && strings.HasSuffix(file.Name(), ".db") {
-				hasData = true
-				break
-			}
-		}
-
-		if hasData {
-			availableDates = append(availableDates, date)
-		}
+		availableDates = append(availableDates, date)
 	}
 
 	// Sort newest first
