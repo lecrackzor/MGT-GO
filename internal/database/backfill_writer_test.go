@@ -40,6 +40,12 @@ func TestBackfillDropsPlaceholderZero(t *testing.T) {
 			Timestamp: base + 60,
 			Scalars:   map[string]interface{}{"spot": 7401.0, "major_pos_vol": 1234.0},
 		},
+		{
+			// D6: a recovered spot of 0 is the pre-open placeholder, dropped so
+			// the column stays NULL. The later real spot keeps the column alive.
+			Timestamp: base + 120,
+			Scalars:   map[string]interface{}{"spot": 0.0},
+		},
 	}
 	if _, err := dw.WriteBackfillScalars("SPX", date, rows, RowSourceIntraday); err != nil {
 		t.Fatal(err)
@@ -76,5 +82,22 @@ func TestBackfillDropsPlaceholderZero(t *testing.T) {
 	}
 	if zeroGamma != 345.5 {
 		t.Fatalf("zero_gamma = %v, want 345.5", zeroGamma)
+	}
+
+	// D6: the recovered spot of 0 at base+120 must be stored NULL, not 0.
+	var spotZero sql.NullFloat64
+	if err := db.QueryRow(`SELECT spot FROM ticker_data WHERE timestamp = ?`, base+120).Scan(&spotZero); err != nil {
+		t.Fatalf("read spot at base+120: %v", err)
+	}
+	if spotZero.Valid {
+		t.Fatalf("recovered spot = %v, want NULL (a non-positive spot is a placeholder)", spotZero.Float64)
+	}
+	// The real recovered spot survives.
+	var spotReal float64
+	if err := db.QueryRow(`SELECT spot FROM ticker_data WHERE timestamp = ?`, base+60).Scan(&spotReal); err != nil {
+		t.Fatalf("read spot at base+60: %v", err)
+	}
+	if spotReal != 7401 {
+		t.Fatalf("recovered spot = %v, want 7401", spotReal)
 	}
 }

@@ -89,3 +89,69 @@ func TestLevelValueKeepsNonLevelZero(t *testing.T) {
 		t.Fatalf("real level = %v, want 5912", got)
 	}
 }
+
+// D6: spot is a price. A stored spot <= 0 is the pre-open placeholder and the
+// chart gate masks it to NaN; a positive spot passes through. levelValue itself
+// keeps its contract (spot is not a LevelField), so the two gates differ on
+// purpose and this pins the difference.
+func TestChartValueMasksNonPositiveSpot(t *testing.T) {
+	if !math.IsNaN(chartValue("spot", 0)) {
+		t.Fatal("spot 0 not masked to NaN")
+	}
+	if !math.IsNaN(chartValue("spot", -1)) {
+		t.Fatal("negative spot not masked to NaN")
+	}
+	if got := chartValue("spot", 7400); got != 7400 {
+		t.Fatalf("real spot = %v, want 7400", got)
+	}
+	// levelValue, the narrower gate, still keeps spot's 0: it is not a level.
+	if got := levelValue("spot", 0); got != 0 {
+		t.Fatalf("levelValue(spot,0) = %v, want 0 (spot is not a level field)", got)
+	}
+}
+
+// D6 acceptance: a row already stored with spot=0 (an old file, or a recovered
+// row from before this fix) loads as NaN in the chart data and as nil in the
+// main window, never as a price of 0.
+func TestLoadMasksStoredSpotZero(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers"), CollectAllEndpoints: true}
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 1, 14, 0, 0, 0, 0, et) // last corpus day with a spot=0 row
+	base := float64(time.Date(2026, 1, 14, 10, 0, 0, 0, et).Unix())
+
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+	// Bypass the ingest split to imitate a row already on disk with spot=0.
+	dw.mu.Lock()
+	dw.pendingWrites["SPX"] = []*PendingWrite{{
+		Ticker: "SPX", Timestamp: base, Scalars: map[string]interface{}{"spot": 0.0}, Date: date,
+	}}
+	dw.mu.Unlock()
+	if err := dw.FlushTicker("SPX"); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+
+	chart, _, err := dl.LoadChartData("SPX", date, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spot := chart["spot"]
+	if len(spot) != 1 || !math.IsNaN(spot[0]) {
+		t.Fatalf("chart spot = %v, want a single NaN (masked)", spot)
+	}
+	if encoded, err := spot.MarshalJSON(); err != nil || string(encoded) != "[null]" {
+		t.Fatalf("encoded chart spot = %s err=%v, want [null]", encoded, err)
+	}
+
+	latest, err := dl.LoadTickerData("SPX", date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vals, ok := latest["spot"].([]interface{}); ok && len(vals) == 1 && vals[0] != nil {
+		t.Fatalf("main window spot = %#v, want nil", vals[0])
+	}
+}

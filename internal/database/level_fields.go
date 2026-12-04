@@ -31,6 +31,20 @@ func IsLevelField(field string) bool {
 	return LevelFields[field]
 }
 
+// SpotField is the price column. It is not a LevelField: a spot of 0 is a
+// placeholder the vendor sends before the first print (the corpus has 400 such
+// rows, all ≤ 2026-01-14), but unlike a level it is also invalid below zero.
+// So it gets its own rule — "a price must be > 0" — instead of the level rule
+// "a stored 0 is a placeholder" (D6).
+const SpotField = "spot"
+
+// spotMissing reports whether a spot value is the vendor's "no price yet"
+// placeholder. A real spot is always a positive price; 0 (or a negative, which
+// the feed never sends but a corrupt row can) is not a price the chart can draw.
+func spotMissing(v float64) bool {
+	return v <= 0
+}
+
 // MainWindowFallbackMaxAge bounds how old the last non-null value may be to
 // stand in for a NULL in the newest row. Older than this, the main window shows
 // "—" rather than a value whose real age the user cannot see.
@@ -56,6 +70,17 @@ func levelValue(field string, v float64) float64 {
 	return v
 }
 
+// chartValue is levelValue plus the spot rule: a non-positive spot reads as NaN
+// so a stored pre-open 0 draws as a gap rather than a price of 0 (D6). It is the
+// single gate every chart read path uses, so the spot mask and the level mask
+// cannot drift apart.
+func chartValue(field string, v float64) float64 {
+	if field == SpotField && spotMissing(v) {
+		return math.NaN()
+	}
+	return levelValue(field, v)
+}
+
 // dropPlaceholderZero reports whether a level field's value should be dropped at
 // ingest: a numeric zero on a level column is a placeholder. keep is false when
 // the value must be dropped; placeholder is true only for that case so a caller
@@ -73,18 +98,25 @@ func dropPlaceholderZero(field string, value interface{}) (keep bool, placeholde
 // isNumericZero reports a value that is numerically 0, whatever numeric type the
 // JSON decoder produced.
 func isNumericZero(value interface{}) bool {
+	f, ok := numericValue(value)
+	return ok && f == 0
+}
+
+// numericValue returns a value's float form whatever numeric type the decoder
+// produced, and whether it was numeric at all.
+func numericValue(value interface{}) (float64, bool) {
 	switch v := value.(type) {
 	case float64:
-		return v == 0
+		return v, true
 	case float32:
-		return v == 0
+		return float64(v), true
 	case int:
-		return v == 0
+		return float64(v), true
 	case int64:
-		return v == 0
+		return float64(v), true
 	case json.Number:
 		f, err := strconv.ParseFloat(v.String(), 64)
-		return err == nil && f == 0
+		return f, err == nil
 	}
-	return false
+	return 0, false
 }

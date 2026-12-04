@@ -1198,6 +1198,14 @@ func splitCollectedFieldsCounted(data map[string]interface{}) (map[string]interf
 				}
 				continue
 			}
+			// Spot is a price, not a level: any value <= 0 is the pre-open
+			// placeholder and is dropped, so the column stays NULL rather than
+			// drawing a crossing at 0 (D6).
+			if key == SpotField {
+				if f, ok := numericValue(v); ok && spotMissing(f) {
+					continue
+				}
+			}
 			scalars[key] = v
 		}
 	}
