@@ -20,6 +20,9 @@ Run every step on a clean tree (no uncommitted changes) before tagging.
    (injected via `-ldflags -X market-terminal/internal/app.Version=…`).
 4. **Tag and push.** `git tag vX.Y.Z` then `git push origin vX.Y.Z`.
 5. **CHANGELOG.** Add the release entry in the same commit as the version bump.
+   For the revamp release the entry is already written (`CHANGELOG.md`,
+   2026-12-04: Chunks A–H, D1–D7, A1–A5 and the M1–M4 conditions), so this step
+   is closed; the version bump and tag remain the owner's decision.
 
 Do not tag with a red step. Do not weaken a test or widen the audit to make a
 step pass: if the audit is red on a new day, that day is a data defect, not a

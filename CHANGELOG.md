@@ -1,5 +1,98 @@
 # Changelog
 
+## 2026-12-04 - revamp (version not yet chosen)
+
+The revamp rewrites the read path, the ingest path and the recovery path around
+one rule: a number on screen must carry its own age and provenance, and no
+missing value may be fabricated into a plausible one. It upgrades a v1.3.0 data
+directory in place; existing rows are never rewritten or deleted on launch.
+
+### Audit and truth (Chunk A)
+
+- `cmd/mgt-audit` is a read-only archive audit: chart-row counts, out-of-session
+  and cross-date rows, delta-chain keyframes, fill rows and per-endpoint timings,
+  emitted as JSON for the release checklist.
+- `cmd/dbcheck` audits a data directory without touching it.
+- The NYSE calendar is rule-based across 2020–2030 instead of a hand-written
+  2026–2028 table, so a past holiday is not offered as a trading day.
+
+### Ingest gate (Chunk B)
+
+- A level that arrives as 0 is stored as NULL, and the majors fill never writes
+  a placeholder 0, so "no level" and "the level is zero" are different things.
+- Samples carry their endpoint's own vendor time; a scalar may not borrow a
+  sibling's timestamp, and a payload without a timestamp is dropped.
+- The session-and-age gate rejects samples outside the ET session and samples
+  more than 120 s behind the local clock, and counts why.
+- `endpoint_seen` records every endpoint that answered, and the ingest counters
+  report accepted/rejected per ticker (`MGT-003`).
+
+### Read-path correctness (Chunk C)
+
+- Stored placeholder zeros are masked to NULL at read time, level averages are
+  time-based, and the main window shows a value's age instead of a silent
+  last-known-value fallback.
+- A malformed date is an error rather than a read of the wrong day.
+
+### Freshness and provenance (Chunk D)
+
+- Profile layers carry the age of their own endpoint, and lookback dots are
+  bounded by real stored history.
+- Chart rows record their source, write failures are counted and surfaced, and a
+  delta chain that cannot find its keyframe is an error instead of a blank layer.
+
+### Calendar and paths (Chunk E)
+
+- The loader never creates a day folder, and the date list only offers days that
+  hold data.
+
+### Regression net and speed (Chunks F–H)
+
+- Golden-day fixtures, frontend transform tests and the release checklist pin
+  the read path.
+- A replay cache, gzip writer pooling and a bindings-drift test keep the hot
+  path fast and the committed bindings honest.
+- The futures basis/roll probe, the "RTH only" label and the removal of the Net
+  chart line complete the chart contract.
+
+### Fixes found by the revamp review (D1–D7)
+
+- **D1** writer health reported success when nothing had been written; the
+  per-ticker commit time and error count are now real.
+- **D2** one fresh endpoint no longer makes a stale endpoint look current; a
+  scalar's age comes from its owner endpoint.
+- **D3** an endpoint with no timestamp may not borrow another's time.
+- **D4** a stale replay cache can no longer answer a scrubbed instant.
+- **D5** recovered rows obey the live ownership and placeholder rules.
+- **D6** spot ≤ 0 is treated as missing at ingest, in recovery and on read.
+- **D7** `majors-backfill` writes the missing-side sentinel, not 0.
+
+### Audit fixes (A1–A5)
+
+- **A1–A3** audit arithmetic: keyframe counts, `src` exclusion, and head/tail gap
+  accounting are correct.
+- **A4–A5** the immutable DSN refuses to create a file and does not decode `%xx`
+  path escapes.
+
+### Release conditions
+
+- **M2 — health on screen.** A `/api/health` payload carries the server clock,
+  session state, writer health and ingest counters; both windows render it as a
+  feed chip. A stalled feed or a failing write is red without opening a log, the
+  chart greys its spot readout while stalled, and Net greys with its inputs.
+- **M3 — the disk floor no longer loses data.** Below the free-space floor
+  recovery is held and the hold is recorded durably in `recovery-paused.json`,
+  surfaced as "Recovery paused: N GB free". The loop keeps running and resumes
+  `CatchUp` and the majors catch-up automatically when space returns.
+- **M1 — rollback is safe.** Recovered ladders are written as tagged chains to
+  `endpoint_profile_fill2`, which v1.3.0 does not read; one full ladder per chain
+  is mirrored into `endpoint_profile_fill`, so a rollback reads a correct (if
+  sparser) ladder and can never serve a delta as a complete profile.
+  `trimprofiles` copies both tables.
+- **M4 — the untested path is tested.** An intraday fill followed by an EOD fill
+  of the same day resolves every recovered instant to the sample its own batch
+  wrote; chain tagging keeps the two batches from merging.
+
 ## 2026-11-24 - v1.3.0
 
 ### Collection
