@@ -193,6 +193,11 @@ func TestBuildSummary(t *testing.T) {
 	if ts.ZeroGammaCount != 2 || ts.OutOfSession != 1 || ts.CrossDateFiles != 1 {
 		t.Fatalf("ticker summary counters = %+v", ts)
 	}
+	// A1: the profiles file's keyframe miss must roll into the ticker's summary
+	// even though profiles files are skipped from the file/row totals.
+	if ts.KeyframeMissing != 1 {
+		t.Fatalf("keyframe_missing = %d, want 1 (from the profiles file)", ts.KeyframeMissing)
+	}
 	// 01-08 warns (cross-date, out-of-session, keyframe miss); 01-09 is clean.
 	warn := strings.Join(sum.DaysWarning, ",")
 	if warn != "2026-01-08" {
@@ -388,5 +393,70 @@ func TestBasisSkipsZeroSpot(t *testing.T) {
 	}
 	if b.Mean != 10 {
 		t.Fatalf("mean = %v, want 10", b.Mean)
+	}
+}
+
+// A2: src is provenance, not a value column. A hole row written by the new
+// ingest (every scalar dropped, only src=0 present) must count as all-null;
+// before the fix the src column made the "every column IS NULL" query miss it.
+func TestAuditAllValuesNullIgnoresSrc(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2026, 12, 2, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+	path := filepath.Join(dir, "SPX.db")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ticker_data (timestamp REAL PRIMARY KEY, spot REAL, zero_gamma REAL, src INTEGER)`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	// A real row and a hole row (values NULL, src=0).
+	if _, err := db.Exec(`INSERT INTO ticker_data (timestamp, spot, zero_gamma, src) VALUES (?, 7400, 42, 0)`,
+		float64(time.Date(2026, 12, 2, 10, 0, 0, 0, loc).Unix())); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ticker_data (timestamp, spot, zero_gamma, src) VALUES (?, NULL, NULL, 0)`,
+		float64(time.Date(2026, 12, 2, 10, 0, 1, 0, loc).Unix())); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	folders, _ := dayFolders(root)
+	rep := auditChart(path, "SPX", folders[0])
+	if rep.AllValuesNull != 1 {
+		t.Fatalf("all_values_null = %d, want 1 (the src=0 hole row counts)", rep.AllValuesNull)
+	}
+}
+
+// A3: a session that stops at 11:00 with no close bar must report a tail gap of
+// ~5 h, not just the largest internal gap.
+func TestAuditReportsTailGap(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2026, 12, 2, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+	at := func(h, m int) float64 { return float64(time.Date(2026, 12, 2, h, m, 0, 0, loc).Unix()) }
+	seedChart(t, filepath.Join(dir, "SPX.db"), []struct{ ts, zg float64 }{
+		{at(9, 30), 42},
+		{at(11, 0), 42}, // last row; nothing after until the 16:00 close
+	})
+
+	folders, _ := dayFolders(root)
+	rep := auditChart(filepath.Join(dir, "SPX.db"), "SPX", folders[0])
+	// 11:00 to 16:00 is 5 hours.
+	const fiveHoursMs = int64(5 * 3600 * 1000)
+	if rep.TailGapMs != fiveHoursMs {
+		t.Fatalf("tail_gap_ms = %d, want %d (the session tail)", rep.TailGapMs, fiveHoursMs)
+	}
+	if rep.HeadGapMs != 0 {
+		t.Fatalf("head_gap_ms = %d, want 0 (the first row is at the open)", rep.HeadGapMs)
 	}
 }

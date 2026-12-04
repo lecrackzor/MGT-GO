@@ -79,6 +79,14 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 		for field, value := range rows[i].Scalars {
 			if keep, _ := dropPlaceholderZero(field, value); !keep {
 				delete(rows[i].Scalars, field)
+				continue
+			}
+			// Spot is a price, not a level: a non-positive recovered spot is the
+			// same pre-open placeholder the live path drops (D6).
+			if field == SpotField {
+				if f, ok := numericValue(value); ok && spotMissing(f) {
+					delete(rows[i].Scalars, field)
+				}
 			}
 		}
 	}

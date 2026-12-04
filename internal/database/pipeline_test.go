@@ -17,12 +17,16 @@ import (
 	"market-terminal/internal/utils"
 )
 
-// MGT-004: a real numeric zero on a non-level field is kept (spot, and the
+// MGT-004: a real numeric zero on a non-level count field is kept (the
 // sum_gex/delta counts), but a level field's literal 0 is the vendor
 // placeholder and is dropped, so its column stays NULL.
+//
+// D6: spot is a price, not a count. A spot of 0 is the pre-open placeholder the
+// corpus has 400 rows of, so it is dropped like a level placeholder. This test
+// previously asserted spot=0 was kept; that pinned the defect and is corrected.
 func TestSplitKeepsNumericZero(t *testing.T) {
 	scalars, profiles, placeholders := splitCollectedFieldsCounted(map[string]interface{}{
-		"spot":          0.0, // not a level field: a real 0 is kept
+		"spot":          0.0, // D6: a price of 0 is a placeholder, dropped
 		"zero_gamma":    1.25,
 		"major_pos_vol": 0.0, // level field: placeholder dropped
 		"sum_gex_vol":   0.0, // not a level field: real 0 kept
@@ -30,8 +34,8 @@ func TestSplitKeepsNumericZero(t *testing.T) {
 		"flag":          false,
 		"ladder":        json.RawMessage(`[9,8]`),
 	})
-	if scalars["spot"] != 0.0 {
-		t.Fatalf("spot zero was dropped: %#v", scalars)
+	if _, ok := scalars["spot"]; ok {
+		t.Fatalf("spot 0 was kept: %#v", scalars)
 	}
 	if scalars["sum_gex_vol"] != 0.0 {
 		t.Fatalf("sum_gex_vol zero was dropped: %#v", scalars)
@@ -53,6 +57,24 @@ func TestSplitKeepsNumericZero(t *testing.T) {
 	}
 	if _, ok := profiles["ladder"]; !ok {
 		t.Fatal("raw profile was decoded or dropped")
+	}
+}
+
+// D6 acceptance: the ingest split drops a non-positive spot so the column stays
+// NULL, while a positive spot and a real zero on a count field are kept.
+func TestSplitDropsNonPositiveSpot(t *testing.T) {
+	for _, spot := range []float64{0, -1} {
+		scalars, _, _ := splitCollectedFieldsCounted(map[string]interface{}{"spot": spot, "sum_gex_vol": 0.0})
+		if _, ok := scalars["spot"]; ok {
+			t.Fatalf("spot %v was kept: %#v", spot, scalars)
+		}
+		if scalars["sum_gex_vol"] != 0.0 {
+			t.Fatalf("sum_gex_vol zero was dropped: %#v", scalars)
+		}
+	}
+	scalars, _, _ := splitCollectedFieldsCounted(map[string]interface{}{"spot": 7400.0})
+	if scalars["spot"] != 7400.0 {
+		t.Fatalf("positive spot was dropped: %#v", scalars)
 	}
 }
 
@@ -107,8 +129,10 @@ func TestFlushKeepsZeroAndDoesNotWipeOtherColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// D6: the raw column still holds the 0 that was written straight into the
+	// pending queue (the ingest split is bypassed here); the read paths mask it.
 	if !spot.Valid || spot.Float64 != 0 {
-		t.Fatalf("spot = %+v, want 0", spot)
+		t.Fatalf("spot = %+v, want the stored 0 (masked only on read)", spot)
 	}
 	if !zeroGamma.Valid || zeroGamma.Float64 != 1.5 {
 		t.Fatalf("zero_gamma = %+v, want 1.5", zeroGamma)
@@ -161,8 +185,10 @@ func TestFlushKeepsZeroAndDoesNotWipeOtherColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded["spot"]) != 1 || loaded["spot"][0] != 0 {
-		t.Fatalf("chart spot = %v", loaded["spot"])
+	// D6: a stored spot of 0 is masked to NaN on read, so the chart draws a gap
+	// instead of a price of 0.
+	if len(loaded["spot"]) != 1 || !math.IsNaN(loaded["spot"][0]) {
+		t.Fatalf("chart spot = %v, want NaN (masked)", loaded["spot"])
 	}
 	if len(loaded["major_neg_vol"]) != 1 || !math.IsNaN(loaded["major_neg_vol"][0]) {
 		t.Fatalf("missing major_neg_vol = %v, want NaN", loaded["major_neg_vol"])
@@ -178,8 +204,8 @@ func TestFlushKeepsZeroAndDoesNotWipeOtherColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(encodedSpot) != "[0]" {
-		t.Fatalf("encoded spot = %s", encodedSpot)
+	if string(encodedSpot) != "[null]" {
+		t.Fatalf("encoded spot = %s, want [null] (masked to a gap)", encodedSpot)
 	}
 
 	legacy, err := dl.LoadProfile(ticker, date, &ts, nil)

@@ -252,8 +252,9 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 			if holders[i].Valid && !math.IsNaN(holders[i].Float64) && !math.IsInf(holders[i].Float64, 0) {
 				// A level field stored as 0 by an older build is the vendor
 				// placeholder, not a price: mask it to NaN so the chart shows a
-				// gap rather than a level at 0.
-				result[col] = append(result[col], levelValue(col, holders[i].Float64))
+				// gap rather than a level at 0. Spot gets the same treatment for
+				// any value <= 0 (D6).
+				result[col] = append(result[col], chartValue(col, holders[i].Float64))
 			} else {
 				result[col] = append(result[col], math.NaN())
 			}
@@ -558,7 +559,7 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		}
 		v := values[i]
 		if f, ok := v.(float64); ok {
-			if lv := levelValue(col, f); math.IsNaN(lv) {
+			if lv := chartValue(col, f); math.IsNaN(lv) {
 				v = nil
 			}
 		}
@@ -597,8 +598,8 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 			continue
 		}
 		// A stored level 0 is the vendor placeholder, not a value; it cannot be
-		// the fallback either.
-		if math.IsNaN(levelValue(col, val.Float64)) {
+		// the fallback either. Neither can a non-positive spot (D6).
+		if math.IsNaN(chartValue(col, val.Float64)) {
 			continue
 		}
 		if rowTS-ts.Float64 > MainWindowFallbackMaxAge {
@@ -849,7 +850,9 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 	if ts.Valid {
 		snap.Timestamp = ts.Float64
 	}
-	if spot.Valid {
+	if spot.Valid && !spotMissing(spot.Float64) {
+		// A stored pre-open 0 is not a price; leave Spot nil so the pane draws
+		// no level instead of one at 0 (D6).
 		v := spot.Float64
 		snap.Spot = &v
 	}
@@ -1144,7 +1147,8 @@ func (dl *DataLoader) attachChartLevels(snap *ProfileSnapshot, chartPath string)
 	if err != nil {
 		return
 	}
-	if spot.Valid {
+	if spot.Valid && !spotMissing(spot.Float64) {
+		// A stored pre-open 0 is not a price; leave Spot nil (D6).
 		v := spot.Float64
 		snap.Spot = &v
 	}
