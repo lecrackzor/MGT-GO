@@ -30,7 +30,9 @@ import (
 // full pass is CPU-bound, so 16 uses the cores rather than the pipe. Lower it
 // if memory pressure appears: each worker can hold 512 MB of temp file plus its
 // per-ticker decoded maps.
-const eodWorkers = 16
+// It is a var (not a const) so a benchmark or test can vary the count without a
+// public API; the default is unchanged.
+var eodWorkers = 16
 
 // Report is the outcome of one recovery pass.
 type Report struct {
