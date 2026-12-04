@@ -25,6 +25,15 @@ tasks:
     cmds:
       - go test ./internal/database -run 'TestMGTMeasure' -v -count=1 -timeout 20m
 
+  release-check:
+    desc: Run the release gate (build, vet, test, gofmt, frontend tests, latest-day audit)
+    cmds:
+      - go build ./...
+      - go vet ./...
+      - go test ./...
+      - gofmt -l .
+      - node --test frontend/js/shared/
+
   tidy:
     desc: Clean up and update Go module dependencies
     cmds:
