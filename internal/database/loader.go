@@ -31,6 +31,9 @@ type DataLoader struct {
 	migrated    map[string]struct{}
 
 	settingsMu sync.RWMutex
+
+	// profileCache is the MGT-030 replay cache for the live delta chain.
+	profileCache *profileCache
 }
 
 // SetDebugGate skips formatting log lines when the category is disabled.
@@ -57,9 +60,10 @@ func NewDataLoader(settings *config.Settings, debugPrint func(string, string)) *
 	)
 
 	return &DataLoader{
-		pool:       pool,
-		settings:   settings,
-		debugPrint: debugPrint,
+		pool:         pool,
+		settings:     settings,
+		debugPrint:   debugPrint,
+		profileCache: newProfileCache(),
 	}
 }
 
@@ -854,7 +858,7 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 		if !endpointNameOK(name) {
 			continue
 		}
-		body, rowTS, _, err := profileAt(db, name, at)
+		body, rowTS, _, err := dl.profileAtCached(path, db, name, at)
 		if err != nil {
 			dl.pool.Discard(path)
 			return nil, err
@@ -931,6 +935,7 @@ var profileLadderShapes = []ladderShape{
 // the client needs no special case. A legacy payload already has its own
 // lookbacks and is returned untouched.
 func (dl *DataLoader) profileWithPriors(db profileQuery, endpoint string, rowTS float64, body []byte) []byte {
+	// (prior filling unchanged)
 	if rowTS <= 0 {
 		return body
 	}
