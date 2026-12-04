@@ -362,7 +362,7 @@ Don't start step 7 or 8 before step 4 is done.
    - About 100k requests/hour for 2 tickers (§3.4), and roughly 50k/hour for each extra live ticker at 1 Hz (INFERRED).
    - If the plan meters or caps this, it is money or a lockout.
    - Options: confirm the quota; lower non-charted tickers to 5 s; drop unused endpoints (`*_full`, `*_one` if never drawn).
-   - MGT-035 adds a guard, but the cap value is the owner's call.
+   - MGT-035 was dropped by the owner on 2026-12-03: a cap nobody would set. MGT-003's counters cover the need.
 3. **Storage and retention.**
    - 3.7–4.2 GB/day now, about 1 TB/year, with retention 0.
    - Pruning is irreversible.
@@ -593,7 +593,7 @@ Chunk E and `MGT-024` is golden-day fixtures under Chunk F. Treat those four com
 - `chart-main.js:1239,1262,1471`.
 - **Acceptance:** grep shows no `'net'` in the series lists; the chart still loads.
 
-**MGT-035 — API budget guard.** Size S. The cap value depends on escalation 2.
+**MGT-035 — API budget guard. DROPPED by the owner, 2026-12-03.** A per-hour request cap is something nobody would set or use; it was insurance against a bug already fixed by MGT-006/007 (session and age gate) and MGT-010 (`endpoint_seen`). Not implemented, not queued. If request runaway returns, the counter in MGT-003 reports it without needing a cap.
 - Add a setting `MaxRequestsPerHour` (0 = off). When the projected hourly rate (already computed in `client.go:usageLogger`) exceeds it, the scheduler doubles the interval of non-charted tickers and shows a header warning.
 - **Acceptance:** unit test on the scheduler interval.
 
