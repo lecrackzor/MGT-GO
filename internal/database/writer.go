@@ -42,6 +42,9 @@ type DataWriter struct {
 	// Chart rows for that flush stay committed. Tests use it to prove the
 	// ladder is retried on the following flush.
 	failNextProfileFlush atomic.Bool
+	// failNextWrite makes the next WriteDataEntry return an error before it
+	// touches the disk. Tests use it to prove the health counters move (MGT-019).
+	failNextWrite atomic.Bool
 
 	// Background flusher
 	stopChan  chan struct{}
@@ -54,6 +57,18 @@ type DataWriter struct {
 	// ingest stats report; the read side masks stored zeros separately.
 	placeholderMu    sync.Mutex
 	placeholderZeros map[string]int64
+
+	// MGT-019: write health. Each ticker has one bounded queue drained by one
+	// goroutine, so writes are ordered and a failed write is counted instead of
+	// vanishing into a fire-and-forget goroutine. lastCommitted is the newest
+	// vendor timestamp that reached disk; a header chip turns red when it stops
+	// advancing during a session.
+	healthMu      sync.Mutex
+	lastCommitted map[string]float64
+	writeErrors   map[string]int64
+
+	queueMu sync.Mutex
+	queues  map[string]*writeQueue
 }
 
 // addPlaceholderZeros records n placeholder level zeros for a ticker.
@@ -75,6 +90,124 @@ func (dw *DataWriter) PlaceholderZeroCounts() map[string]int64 {
 		out[k] = v
 	}
 	return out
+}
+
+// WriteRequest is one sample handed to the per-ticker writer queue (MGT-019).
+type WriteRequest struct {
+	Ticker    string
+	Timestamp float64
+	Data      map[string]interface{}
+	IsActive  bool
+}
+
+// writeQueueCap bounds how many samples may wait for one ticker before a new
+// one is dropped with a counted error. A backlog this deep means writes are not
+// keeping up; dropping and counting is better than growing without bound.
+const writeQueueCap = 64
+
+// writeQueue is the per-ticker channel drained by one goroutine.
+type writeQueue struct {
+	ch   chan WriteRequest
+	done chan struct{}
+}
+
+// Enqueue queues a sample for the ticker's single writer goroutine and returns
+// at once. Unlike a fire-and-forget goroutine, writes for a ticker are ordered
+// and a full queue is counted, not silently stacked.
+func (dw *DataWriter) Enqueue(req WriteRequest) {
+	q := dw.writeQueue(req.Ticker)
+	select {
+	case q.ch <- req:
+	default:
+		dw.recordWriteError(req.Ticker)
+		dw.logf("error", "writer: queue full for %s, dropped sample at %.0f", req.Ticker, req.Timestamp)
+	}
+}
+
+// writeQueue returns the ticker's queue, starting its worker on first use. The
+// queue lives on the writer, so it is released with it and never shared across
+// instances.
+func (dw *DataWriter) writeQueue(ticker string) *writeQueue {
+	dw.queueMu.Lock()
+	defer dw.queueMu.Unlock()
+	if dw.queues == nil {
+		dw.queues = make(map[string]*writeQueue)
+	}
+	if q, ok := dw.queues[ticker]; ok {
+		return q
+	}
+	q := &writeQueue{ch: make(chan WriteRequest, writeQueueCap), done: make(chan struct{})}
+	dw.queues[ticker] = q
+	go dw.runWriteQueue(ticker, q)
+	return q
+}
+
+func (dw *DataWriter) runWriteQueue(ticker string, q *writeQueue) {
+	for {
+		select {
+		case <-q.done:
+			// Drain what is queued so a shutdown does not lose writes.
+			for {
+				select {
+				case req := <-q.ch:
+					dw.writeAndRecord(req)
+				default:
+					return
+				}
+			}
+		case req := <-q.ch:
+			dw.writeAndRecord(req)
+		}
+	}
+}
+
+func (dw *DataWriter) writeAndRecord(req WriteRequest) {
+	if err := dw.WriteDataEntry(req.Ticker, req.Timestamp, req.Data, req.IsActive); err != nil {
+		dw.recordWriteError(req.Ticker)
+		dw.logf("error", "Write failed for %s: %v", req.Ticker, err)
+		return
+	}
+	dw.healthMu.Lock()
+	if dw.lastCommitted == nil {
+		dw.lastCommitted = make(map[string]float64)
+	}
+	if req.Timestamp > dw.lastCommitted[req.Ticker] {
+		dw.lastCommitted[req.Ticker] = req.Timestamp
+	}
+	dw.healthMu.Unlock()
+}
+
+func (dw *DataWriter) recordWriteError(ticker string) {
+	dw.healthMu.Lock()
+	if dw.writeErrors == nil {
+		dw.writeErrors = make(map[string]int64)
+	}
+	dw.writeErrors[ticker]++
+	dw.healthMu.Unlock()
+}
+
+// WriterHealth is the per-ticker write health the UI shows.
+type WriterHealth struct {
+	LastCommitted map[string]float64 `json:"last_committed"`
+	WriteErrors   map[string]int64   `json:"write_errors"`
+}
+
+// WriterHealth returns a copy of the last-committed timestamp and error count
+// per ticker.
+func (dw *DataWriter) WriterHealthSnapshot() WriterHealth {
+	dw.healthMu.Lock()
+	defer dw.healthMu.Unlock()
+	h := WriterHealth{
+		LastCommitted: make(map[string]float64, len(dw.lastCommitted)),
+		WriteErrors:   make(map[string]int64, len(dw.writeErrors)),
+	}
+	for k, v := range dw.lastCommitted {
+		h.LastCommitted[k] = v
+	}
+	for k, v := range dw.writeErrors {
+		h.WriteErrors[k] = v
+	}
+	return h
 }
 
 // SetSettings replaces the settings used when deciding which ladders to keep.
@@ -206,6 +339,9 @@ func (dw *DataWriter) checkAndFlushPending() {
 func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[string]interface{}, isActive bool) error {
 	dw.logf("writer", "WriteDataEntry: Called for %s (timestamp: %.0f, fields: %d, active: %v)",
 		ticker, timestamp, len(data), isActive)
+	if dw.failNextWrite.CompareAndSwap(true, false) {
+		return fmt.Errorf("injected write failure for %s", ticker)
+	}
 
 	dw.mu.Lock()
 	// Note: We unlock before calling shouldFlush() to avoid deadlock
@@ -220,6 +356,9 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 		delete(data, "_endpoint_ts")
 	}
 	scalars, profiles, placeholders := splitCollectedFieldsCounted(data)
+	// MGT-018: mark the row's provenance. A live poll is source 0. The backfill
+	// writer sets 1 (intraday) or 2 (eod) on the rows it inserts.
+	scalars["src"] = RowSourceLive
 	scalarCount := len(scalars)
 	profileCount := len(profiles)
 	if placeholders > 0 {
@@ -574,6 +713,7 @@ func (dw *DataWriter) writeChartRows(ticker string, date time.Time, writes []*Pe
 	// Pre-create expected chart columns even if not in current batch
 	// This prevents "no such column" errors when reading data before all fields are written
 	expectedChartColumns := []string{
+		"src", // MGT-018: row provenance
 		"spot",
 		"zero_gamma",
 		"major_pos_vol",
@@ -1215,6 +1355,17 @@ func (dw *DataWriter) close() error {
 	// Stop the background flusher first so it doesn't race with final flushes
 	close(dw.stopChan)
 	dw.wg.Wait()
+
+	// Drain the per-ticker writer queues, then stop their goroutines.
+	dw.queueMu.Lock()
+	queues := make([]*writeQueue, 0, len(dw.queues))
+	for _, q := range dw.queues {
+		queues = append(queues, q)
+	}
+	dw.queueMu.Unlock()
+	for _, q := range queues {
+		close(q.done)
+	}
 
 	// Flush all pending writes before closing
 	dw.mu.Lock()

@@ -37,19 +37,20 @@ const ladderScanLimit = 20000
 
 // FileReport is one database file's audit.
 type FileReport struct {
-	Ticker          string   `json:"ticker"`
-	Kind            string   `json:"kind"` // "chart" or "profiles"
-	Rows            int64    `json:"rows"`
-	RowsPerETHour   float64  `json:"rows_per_et_hour,omitempty"`
-	ZeroGammaCount  int64    `json:"zero_gamma_count"`
-	MajorZeroCount  int64    `json:"major_zero_count,omitempty"`
-	MaxGapMs        int64    `json:"max_gap_ms"`
-	OutOfSession    int64    `json:"out_of_session"`
-	Duplicates      int64    `json:"duplicates"`
-	NonMonotonic    int64    `json:"non_monotonic"`
-	CrossDate       bool     `json:"cross_date"`
-	CrossDateRows   int64    `json:"cross_date_rows,omitempty"`
+	Ticker          string           `json:"ticker"`
+	Kind            string           `json:"kind"` // "chart" or "profiles"
+	Rows            int64            `json:"rows"`
+	RowsPerETHour   float64          `json:"rows_per_et_hour,omitempty"`
+	ZeroGammaCount  int64            `json:"zero_gamma_count"`
+	MajorZeroCount  int64            `json:"major_zero_count,omitempty"`
+	MaxGapMs        int64            `json:"max_gap_ms"`
+	OutOfSession    int64            `json:"out_of_session"`
+	Duplicates      int64            `json:"duplicates"`
+	NonMonotonic    int64            `json:"non_monotonic"`
+	CrossDate       bool             `json:"cross_date"`
+	CrossDateRows   int64            `json:"cross_date_rows,omitempty"`
 	NullCounts      map[string]int64 `json:"null_counts,omitempty"`
+	SourceCounts    map[string]int64 `json:"source_counts,omitempty"`
 	Endpoints       []string         `json:"endpoints,omitempty"`
 	EndpointRows    map[string]int64 `json:"endpoint_rows,omitempty"`
 	EndpointFill    map[string]int64 `json:"endpoint_fill_rows,omitempty"`
@@ -64,21 +65,21 @@ type FileReport struct {
 // warnings, so the report answers "what is wrong and where" without a scan of
 // every day object.
 type Summary struct {
-	Tickers      []TickerSummary `json:"tickers"`
-	DaysWarning  []string        `json:"days_with_warnings"`
-	FoldersNoDB  []string        `json:"folders_with_no_db"`
+	Tickers     []TickerSummary `json:"tickers"`
+	DaysWarning []string        `json:"days_with_warnings"`
+	FoldersNoDB []string        `json:"folders_with_no_db"`
 }
 
 // TickerSummary is one ticker's totals across the run.
 type TickerSummary struct {
-	Ticker         string `json:"ticker"`
-	Files          int    `json:"files"`
-	Rows           int64  `json:"rows"`
-	ZeroGammaCount int64  `json:"zero_gamma_count"`
-	OutOfSession   int64  `json:"out_of_session"`
-	CrossDateFiles int    `json:"cross_date_files"`
-	KeyframeMissing int   `json:"keyframe_missing"`
-	ErrorFiles     int    `json:"error_files"`
+	Ticker          string `json:"ticker"`
+	Files           int    `json:"files"`
+	Rows            int64  `json:"rows"`
+	ZeroGammaCount  int64  `json:"zero_gamma_count"`
+	OutOfSession    int64  `json:"out_of_session"`
+	CrossDateFiles  int    `json:"cross_date_files"`
+	KeyframeMissing int    `json:"keyframe_missing"`
+	ErrorFiles      int    `json:"error_files"`
 }
 
 // Report is the whole audit: the per-day objects plus the summary.
@@ -186,7 +187,7 @@ func main() {
 func buildSummary(days []DayReport) Summary {
 	type acc struct {
 		files, crossDateFiles, keyframeMissing, errorFiles int
-		rows, zeroGamma, outOfSession                     int64
+		rows, zeroGamma, outOfSession                      int64
 	}
 	byTicker := make(map[string]*acc)
 	warn := map[string]struct{}{}
@@ -517,6 +518,28 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 		}
 	}
 
+	// MGT-018: how many rows came from each source (0 live, 1 intraday, 2 eod).
+	// A row written before the column existed has src NULL, reported as "unknown".
+	if cols["src"] {
+		rep.SourceCounts = map[string]int64{}
+		rows, err := db.Query(`SELECT coalesce(src, -1), count(*) FROM ticker_data GROUP BY coalesce(src, -1)`)
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		for rows.Next() {
+			var src int64
+			var n int64
+			if err := rows.Scan(&src, &n); err != nil {
+				rows.Close()
+				rep.Error = err.Error()
+				return rep
+			}
+			rep.SourceCounts[sourceName(src)] = n
+		}
+		rows.Close()
+	}
+
 	// NULL counts for the columns a chart and the main window read, and for the
 	// two Ninja level columns.
 	nullCols := []string{"spot", "zero_gamma", "major_call_gamma", "major_put_gamma"}
@@ -526,7 +549,7 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 			continue
 		}
 		var n int64
-		if err := db.QueryRow("SELECT count(*) FROM ticker_data WHERE "+c+" IS NULL").Scan(&n); err != nil {
+		if err := db.QueryRow("SELECT count(*) FROM ticker_data WHERE " + c + " IS NULL").Scan(&n); err != nil {
 			rep.Error = err.Error()
 			return rep
 		}
@@ -664,7 +687,7 @@ func auditProfiles(path, ticker string) FileReport {
 		rep.Rows += n
 
 		var mn, mx sql.NullFloat64
-		if err := db.QueryRow("SELECT min(timestamp), max(timestamp) FROM " + t).Scan(&mn, &mx); err != nil {
+		if err := db.QueryRow("SELECT min(timestamp), max(timestamp) FROM "+t).Scan(&mn, &mx); err != nil {
 			rep.Error = err.Error()
 			return rep
 		}
@@ -715,6 +738,20 @@ func rowsPerEndpoint(db *sql.DB, table string) (map[string]int64, error) {
 		out[ep] = n
 	}
 	return out, rows.Err()
+}
+
+// sourceName maps a ticker_data.src value to its label for the report.
+func sourceName(src int64) string {
+	switch src {
+	case 0:
+		return "live"
+	case 1:
+		return "intraday"
+	case 2:
+		return "eod"
+	default:
+		return "unknown"
+	}
 }
 
 func presentTables(live, fill bool) []string {

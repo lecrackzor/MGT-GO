@@ -58,9 +58,20 @@ func BackfillLadderPayload(profiles map[string]interface{}) []byte {
 // WriteBackfillScalars inserts only the timestamps a day does not already have.
 // An existing row is never updated: ON CONFLICT DO NOTHING, so live data always
 // wins over recovered data.
-func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows []BackfillRow) (int, error) {
+//
+// source is the recovery route the rows came from (RowSourceIntraday or
+// RowSourceEOD) and is stored in each inserted row's src column (MGT-018).
+func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows []BackfillRow, source int) (int, error) {
 	if len(rows) == 0 {
 		return 0, nil
+	}
+	// Stamp provenance on every recovered row. Live rows already carry src=0, and
+	// ON CONFLICT DO NOTHING means a recovered row never overwrites one.
+	for i := range rows {
+		if rows[i].Scalars == nil {
+			rows[i].Scalars = make(map[string]interface{}, 1)
+		}
+		rows[i].Scalars["src"] = source
 	}
 	path := dw.getDBPath(ticker, date)
 	db, err := dw.pool.GetConnection(path, false)

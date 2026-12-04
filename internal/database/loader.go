@@ -119,6 +119,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 	// Only load columns needed for charts (explicitly exclude profiles_blob)
 	requiredColumns := []string{
 		"timestamp",
+		"src", // MGT-018: row provenance (0 live, 1 intraday, 2 eod)
 		"spot",
 		"zero_gamma",
 		"major_pos_vol",     // Positive gamma
@@ -699,6 +700,13 @@ type ProfileSnapshot struct {
 	Profiles  map[string]json.RawMessage `json:"profiles"`
 	Legacy    bool                       `json:"legacy,omitempty"`
 	Missing   bool                       `json:"missing,omitempty"`
+	// LayerTS is, per endpoint, the timestamp of the row actually served.
+	// LayerSeen is, per endpoint, the newest vendor timestamp recorded in
+	// endpoint_seen (MGT-010), advanced even when the ladder was unchanged. A
+	// layer whose `at` is far past LayerSeen has stopped being collected, not
+	// merely stopped changing, and the UI greys it.
+	LayerTS   map[string]float64 `json:"layer_ts,omitempty"`
+	LayerSeen map[string]float64 `json:"layer_seen,omitempty"`
 }
 
 // LoadProfile reads one snapshot. The sibling profile file wins. A namespaced
@@ -839,6 +847,7 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 		}
 	}
 	profiles := map[string]json.RawMessage{}
+	layerTS := map[string]float64{}
 	var ts float64
 	seen := false
 	for _, name := range names {
@@ -854,6 +863,7 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 			continue
 		}
 		profiles[name] = json.RawMessage(dl.profileWithPriors(db, name, rowTS, body))
+		layerTS[name] = rowTS
 		if !seen || rowTS > ts {
 			ts = rowTS
 			seen = true
@@ -866,7 +876,30 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 		Timestamp: ts,
 		Profiles:  profiles,
 		Legacy:    profilesAreLegacy(profiles),
+		LayerTS:   layerTS,
+		LayerSeen: readEndpointSeen(db),
 	}, nil
+}
+
+// readEndpointSeen returns endpoint -> newest vendor timestamp from the
+// endpoint_seen table (MGT-010). A file written before that table has none, and
+// the result is empty: the UI then shows the layer's age as unknown.
+func readEndpointSeen(db *sql.DB) map[string]float64 {
+	rows, err := db.Query(`SELECT endpoint, vendor_ts FROM endpoint_seen`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := map[string]float64{}
+	for rows.Next() {
+		var ep string
+		var v float64
+		if err := rows.Scan(&ep, &v); err != nil {
+			return out
+		}
+		out[ep] = v
+	}
+	return out
 }
 
 // Lookbacks the ladder rows carry, newest first, matching the API order.
@@ -917,8 +950,15 @@ func (dl *DataLoader) profileWithPriors(db profileQuery, endpoint string, rowTS 
 			if target <= 0 {
 				break
 			}
-			prev, _, _, err := profileAt(db, endpoint, &target)
+			prev, prevTS, _, err := profileAt(db, endpoint, &target)
 			if err != nil || prev == nil {
+				break
+			}
+			// MGT-017: only use a prior row that is close to the target. After a
+			// gap, the nearest row at or before target can be far earlier; drawing
+			// it as "5 minutes ago" would be an hour-old dot under a 5-minute
+			// label. Accept within offset/2, otherwise stop adding priors.
+			if target-prevTS > float64(offset)/2 {
 				break
 			}
 			values, ok := ladderValues(prev, shape.key, shape.valueIndex)
