@@ -46,13 +46,17 @@ func TestAggregateNamespacesProfileLadders(t *testing.T) {
 	zero := api.Query{Ticker: "SPX", Endpoint: "classic_zero"}
 	one := api.Query{Ticker: "SPX", Endpoint: "classic_one"}
 	results := map[api.Query]map[string]interface{}{
+		// A timestamp per endpoint: D3 drops one that has none, and a real
+		// payload always has one. The merge behaviour under test is unchanged.
 		zero: {
-			"spot":    10.0,
-			"strikes": json.RawMessage(`[[1,2]]`),
+			"timestamp": fixtureTS,
+			"spot":      10.0,
+			"strikes":   json.RawMessage(`[[1,2]]`),
 		},
 		one: {
-			"spot":    nil,
-			"strikes": json.RawMessage(`[[3,4]]`),
+			"timestamp": fixtureTS,
+			"spot":      nil,
+			"strikes":   json.RawMessage(`[[3,4]]`),
 		},
 	}
 
@@ -88,22 +92,26 @@ func TestStateAndLaterGreeksDoNotReplaceChartLevels(t *testing.T) {
 	charm := api.Query{Ticker: "ES_SPX", Endpoint: "charm_one"}
 	results := map[api.Query]map[string]interface{}{
 		classic: {
+			"timestamp":   fixtureTS,
 			"spot":        7733.0,
 			"zero_gamma":  7741.0,
 			"sum_gex_vol": -12574.0,
 			"strikes":     json.RawMessage(`[[1]]`),
 		},
 		state: {
+			"timestamp":   fixtureTS,
 			"spot":        7690.0,
 			"zero_gamma":  0.0,
 			"sum_gex_vol": -398.0,
 			"strikes":     json.RawMessage(`[[2]]`),
 		},
 		gamma: {
+			"timestamp":        fixtureTS,
 			"major_long_gamma": 7767.0,
 			"mini_contracts":   json.RawMessage(`[[3]]`),
 		},
 		charm: {
+			"timestamp":        fixtureTS,
 			"major_long_gamma": 7542.0,
 			"mini_contracts":   json.RawMessage(`[[4]]`),
 		},
@@ -140,11 +148,13 @@ func TestStateOnlyTierStillWritesSpot(t *testing.T) {
 	gamma := api.Query{Ticker: "ES_SPX", Endpoint: "gamma_zero"}
 	results := map[api.Query]map[string]interface{}{
 		state: {
+			"timestamp":   fixtureTS,
 			"spot":        7690.0,
 			"zero_gamma":  7695.0,
 			"sum_gex_vol": -398.0,
 		},
 		gamma: {
+			"timestamp":        fixtureTS,
 			"major_long_gamma": 7767.0,
 		},
 	}
@@ -166,7 +176,7 @@ func TestOrderflowOnlyTierWritesSpot(t *testing.T) {
 	dcc := &DataCollectionCoordinator{}
 	flow := api.Query{Ticker: "ES_SPX", Endpoint: "orderflow"}
 	results := map[api.Query]map[string]interface{}{
-		flow: {"spot": 7711.0, "major_long_gamma": 7720.0, "zgr": 1.5},
+		flow: {"timestamp": fixtureTS, "spot": 7711.0, "major_long_gamma": 7720.0, "zgr": 1.5},
 	}
 	got := dcc.aggregateResults([]api.Query{flow}, results, nil)["ES_SPX"]
 	if got["spot"] != 7711.0 {

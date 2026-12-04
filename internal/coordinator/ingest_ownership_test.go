@@ -7,6 +7,12 @@ import (
 	"market-terminal/internal/config"
 )
 
+// fixtureTS is a fixed vendor timestamp for fixtures that only exercise merge
+// and ownership behaviour. Every real payload carries a timestamp, and D3 drops
+// an endpoint that has none, so a fixture without one no longer models a real
+// payload. The value itself is never asserted on.
+const fixtureTS = 1.7e9
+
 // ownerCoordinator builds a coordinator for one tier combination.
 func ownerCoordinator(tiers []string) *DataCollectionCoordinator {
 	settings := &config.Settings{CollectAllEndpoints: true, APISubscriptionTiers: tiers}
@@ -23,7 +29,9 @@ func TestOwnerFailureDoesNotLetFallbackWrite(t *testing.T) {
 	// its own comment warns is often 0 or the 1 DTE level.
 	state := api.Query{Ticker: "SPX", Endpoint: "state_zero"}
 	results := map[api.Query]map[string]interface{}{
-		state: {"zero_gamma": 12.0, "spot": 7400.0},
+		// Every real payload carries a timestamp; D3 drops an endpoint that has
+		// none, so the fixture supplies one. The test is about ownership.
+		state: {"timestamp": fixtureTS, "zero_gamma": 12.0, "spot": 7400.0},
 	}
 
 	got := dcc.aggregateResults([]api.Query{state}, results, nil)["SPX"]
@@ -41,7 +49,7 @@ func TestOwnerWritesOwnColumn(t *testing.T) {
 	dcc := ownerCoordinator([]string{"classic", "state"})
 	classic := api.Query{Ticker: "SPX", Endpoint: "classic_zero"}
 	results := map[api.Query]map[string]interface{}{
-		classic: {"zero_gamma": 12.0},
+		classic: {"timestamp": fixtureTS, "zero_gamma": 12.0},
 	}
 	got := dcc.aggregateResults([]api.Query{classic}, results, nil)["SPX"]
 	if got["zero_gamma"] != 12.0 {
@@ -54,7 +62,7 @@ func TestStateOnlyOwnerWrites(t *testing.T) {
 	dcc := ownerCoordinator([]string{"state"})
 	state := api.Query{Ticker: "SPX", Endpoint: "state_zero"}
 	results := map[api.Query]map[string]interface{}{
-		state: {"zero_gamma": 12.0},
+		state: {"timestamp": fixtureTS, "zero_gamma": 12.0},
 	}
 	got := dcc.aggregateResults([]api.Query{state}, results, nil)["SPX"]
 	if got["zero_gamma"] != 12.0 {
@@ -68,7 +76,7 @@ func TestOrderflowOnlyOwnerHasNoZeroGamma(t *testing.T) {
 	dcc := ownerCoordinator([]string{"orderflow"})
 	flow := api.Query{Ticker: "SPX", Endpoint: "orderflow"}
 	results := map[api.Query]map[string]interface{}{
-		flow: {"spot": 7711.0, "zero_gamma": 3.0},
+		flow: {"timestamp": fixtureTS, "spot": 7711.0, "zero_gamma": 3.0},
 	}
 	got := dcc.aggregateResults([]api.Query{flow}, results, nil)["SPX"]
 	if got["spot"] != 7711.0 {

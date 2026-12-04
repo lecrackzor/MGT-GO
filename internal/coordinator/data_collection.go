@@ -627,30 +627,38 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 		if result == nil {
 			continue
 		}
-		if ts, ok := floatFrom(result["timestamp"]); ok {
-			ts = unixSeconds(ts)
-			// D2: this endpoint's own vendor time is aged against the batch's
-			// fetch time, not against a fresher sibling's timestamp. A stale
-			// endpoint's scalars and ladder must not be stored at the newer row
-			// time, so it contributes nothing at all.
-			if fetchedUnix > 0 && fetchedUnix-ts > float64(maxAge) {
-				dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, query.Ticker+":"+query.Endpoint)
-				dcc.logf("coordinator", "Dropping %s:%s: stale by %.0fs (limit %ds)",
-					query.Ticker, query.Endpoint, fetchedUnix-ts, maxAge)
-				continue
-			}
-			// Keep each endpoint's own vendor timestamp alongside the merged row
-			// time, so a stale ladder is stored at its real time, not the newest.
-			m := endpointTS[query.Ticker]
-			if m == nil {
-				m = make(map[string]float64)
-				endpointTS[query.Ticker] = m
-			}
-			m[query.Endpoint] = ts
-			if !haveTS[query.Ticker] || ts > newest[query.Ticker] {
-				newest[query.Ticker] = ts
-				haveTS[query.Ticker] = true
-			}
+		// D3: an endpoint with no timestamp of its own contributes nothing. It
+		// must not borrow a sibling's time to look current, which is MGT-007's
+		// defect applied per endpoint. Without this, classic_zero's zero_gamma
+		// and its ladder were stored at gamma_zero's timestamp.
+		rawTS, hasTS := floatFrom(result["timestamp"])
+		if !hasTS {
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedNoTimestamp }, query.Ticker+":"+query.Endpoint)
+			dcc.logf("coordinator", "Dropping %s:%s: no vendor timestamp", query.Ticker, query.Endpoint)
+			continue
+		}
+		ts := unixSeconds(rawTS)
+		// D2: this endpoint's own vendor time is aged against the batch's fetch
+		// time, not against a fresher sibling's timestamp. A stale endpoint's
+		// scalars and ladder must not be stored at the newer row time, so it
+		// contributes nothing at all.
+		if fetchedUnix > 0 && fetchedUnix-ts > float64(maxAge) {
+			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, query.Ticker+":"+query.Endpoint)
+			dcc.logf("coordinator", "Dropping %s:%s: stale by %.0fs (limit %ds)",
+				query.Ticker, query.Endpoint, fetchedUnix-ts, maxAge)
+			continue
+		}
+		// Keep each endpoint's own vendor timestamp alongside the merged row
+		// time, so a stale ladder is stored at its real time, not the newest.
+		m := endpointTS[query.Ticker]
+		if m == nil {
+			m = make(map[string]float64)
+			endpointTS[query.Ticker] = m
+		}
+		m[query.Endpoint] = ts
+		if !haveTS[query.Ticker] || ts > newest[query.Ticker] {
+			newest[query.Ticker] = ts
+			haveTS[query.Ticker] = true
 		}
 		endpointPayload := make(map[string]interface{})
 		hasProfile := false
