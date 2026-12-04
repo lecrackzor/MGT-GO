@@ -162,18 +162,39 @@ func (dw *DataWriter) runWriteQueue(ticker string, q *writeQueue) {
 	}
 }
 
+// writeAndRecord hands one sample to WriteDataEntry and counts a failure.
+//
+// It deliberately does NOT advance lastCommitted. WriteDataEntry only queues the
+// sample and, for a flush, starts the write in another goroutine, so returning
+// nil means "accepted", not "on disk". The commit is recorded by the flush that
+// actually wrote the row (recordCommitted, called from flushTicker), so a write
+// that never reaches disk cannot look healthy (D1).
 func (dw *DataWriter) writeAndRecord(req WriteRequest) {
 	if err := dw.WriteDataEntry(req.Ticker, req.Timestamp, req.Data, req.IsActive); err != nil {
 		dw.recordWriteError(req.Ticker)
 		dw.logf("error", "Write failed for %s: %v", req.Ticker, err)
+	}
+}
+
+// recordCommitted advances a ticker's newest committed vendor timestamp. It is
+// called only after flushDate has committed that sample's date, so a failed
+// flush leaves the previous value in place and the health chip can go stale.
+func (dw *DataWriter) recordCommitted(ticker string, writes []*PendingWrite) {
+	if len(writes) == 0 {
 		return
+	}
+	newest := writes[0].Timestamp
+	for _, w := range writes[1:] {
+		if w.Timestamp > newest {
+			newest = w.Timestamp
+		}
 	}
 	dw.healthMu.Lock()
 	if dw.lastCommitted == nil {
 		dw.lastCommitted = make(map[string]float64)
 	}
-	if req.Timestamp > dw.lastCommitted[req.Ticker] {
-		dw.lastCommitted[req.Ticker] = req.Timestamp
+	if newest > dw.lastCommitted[ticker] {
+		dw.lastCommitted[ticker] = newest
 	}
 	dw.healthMu.Unlock()
 }
@@ -330,6 +351,10 @@ func (dw *DataWriter) checkAndFlushPending() {
 		if dw.shouldFlush(ticker, false) {
 			dw.logf("writer", "Background flusher: triggering flush for %s", ticker)
 			if err := dw.FlushTicker(ticker); err != nil {
+				// A failed flush is the defect D1 was about: it used to be a log
+				// line only, so the health chip stayed green while nothing was
+				// being written.
+				dw.recordWriteError(ticker)
 				dw.logf("error", "Background flusher: flush failed for %s: %v", ticker, err)
 			}
 		}
@@ -446,6 +471,10 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 			ticker, pendingCount, isActive, !hasFlushHistory)
 		go func() {
 			if err := dw.FlushTicker(ticker); err != nil {
+				// Count it: this is the live path an active ticker always takes,
+				// and a real failure here must reach the health chip, not just
+				// the log (D1).
+				dw.recordWriteError(ticker)
 				dw.logf("error", "WriteDataEntry: ❌ Flush failed for %s: %v", ticker, err)
 			} else {
 				dw.logf("writer", "WriteDataEntry: ✅ Flush completed for %s", ticker)
@@ -619,6 +648,9 @@ func (dw *DataWriter) flushTicker(ticker string, force bool) (err error) {
 			break
 		}
 		committed[date] = true
+		// Only now is this batch's data on disk, so only now may the ticker be
+		// reported as committed up to these timestamps (D1).
+		dw.recordCommitted(ticker, writes)
 	}
 	if flushErr != nil {
 		dw.mu.Lock()

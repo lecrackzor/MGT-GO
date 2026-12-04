@@ -52,6 +52,50 @@ func TestWriterHealthTracksCommitAndErrors(t *testing.T) {
 	}
 }
 
+// D1: a real flush failure must reach the health counters. The injected-failure
+// test above proves the counters move when WriteDataEntry itself errors, but the
+// live path queues the sample and flushes asynchronously, so a flush that cannot
+// create its file used to be logged and nothing more: lastCommitted advanced on
+// queueing and writeErrors stayed 0, and the health chip never turned red.
+//
+// The data root's parent is a file, so the day folder cannot be created and
+// every flush is a genuine failure. After 1.5 s the failure must be counted and
+// no sample may be reported committed.
+func TestWriterHealthReportsRealFlushFailures(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "blocked")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settings := &config.Settings{DataDirectory: filepath.Join(blocker, "Tickers")}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	base := float64(time.Date(2026, 11, 17, 10, 0, 0, 0, et).Unix())
+	for i := 0; i < 3; i++ {
+		dw.Enqueue(WriteRequest{
+			Ticker:    "SPX",
+			Timestamp: base + float64(i),
+			Data:      map[string]interface{}{"spot": 7400.0 + float64(i)},
+			IsActive:  true,
+		})
+	}
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) && dw.WriterHealthSnapshot().WriteErrors["SPX"] == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h := dw.WriterHealthSnapshot()
+	if h.WriteErrors["SPX"] == 0 {
+		t.Fatalf("writeErrors = 0 after 1.5s with an unwritable root: a failed flush was logged but not counted")
+	}
+	if ts, ok := h.LastCommitted["SPX"]; ok {
+		t.Fatalf("lastCommitted = %v, want unset: no sample reached disk, so none is committed", ts)
+	}
+}
+
 func waitCommitted(t *testing.T, dw *DataWriter, ticker string, want float64) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
