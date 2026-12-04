@@ -472,7 +472,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 					continue
 				}
 				rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
-				mergeScalars(scalars, scalarRanks, sample.Timestamp, category.Endpoint, rowScalars)
+				mergeScalars(scalars, scalarRanks, sample.Timestamp, category.Endpoint, rowScalars, settings.APISubscriptionTiers)
 				if !config.KeepProfileEndpoint(settings, category.Endpoint) {
 					continue
 				}
@@ -729,7 +729,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			return nil
 		}
 		rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
-		mergeScalars(scalars, scalarRanks, sample.Timestamp, endpoint, rowScalars)
+		mergeScalars(scalars, scalarRanks, sample.Timestamp, endpoint, rowScalars, settings.APISubscriptionTiers)
 		if endpoint == "" || !config.KeepProfileEndpoint(settings, endpoint) {
 			return nil
 		}
@@ -854,7 +854,15 @@ func (m *Manager) state(settings *config.Settings) *stateStore {
 	return store
 }
 
-func mergeScalars(into map[float64]map[string]interface{}, ranks map[float64]map[string]int, ts float64, endpoint string, scalars map[string]interface{}) {
+// mergeScalars folds one recovered snapshot into the rows for a day, applying
+// the same shared-column rule the live coordinator uses (keepChartScalar): when
+// the account's tiers name a single owner for a chart column, only that
+// endpoint may write it. The archive visits classic and state files for the
+// same timestamp, and the state model reports these as 0 (or as the 1 DTE
+// level), so a rank-only merge lets state fill a column classic failed to
+// provide. A field with no fixed owner, or an empty endpoint (the non-zip
+// stream fallback), keeps last-write-wins.
+func mergeScalars(into map[float64]map[string]interface{}, ranks map[float64]map[string]int, ts float64, endpoint string, scalars map[string]interface{}, tiers []string) {
 	if len(scalars) == 0 {
 		return
 	}
@@ -869,21 +877,32 @@ func mergeScalars(into map[float64]map[string]interface{}, ranks map[float64]map
 		ranks[ts] = rowRanks
 	}
 	for key, value := range scalars {
-		// Shared chart columns (zero_gamma, spot, major levels) are owned by a
-		// specific endpoint, lowest rank winning. The archive visits classic and
-		// state files for the same timestamp, and the state model reports these
-		// as 0, so a plain merge would let state erase the classic value. An
-		// empty endpoint (the non-zip stream fallback) keeps last-write-wins.
 		if endpoint != "" {
 			if owners, owned := api.ChartScalarSource(key); owned {
-				rank, allowed := owners[endpoint]
-				if !allowed {
-					continue
+				if len(tiers) == 0 {
+					// No tier information: fall back to lowest-rank-present-wins,
+					// the same fallback keepChartScalar takes for a bare
+					// coordinator.
+					rank, allowed := owners[endpoint]
+					if !allowed {
+						continue
+					}
+					if prev, seen := rowRanks[key]; seen && rank >= prev {
+						continue
+					}
+					rowRanks[key] = rank
+				} else {
+					// Strict ownership: only the column's owner for these tiers
+					// may write it, and it writes each column once per timestamp.
+					owner, hasOwner := api.OwnerEndpoint(key, tiers)
+					if !hasOwner || endpoint != owner {
+						continue
+					}
+					if _, seen := rowRanks[key]; seen {
+						continue
+					}
+					rowRanks[key] = owners[endpoint]
 				}
-				if prev, seen := rowRanks[key]; seen && rank >= prev {
-					continue
-				}
-				rowRanks[key] = rank
 			}
 		}
 		row[key] = value

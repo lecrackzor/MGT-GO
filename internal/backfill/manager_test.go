@@ -440,6 +440,40 @@ func TestArchiveStateDoesNotOverwriteClassicZeroGamma(t *testing.T) {
 	}
 }
 
+// D5: recovery must share the live ownership rule. With classic+state tiers,
+// zero_gamma is owned by classic_zero; state_zero's value must not fill the
+// classic column, even when classic supplied nothing at that timestamp.
+func TestMergeScalarsDropsNonOwnerValue(t *testing.T) {
+	rows := map[float64]map[string]interface{}{}
+	ranks := map[float64]map[string]int{}
+	const ts = 1000.0
+	// Only state_zero reports a value at this timestamp.
+	mergeScalars(rows, ranks, ts, "state_zero", map[string]interface{}{"zero_gamma": 7100.0}, []string{"classic", "state"})
+
+	if v, ok := rows[ts]["zero_gamma"]; ok {
+		t.Fatalf("zero_gamma = %v, want unset: state_zero is not the classic owner", v)
+	}
+}
+
+// D5: the owner still writes, and a field with no fixed owner is kept from
+// either endpoint. This proves the ownership filter is targeted, not a blanket
+// drop.
+func TestMergeScalarsKeepsOwnerAndUnsharedFields(t *testing.T) {
+	rows := map[float64]map[string]interface{}{}
+	ranks := map[float64]map[string]int{}
+	const ts = 2000.0
+	// put_call_ratio is not in api.ChartScalarSource, so it has no fixed owner.
+	mergeScalars(rows, ranks, ts, "state_zero", map[string]interface{}{"zero_gamma": 7100.0, "put_call_ratio": 0.8}, []string{"classic", "state"})
+	mergeScalars(rows, ranks, ts, "classic_zero", map[string]interface{}{"zero_gamma": 345.5}, []string{"classic", "state"})
+
+	if got := rows[ts]["zero_gamma"]; got != 345.5 {
+		t.Fatalf("zero_gamma = %v, want 345.5 from the classic owner", got)
+	}
+	if got := rows[ts]["put_call_ratio"]; got != 0.8 {
+		t.Fatalf("put_call_ratio = %v, want 0.8 (no fixed owner keeps last-write-wins)", got)
+	}
+}
+
 // buildTwoCategoryArchive builds an archive zip with one gzipped JSON entry per
 // category, so the same timestamp is visited through two endpoints in order.
 type archiveEntry struct {

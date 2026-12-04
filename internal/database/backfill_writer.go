@@ -72,6 +72,15 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 			rows[i].Scalars = make(map[string]interface{}, 1)
 		}
 		rows[i].Scalars["src"] = source
+		// A level column's literal 0 is the vendor's placeholder, not a price
+		// (MGT-004). The live path drops it in splitCollectedFields; the recovery
+		// path must drop it too, or a recovered row stores a 0 that draws as a
+		// gap on read and blocks a later real value.
+		for field, value := range rows[i].Scalars {
+			if keep, _ := dropPlaceholderZero(field, value); !keep {
+				delete(rows[i].Scalars, field)
+			}
+		}
 	}
 	path := dw.getDBPath(ticker, date)
 	db, err := dw.pool.GetConnection(path, false)
