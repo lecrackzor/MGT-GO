@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -1215,20 +1216,40 @@ func mergeProfiles(earlier, later map[string]interface{}) map[string]interface{}
 	return out
 }
 
+// gzipPools reuse the encoder and its buffer across calls. gzipJSON runs once
+// per ladder per flush; without pooling each call allocated a fresh 32 KB
+// compressor window and a fresh buffer, which dominated the write benchmark's
+// allocation profile (MGT-031).
+var (
+	gzipWriterPool = sync.Pool{New: func() interface{} { return gzip.NewWriter(io.Discard) }}
+	gzipBufferPool = sync.Pool{New: func() interface{} { return new(bytes.Buffer) }}
+)
+
 func gzipJSON(value interface{}) ([]byte, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal profiles: %w", err)
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	buf := gzipBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(buf)
 	if _, err := gz.Write(payload); err != nil {
+		gzipWriterPool.Put(gz)
+		gzipBufferPool.Put(buf)
 		return nil, fmt.Errorf("failed to compress profiles: %w", err)
 	}
 	if err := gz.Close(); err != nil {
+		gzipWriterPool.Put(gz)
+		gzipBufferPool.Put(buf)
 		return nil, fmt.Errorf("failed to close gzip writer: %w", err)
 	}
-	return buf.Bytes(), nil
+	// Copy before returning the buffer: the caller keeps the bytes past this call.
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	gzipWriterPool.Put(gz)
+	gzipBufferPool.Put(buf)
+	return out, nil
 }
 
 // ensureSchema creates the table and any new columns, then remembers that set
