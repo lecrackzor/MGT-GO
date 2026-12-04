@@ -24,6 +24,59 @@ func (c *Client) longClient() *http.Client {
 	return &http.Client{Transport: c.httpClient.Transport}
 }
 
+// historyRequestTimeout is the per-ticker deadline for a history or archive
+// request. A whole session archive can take a while to fetch and spool, but a
+// pass must always return; without a bound a stalled stream holds the worker
+// forever and wg.Wait() never finishes.
+const historyRequestTimeout = 10 * time.Minute
+
+// historyReadIdleTimeout aborts a body that stops producing bytes for this
+// long. A stream that sent headers and then went silent is a stalled
+// connection, not a slow download, so it must not wait out the full deadline.
+const historyReadIdleTimeout = 5 * time.Second
+
+// idleWatchdog wraps a response body and cancels the request when no bytes
+// arrive within idle. It keeps a live-but-slow stream alive because the timer
+// resets on every chunk, and turns a stalled stream into a read error so the
+// caller's deadline is not the only thing standing between it and a hang.
+type idleWatchdog struct {
+	body   io.ReadCloser
+	timer  *time.Timer
+	idle   time.Duration
+	cancel context.CancelFunc
+}
+
+func newIdleWatchdog(body io.ReadCloser, idle time.Duration, cancel context.CancelFunc) *idleWatchdog {
+	return &idleWatchdog{
+		body:   body,
+		timer:  time.AfterFunc(idle, cancel),
+		idle:   idle,
+		cancel: cancel,
+	}
+}
+
+func (w *idleWatchdog) Read(p []byte) (int, error) {
+	n, err := w.body.Read(p)
+	if n > 0 {
+		w.timer.Reset(w.idle)
+	}
+	if err != nil {
+		w.timer.Stop()
+	}
+	return n, err
+}
+
+func (w *idleWatchdog) Close() error {
+	w.timer.Stop()
+	return w.body.Close()
+}
+
+// stop disarms the idle timer once the body is fully read, so a long parse of
+// the spooled file is not mistaken for a stalled stream.
+func (w *idleWatchdog) stop() {
+	w.timer.Stop()
+}
+
 // HistorySample is one recovered snapshot. Payload keeps the decoded scalar
 // fields and the raw ladders, ready for SplitBackfillSample.
 type HistorySample struct {
@@ -49,6 +102,8 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, historyRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -69,7 +124,7 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 	}
 
 	var samples []HistorySample
-	err = parseHistoryStream(resp.Body, func(sample HistorySample) error {
+	err = parseHistoryStream(newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel), func(sample HistorySample) error {
 		samples = append(samples, sample)
 		return nil
 	})
@@ -97,6 +152,8 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 		return "", &SubscriptionError{Endpoint: "hist/eod", Message: "API key is not configured"}
 	}
 	url := fmt.Sprintf("%s/hist/eod/%s", c.getBaseURL(), ticker)
+	ctx, cancel := context.WithTimeout(ctx, historyRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
@@ -110,7 +167,8 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 	if err != nil {
 		return "", fmt.Errorf("archive request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	body := newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel)
+	defer body.Close()
 	if err := historyStatusError(resp, "hist/eod"); err != nil {
 		return "", err
 	}
@@ -128,10 +186,13 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 	// once; the file also lets zip.NewReader seek without a full copy. The cap
 	// still bounds it.
 	const maxArchiveBytes = 512 << 20
-	spooled, size, err := spoolToTempFile(resp.Body, maxArchiveBytes)
+	spooled, size, err := spoolToTempFile(body, maxArchiveBytes)
 	if err != nil {
 		return archiveDate, err
 	}
+	// The body is fully spooled; disarm the watchdog so the parse of the local
+	// file cannot be mistaken for an idle stream.
+	body.stop()
 	defer func() {
 		spooled.Close()
 		os.Remove(spooled.Name())
