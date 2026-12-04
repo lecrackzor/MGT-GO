@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,6 +35,21 @@ import (
 // ladderScanLimit mirrors the loader's widest keyframe search. A chain longer
 // than this cannot be rebuilt, which is the keyframe_missing condition.
 const ladderScanLimit = 20000
+
+// basisPairs are the futures/cash ticker pairs whose daily mean basis the audit
+// reports. MGT-027 found that classic_zero carries no contract, expiry or basis
+// field, so the basis has to be derived: futures.spot - cash.spot on rows that
+// share a timestamp.
+var basisPairs = [][2]string{
+	{"ES_SPX", "SPX"},
+	{"NQ_NDX", "NDX"},
+}
+
+// basisRollThreshold is how far the daily mean basis may move from the previous
+// day with a basis before the day is flagged possible_roll. A quarterly roll
+// steps the ES/NDX basis by tens of points; ordinary day-to-day drift is well
+// under a point (ES_SPX was +0.57 from 12-01 to 12-02).
+const basisRollThreshold = 5.0
 
 // FileReport is one database file's audit.
 type FileReport struct {
@@ -92,6 +108,31 @@ type Report struct {
 type DayReport struct {
 	Date  string       `json:"date"`
 	Files []FileReport `json:"files"`
+	// Basis is one entry per futures/cash pair whose two files both exist that
+	// day. It is only computed when both tickers pass --ticker, so a filtered
+	// run does not silently compare a pair it was told to ignore.
+	Basis []BasisReport `json:"basis,omitempty"`
+
+	// dir is the folder this day was read from. The folder prefix is not fixed
+	// ("Tickers " today, but dayFolders accepts any), so the basis pass uses the
+	// real path rather than rebuilding a name from the date.
+	dir string
+}
+
+// BasisReport is the daily mean of futures.spot - cash.spot for one pair.
+type BasisReport struct {
+	Futures  string  `json:"futures"`
+	Cash     string  `json:"cash"`
+	Mean     float64 `json:"mean"`
+	Min      float64 `json:"min"`
+	Max      float64 `json:"max"`
+	Shared   int64   `json:"shared_timestamps"`
+	PrevMean float64 `json:"prev_mean,omitempty"`
+	Delta    float64 `json:"delta_from_prev,omitempty"`
+	// PossibleRoll is set when |delta_from_prev| exceeds basisRollThreshold,
+	// which is what a quarterly contract roll looks like in the derived series.
+	PossibleRoll bool   `json:"possible_roll,omitempty"`
+	Note         string `json:"note,omitempty"`
 }
 
 func main() {
@@ -163,6 +204,11 @@ func main() {
 	close(jobs)
 	wg.Wait()
 
+	// The basis needs both files of a pair, so it is computed here rather than
+	// inside the per-folder worker. Reports are in date order, so the previous
+	// day's mean for each pair is simply the last one seen.
+	fillBasis(reports, want)
+
 	report := Report{Summary: buildSummary(reports), Days: reports}
 	blob, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
@@ -182,6 +228,152 @@ func main() {
 	os.Stdout.Write(blob)
 }
 
+// fillBasis adds a BasisReport for each pair whose both tickers pass the filter
+// and whose two files exist that day, then marks a day possible_roll when its
+// mean moved more than basisRollThreshold from the previous day that had a
+// basis for the same pair.
+//
+// days must be in ascending date order; the walk relies on that.
+func fillBasis(days []DayReport, want func(string) bool) {
+	prev := map[string]float64{}    // pair key -> previous mean
+	prevDate := map[string]string{} // pair key -> previous date
+	for i := range days {
+		folder := days[i].dir
+		if folder == "" {
+			continue
+		}
+		for _, pair := range basisPairs {
+			futures, cash := pair[0], pair[1]
+			if !want(futures) || !want(cash) {
+				continue
+			}
+			futPath := filepath.Join(folder, futures+".db")
+			cashPath := filepath.Join(folder, cash+".db")
+			if !fileExists(futPath) || !fileExists(cashPath) {
+				continue
+			}
+			mean, min, max, shared, err := dailyBasis(futPath, cashPath)
+			if err != nil {
+				days[i].Basis = append(days[i].Basis, BasisReport{
+					Futures: futures, Cash: cash, Note: "skipped: " + err.Error(),
+				})
+				continue
+			}
+			b := BasisReport{
+				Futures: futures, Cash: cash,
+				Mean: round4(mean), Min: round4(min), Max: round4(max),
+				Shared: shared,
+			}
+			key := futures + "/" + cash
+			if pm, ok := prev[key]; ok {
+				b.PrevMean = round4(pm)
+				b.Delta = round4(mean - pm)
+				if math.Abs(mean-pm) > basisRollThreshold {
+					b.PossibleRoll = true
+					b.Note = fmt.Sprintf("mean basis moved %.2f from %s (threshold %.1f)",
+						mean-pm, prevDate[key], basisRollThreshold)
+				}
+			}
+			prev[key] = mean
+			prevDate[key] = days[i].Date
+			days[i].Basis = append(days[i].Basis, b)
+		}
+	}
+}
+
+// dailyBasis returns the mean, min and max of futures.spot - cash.spot over the
+// timestamps the two files share, plus how many rows matched.
+//
+// Only rows where both spots are present and non-zero count: a zero spot is not
+// a price, so including it would tilt the mean by the whole index level. Rows
+// are joined on the exact timestamp, which is how the two files are written
+// (same poll, same vendor timestamp).
+func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared int64, err error) {
+	fdb, err := database.NewDBConnection(futuresPath)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer fdb.Close()
+	cdb, err := database.NewDBConnection(cashPath)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer cdb.Close()
+
+	cash, err := spotByTimestamp(cdb)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	rows, err := fdb.Query(`SELECT timestamp, spot FROM ticker_data WHERE spot IS NOT NULL ORDER BY timestamp ASC`)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer rows.Close()
+
+	sum := 0.0
+	min, max = math.Inf(1), math.Inf(-1)
+	for rows.Next() {
+		var ts, spot float64
+		if err := rows.Scan(&ts, &spot); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		if spot == 0 {
+			continue
+		}
+		c, ok := cash[int64(ts)]
+		if !ok || c == 0 {
+			continue
+		}
+		d := spot - c
+		sum += d
+		shared++
+		min = math.Min(min, d)
+		max = math.Max(max, d)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if shared == 0 {
+		return 0, 0, 0, 0, fmt.Errorf("no shared timestamps with a non-zero spot")
+	}
+	return sum / float64(shared), min, max, shared, nil
+}
+
+// spotByTimestamp reads a chart file's non-null spots keyed by integer second.
+func spotByTimestamp(db *sql.DB) (map[int64]float64, error) {
+	if ok, err := tableExists(db, "ticker_data"); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, fmt.Errorf("no ticker_data table")
+	}
+	rows, err := db.Query(`SELECT timestamp, spot FROM ticker_data WHERE spot IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]float64)
+	for rows.Next() {
+		var ts, spot float64
+		if err := rows.Scan(&ts, &spot); err != nil {
+			return nil, err
+		}
+		out[int64(ts)] = spot
+	}
+	return out, rows.Err()
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// round4 keeps the JSON readable without losing the sub-point precision that
+// separates a real roll from ordinary drift.
+func round4(v float64) float64 {
+	return math.Round(v*10000) / 10000
+}
+
 // buildSummary rolls the day objects up per ticker and lists the days that need
 // a second look, plus day folders that hold no database at all.
 func buildSummary(days []DayReport) Summary {
@@ -199,6 +391,13 @@ func buildSummary(days []DayReport) Summary {
 			continue
 		}
 		dayWarn := false
+		// A basis that jumped is a warning too: it means the futures contract
+		// probably rolled and the derived series needs a second look.
+		for _, b := range day.Basis {
+			if b.PossibleRoll {
+				dayWarn = true
+			}
+		}
 		for _, f := range day.Files {
 			if f.Error != "" || f.CrossDate || f.OutOfSession > 0 || f.NonMonotonic > 0 ||
 				f.Duplicates > 0 || f.KeyframeMissing > 0 || f.AllValuesNull > 0 {
@@ -337,7 +536,7 @@ type dayFolder struct {
 // auditDay audits one day folder: every <T>.db and <T>.profiles.db that passes
 // the ticker filter.
 func auditDay(folder dayFolder, want func(string) bool) DayReport {
-	day := DayReport{Date: folder.dateS, Files: []FileReport{}}
+	day := DayReport{Date: folder.dateS, Files: []FileReport{}, dir: folder.path}
 	entries, err := os.ReadDir(folder.path)
 	if err != nil {
 		return day

@@ -51,9 +51,19 @@ response.
 ## What this means for the futures work
 
 - MGT-027's probe is answered: the vendor does not expose a contract field, so
-  MGT-028's fallback (derive the basis from `ES_SPX.spot - SPX.spot`, flag a
-  roll when the daily mean basis steps more than 5 points) is the only route
-  left, and it is still to be written.
-- No basis number is recorded here, because none is in the payload and a
-  guessed one would be wrong. If a basis is wanted in this doc, compute it from
-  a day where both `ES_SPX` and `SPX` were collected, and say which day.
+  MGT-028's fallback is the route taken. `mgt-audit` now derives the basis from
+  `futures.spot - cash.spot` and flags a day `possible_roll` when the daily mean
+  moves more than 5 points from the previous day that had a basis.
+- No basis number comes from the payload (there is none to read), so the audit
+  derives it. Measured with `mgt-audit` on the archived sessions where both legs
+  exist:
+
+  | Session | Pair | Mean basis | Min / max | Shared rows |
+  |---|---|---|---|---|
+  | 2026-12-01 | ES_SPX / SPX | **10.3029** | 8.40 / 11.69 | 14,155 |
+  | 2026-12-02 | ES_SPX / SPX | **10.8749** | 8.99 / 12.99 | 23,374 |
+  | 2026-12-01 | NQ_NDX / NDX | 40.9802 | 32.10 / 53.14 | 14,103 |
+  | 2026-12-02 | NQ_NDX / NDX | 41.4787 | 28.04 / 49.44 | 23,360 |
+
+  The day-over-day move was +0.57 (ES) and +0.50 (NQ), both under the 5-point
+  `possible_roll` threshold, so neither 12-01 nor 12-02 is flagged.

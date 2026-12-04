@@ -236,3 +236,157 @@ func TestImmutableDSNHidesDriveLetter(t *testing.T) {
 		t.Skip("not windows")
 	}
 }
+
+// seedSpots writes a chart file holding one spot per timestamp. It is separate
+// from seedChart because the basis needs spot, not zero_gamma.
+func seedSpots(t *testing.T, path string, rows map[float64]float64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE ticker_data (timestamp REAL PRIMARY KEY, spot REAL)`); err != nil {
+		t.Fatal(err)
+	}
+	for ts, spot := range rows {
+		if _, err := db.Exec(`INSERT INTO ticker_data (timestamp, spot) VALUES (?, ?)`, ts, spot); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// MGT-028: the basis is the mean of futures.spot - cash.spot over shared
+// timestamps, and a day whose mean steps by more than 5 points from the previous
+// day that had a basis is flagged possible_roll.
+func TestBasisAndRollFlag(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := func(y int, m time.Month, d int) float64 {
+		return float64(time.Date(y, m, d, 10, 0, 0, 0, loc).Unix())
+	}
+
+	// Three sessions. ES trades exactly 10 points over SPX on the first two and
+	// 35 over on the third: a 25-point step, the synthetic roll the task asks for.
+	type session struct {
+		futures, cash time.Time
+		basis         float64
+	}
+	sessions := []session{
+		{time.Date(2026, 11, 30, 0, 0, 0, 0, loc), time.Date(2026, 11, 30, 0, 0, 0, 0, loc), 10},
+		{time.Date(2026, 12, 1, 0, 0, 0, 0, loc), time.Date(2026, 12, 1, 0, 0, 0, 0, loc), 10},
+		{time.Date(2026, 12, 2, 0, 0, 0, 0, loc), time.Date(2026, 12, 2, 0, 0, 0, 0, loc), 35},
+	}
+	for _, s := range sessions {
+		dir := filepath.Join(root, "Tickers "+s.futures.Format("01.02.2006"))
+		cashSpot := 7000.0
+		futSpot := cashSpot + s.basis
+		seedSpots(t, filepath.Join(dir, "SPX.db"), map[float64]float64{
+			day(s.cash.Year(), s.cash.Month(), s.cash.Day()): cashSpot,
+			// A second, non-matching timestamp proves the join is per timestamp,
+			// not a row-by-row zip.
+			day(s.cash.Year(), s.cash.Month(), s.cash.Day()) + 3600: cashSpot,
+		})
+		seedSpots(t, filepath.Join(dir, "ES_SPX.db"), map[float64]float64{
+			day(s.futures.Year(), s.futures.Month(), s.futures.Day()): futSpot,
+		})
+	}
+
+	folders, err := dayFolders(root)
+	if err != nil || len(folders) != len(sessions) {
+		t.Fatalf("folders = %d err = %v, want %d", len(folders), err, len(sessions))
+	}
+	reports := make([]DayReport, len(folders))
+	for i, f := range folders {
+		reports[i] = DayReport{Date: f.dateS, dir: f.path}
+	}
+	fillBasis(reports, tickerFilter(""))
+
+	if len(reports) != 3 {
+		t.Fatalf("reports = %d", len(reports))
+	}
+	// First two days: 10, no previous on day one, no roll either day.
+	if len(reports[0].Basis) != 1 || reports[0].Basis[0].Mean != 10 {
+		t.Fatalf("day0 basis = %+v, want mean 10", reports[0].Basis)
+	}
+	if reports[0].Basis[0].PossibleRoll {
+		t.Fatal("first day flagged as a roll; there is no previous basis")
+	}
+	if reports[1].Basis[0].Delta != 0 || reports[1].Basis[0].PossibleRoll {
+		t.Fatalf("day1 = %+v, want no move and no roll", reports[1].Basis[0])
+	}
+	// Third day: 35 vs 10 is a 25-point step, over the 5-point threshold.
+	third := reports[2].Basis[0]
+	if !third.PossibleRoll {
+		t.Fatalf("day2 = %+v, want possible_roll", third)
+	}
+	if third.Mean != 35 || third.Delta != 25 {
+		t.Fatalf("day2 mean/delta = %v/%v, want 35/25", third.Mean, third.Delta)
+	}
+	if !strings.Contains(third.Note, "2026-12-01") {
+		t.Fatalf("roll note should name the previous day, got %q", third.Note)
+	}
+}
+
+// A pair is only compared when both of its tickers pass --ticker, so a filtered
+// run does not compute a basis it was told to ignore.
+func TestBasisRespectsTickerFilter(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	ts := float64(time.Date(2026, 12, 2, 10, 0, 0, 0, loc).Unix())
+	dir := filepath.Join(root, "Tickers 12.02.2026")
+	seedSpots(t, filepath.Join(dir, "SPX.db"), map[float64]float64{ts: 7000})
+	seedSpots(t, filepath.Join(dir, "ES_SPX.db"), map[float64]float64{ts: 7010})
+
+	reports := []DayReport{{Date: "2026-12-02", dir: dir}}
+	fillBasis(reports, tickerFilter("ES_SPX"))
+	if len(reports[0].Basis) != 0 {
+		t.Fatalf("basis computed for a pair whose cash ticker was filtered out: %+v", reports[0].Basis)
+	}
+}
+
+// A possible_roll day must surface in days_with_warnings even when every file
+// on it is otherwise clean, or the flag would never be read.
+func TestPossibleRollWarns(t *testing.T) {
+	days := []DayReport{
+		{Date: "2026-12-01", Files: []FileReport{{Ticker: "SPX", Kind: "chart", Rows: 1}}},
+		{Date: "2026-12-02", Files: []FileReport{{Ticker: "SPX", Kind: "chart", Rows: 1}},
+			Basis: []BasisReport{{Futures: "ES_SPX", Cash: "SPX", Mean: 35, PossibleRoll: true}}},
+	}
+	sum := buildSummary(days)
+	if strings.Join(sum.DaysWarning, ",") != "2026-12-02" {
+		t.Fatalf("days_with_warnings = %v, want only 2026-12-02", sum.DaysWarning)
+	}
+}
+
+// A zero spot is not a price: it must not enter the mean.
+func TestBasisSkipsZeroSpot(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	base := time.Date(2026, 12, 2, 10, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers 12.02.2026")
+	seedSpots(t, filepath.Join(dir, "SPX.db"), map[float64]float64{
+		float64(base.Unix()):     7000,
+		float64(base.Unix() + 1): 0, // vendor placeholder, must be skipped
+	})
+	seedSpots(t, filepath.Join(dir, "ES_SPX.db"), map[float64]float64{
+		float64(base.Unix()):     7010,
+		float64(base.Unix() + 1): 7011,
+	})
+
+	reports := []DayReport{{Date: "2026-12-02", dir: dir}}
+	fillBasis(reports, tickerFilter(""))
+	if len(reports[0].Basis) != 1 {
+		t.Fatalf("basis = %+v", reports[0].Basis)
+	}
+	b := reports[0].Basis[0]
+	if b.Shared != 1 {
+		t.Fatalf("shared = %d, want 1 (the zero-spot row skipped)", b.Shared)
+	}
+	if b.Mean != 10 {
+		t.Fatalf("mean = %v, want 10", b.Mean)
+	}
+}
