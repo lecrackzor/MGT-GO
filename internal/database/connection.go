@@ -52,6 +52,18 @@ type ConnectionPool struct {
 	cleanupTimer    *time.Timer
 	stopCleanup     chan struct{}
 	closeOnce       sync.Once
+
+	// openGates serializes opening one file, so two callers never run
+	// configureConnection on the same path at once. Guarded by mu.
+	openGates map[string]*openGate
+}
+
+// openGate is a per-path mutex with a waiter count, so the gate can be dropped
+// from the pool once the last opener finishes and the pool does not accumulate
+// one lock per file ever opened.
+type openGate struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type pooledConnection struct {
@@ -71,6 +83,7 @@ func NewConnectionPool(maxSize int, idleTimeout, cleanupInterval time.Duration) 
 		idleTimeout:     idleTimeout,
 		cleanupInterval: cleanupInterval,
 		stopCleanup:     make(chan struct{}),
+		openGates:       make(map[string]*openGate),
 	}
 
 	// Start periodic cleanup
@@ -118,6 +131,28 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 		p.mu.Unlock()
 	}
 
+	// Serialize the open for this path. Without this gate, two callers that
+	// both miss the map above (the handle is published only after opening, so
+	// the window between the miss and the publish is wide) open the same file
+	// at once and each runs configureConnection's PRAGMA journal_mode=WAL on
+	// it. Switching a fresh file to WAL takes a write lock; the second open
+	// then fails SQLITE_BUSY. The gate makes "one file never has competing
+	// write handles" true for the open itself, which is where the comment
+	// below always claimed it held.
+	gate := p.acquireOpenGate(filepath)
+	defer p.releaseOpenGate(filepath, gate)
+
+	// A concurrent opener may have published the handle while this caller
+	// waited for the gate; reuse it instead of opening a second one.
+	p.mu.Lock()
+	if cur, ok := p.connections[filepath]; ok {
+		cur.lastUsed = time.Now()
+		db := cur.db
+		p.mu.Unlock()
+		return db, nil
+	}
+	p.mu.Unlock()
+
 	db, err := p.openConnection(filepath, readOnly)
 	if err != nil {
 		return nil, err
@@ -137,6 +172,32 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 	}
 	p.mu.Unlock()
 	return db, nil
+}
+
+// acquireOpenGate returns the per-path gate held until releaseOpenGate. The
+// gate is ref-counted under the pool lock so it is dropped once no opener is
+// waiting, and the pool does not keep one mutex per file ever opened.
+func (p *ConnectionPool) acquireOpenGate(path string) *openGate {
+	p.mu.Lock()
+	g := p.openGates[path]
+	if g == nil {
+		g = &openGate{}
+		p.openGates[path] = g
+	}
+	g.refs++
+	p.mu.Unlock()
+	g.mu.Lock()
+	return g
+}
+
+func (p *ConnectionPool) releaseOpenGate(path string, g *openGate) {
+	g.mu.Unlock()
+	p.mu.Lock()
+	g.refs--
+	if g.refs == 0 {
+		delete(p.openGates, path)
+	}
+	p.mu.Unlock()
 }
 
 // openConnection opens one file outside the pool lock.
