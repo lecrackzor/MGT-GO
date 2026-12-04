@@ -8,8 +8,8 @@ import (
 )
 
 var (
-	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
-	getDiskFreeSpaceExWProc  = kernel32.NewProc("GetDiskFreeSpaceExW")
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	getDiskFreeSpaceExWProc = kernel32.NewProc("GetDiskFreeSpaceExW")
 )
 
 // freeBytesOnVolume reports the free bytes available to the calling user on the
