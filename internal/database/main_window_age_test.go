@@ -94,19 +94,50 @@ func TestMainWindowFallbackWithinWindowCarriesItsAge(t *testing.T) {
 	}
 }
 
-// A field present in the newest row reports the newest row's own as-of.
-func TestMainWindowPresentFieldAsOfIsNewestRow(t *testing.T) {
-	_, dl, date, ticker := seedMainWindow(t, map[float64]interface{}{
-		0:   5000.0,
-		100: 5010.0,
-	})
-	data, err := dl.LoadTickerData(ticker, date)
+// D2 display: a field present in the newest row reports the time of the
+// endpoint that WROTE it, not the newest row's time.
+//
+// This test used to be TestMainWindowPresentFieldAsOfIsNewestRow and asserted
+// that spot_asof == the newest row timestamp. That encoded the defect: when a
+// fresh endpoint set the row time and a stale one supplied spot, the main
+// window showed spot as fresh. The assertion now requires the owner's time,
+// carried in spot_ts.
+func TestMainWindowPresentFieldAsOfIsOwnerTime(t *testing.T) {
+	dir := t.TempDir()
+	settings := &config.Settings{DataDirectory: filepath.Join(dir, "Tickers")}
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	base := float64(time.Date(2026, 11, 17, 10, 0, 0, 0, et).Unix())
+
+	// The row is stamped at base+100 (a fresh endpoint), but spot's owner
+	// answered at base: the field is 100 s old even though the row is not.
+	ownerTS := base
+	rowTS := base + 100
+	dw.mu.Lock()
+	dw.pendingWrites["SPX"] = []*PendingWrite{{
+		Ticker:    "SPX",
+		Timestamp: rowTS,
+		Scalars:   map[string]interface{}{"spot": 5010.0, "spot_ts": ownerTS},
+		Date:      date,
+	}}
+	dw.mu.Unlock()
+	if err := dw.FlushTicker("SPX"); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+	data, err := dl.LoadTickerData("SPX", date)
 	if err != nil {
 		t.Fatal(err)
 	}
-	newestTS, _ := data["timestamp"].([]interface{})
 	asof, _ := data["spot_asof"].([]interface{})
-	if len(asof) != 1 || asof[0] != newestTS[0] {
-		t.Fatalf("spot_asof = %#v, want newest row %v", data["spot_asof"], newestTS[0])
+	if len(asof) != 1 {
+		t.Fatalf("spot_asof missing: %#v", data["spot_asof"])
+	}
+	if got := asof[0].(float64); got != ownerTS {
+		t.Fatalf("spot_asof = %v, want the owner's time %v (row time is %v)", got, ownerTS, rowTS)
 	}
 }

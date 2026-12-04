@@ -610,6 +610,11 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 	// carried out of the merge under "_endpoint_ts" so the writer can stamp
 	// each ladder correctly.
 	endpointTS := make(map[string]map[string]float64)
+	// Per-ticker map of scalar field -> the vendor timestamp of the endpoint
+	// that wrote it. It is carried out under "_scalar_ts" and stored per row, so
+	// the main window can show a field's age from its own owner rather than the
+	// newest sample's (D2 display).
+	scalarTS := make(map[string]map[string]float64)
 
 	fetchedUnix := 0.0
 	if !fetchedAt.IsZero() {
@@ -677,6 +682,12 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 			endpointPayload[key] = value
 			if allowed, _ := keepChartScalar(scalarRank, query.Ticker, query.Endpoint, key, dcc.tiers()); allowed {
 				data[key] = value
+				m := scalarTS[query.Ticker]
+				if m == nil {
+					m = make(map[string]float64)
+					scalarTS[query.Ticker] = m
+				}
+				m[key] = ts
 			}
 		}
 		if hasProfile {
@@ -708,6 +719,11 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 		// writer reads and removes it; it must never be stored as a scalar.
 		if m := endpointTS[ticker]; len(m) > 0 {
 			data["_endpoint_ts"] = m
+		}
+		// Each scalar's owning endpoint time, for the main window's per-field
+		// age. The writer reads and removes it, storing it as "<field>_ts".
+		if m := scalarTS[ticker]; len(m) > 0 {
+			data["_scalar_ts"] = m
 		}
 	}
 

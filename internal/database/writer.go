@@ -1163,8 +1163,24 @@ func splitCollectedFieldsCounted(data map[string]interface{}) (map[string]interf
 		}
 	}
 
+	// Each scalar's owning endpoint timestamp (D2 display). Stored beside the
+	// value as "<field>_ts" so the loader can report a field's age from the
+	// endpoint that wrote it, not from the newest sample. Only fields actually
+	// present in this sample get a time; a column with no value has no owner.
+	if m, ok := data["_scalar_ts"].(map[string]float64); ok {
+		for field, ts := range m {
+			if ts <= 0 {
+				continue
+			}
+			if _, present := data[field]; !present {
+				continue
+			}
+			scalars[field+"_ts"] = ts
+		}
+	}
+
 	for key, value := range data {
-		if key == "profiles" || key == "timestamp" || key == "ticker" || key == "_response_headers" || key == "_response_time" {
+		if key == "profiles" || key == "timestamp" || key == "ticker" || key == "_response_headers" || key == "_response_time" || key == "_scalar_ts" || key == "_endpoint_ts" {
 			continue
 		}
 		switch v := value.(type) {

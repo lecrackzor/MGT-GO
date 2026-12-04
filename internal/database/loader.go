@@ -414,6 +414,11 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		"major_pos_vol", // Positive gamma
 		"major_neg_vol", // Negative gamma
 	}
+	// Each scalar's owning-endpoint time, written beside the value (D2 display).
+	// A field's age must come from the endpoint that wrote it, not from the
+	// newest sample. These are optional: an older file has none, and the row
+	// time is used as the fallback.
+	scalarColumns := []string{"spot", "zero_gamma", "major_pos_vol", "major_neg_vol"}
 
 	existingColumns, err := dl.tableColumnsCached(db, dbPath, requiredColumns)
 	if err != nil {
@@ -440,6 +445,19 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 			emptyData[col] = []interface{}{}
 		}
 		return emptyData, nil
+	}
+
+	// Each scalar's owner time is optional: a file written before D2 display has
+	// no "<field>_ts" column. Add the ones that exist to the projection so the
+	// scan stays positional; a missing one leaves that field on the row time.
+	tsColumns := make(map[string]int, len(scalarColumns))
+	for _, field := range scalarColumns {
+		name := field + "_ts"
+		if !existingColumns[name] {
+			continue
+		}
+		tsColumns[field] = len(existingRequiredColumns)
+		existingRequiredColumns = append(existingRequiredColumns, name)
 	}
 
 	// A row outside the session belongs to another date, not this folder. It is
@@ -533,6 +551,11 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 			result[col] = []interface{}{values[i]}
 			continue
 		}
+		// A "<field>_ts" column is not a value: it is the owner time handled
+		// below, so skip it in the value loop.
+		if strings.HasSuffix(col, "_ts") {
+			continue
+		}
 		v := values[i]
 		if f, ok := v.(float64); ok {
 			if lv := levelValue(col, f); math.IsNaN(lv) {
@@ -541,7 +564,16 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		}
 		result[col] = []interface{}{v}
 		if v != nil {
-			result[col+"_asof"] = []interface{}{rowTS}
+			// D2 display: a field's age is its OWN endpoint's time, not the
+			// newest sample's. Fall back to the row time only when the file has
+			// no per-field time for it.
+			asof := rowTS
+			if idx, ok := tsColumns[col]; ok {
+				if ts, ok := values[idx].(float64); ok && ts > 0 {
+					asof = ts
+				}
+			}
+			result[col+"_asof"] = []interface{}{asof}
 		} else {
 			missing = append(missing, col)
 		}
