@@ -18,6 +18,20 @@ import (
 	"market-terminal/internal/utils"
 )
 
+// eodWorkers is how many tickers the archive pass works on at once.
+//
+// The pass is parse-bound, not download-bound: measured 2026-12-04, an 85 MB
+// archive fetches in ~3.3 s but expands to 1.94 GB of JSON, and the app spent
+// ~123 s on that ticker (roughly 100x the download). Two workers left most of
+// this host's cores idle, which is why a 59-ticker day took about an hour.
+//
+// Concurrency was measured up to 16 in flight with no 429 from the vendor; the
+// download-only throughput peaked around 8 (40 MB/s) and fell at 12, but the
+// full pass is CPU-bound, so 16 uses the cores rather than the pipe. Lower it
+// if memory pressure appears: each worker can hold 512 MB of temp file plus its
+// per-ticker decoded maps.
+const eodWorkers = 16
+
 // Report is the outcome of one recovery pass.
 type Report struct {
 	Phase       string    `json:"phase"`
@@ -637,7 +651,7 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	jobs := make(chan string)
-	for worker := 0; worker < 2; worker++ {
+	for worker := 0; worker < eodWorkers; worker++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
