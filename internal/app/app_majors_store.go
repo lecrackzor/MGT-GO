@@ -15,9 +15,10 @@ import (
 
 // The major call and put gamma levels come from the Ninja historical majors
 // feed, not from a chain snapshot, so a chart that is never opened never
-// collects them and the pre-created columns stay zero. The feed also prunes
-// old sessions, which means a level that is only ever held in memory is lost
-// with the process and gone for good once the feed drops the day.
+// collects them and the columns stay NULL until a pass fills them. The feed
+// also prunes old sessions, which means a level that is only ever held in
+// memory is lost with the process and gone for good once the feed drops the
+// day.
 //
 // So every level the app fetches is written to the day it belongs to:
 //   - a chart window that loads a day stores the levels it just received,

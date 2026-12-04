@@ -333,6 +333,30 @@ export class Settings {
              */
             this["DataRetentionDays"] = 0;
         }
+        if (!("MinFreeGB" in $$source)) {
+            /**
+             * below this free space the archive pass is held; 0 uses the default
+             * @member
+             * @type {number}
+             */
+            this["MinFreeGB"] = 0;
+        }
+        if (!("AssumedLimitPerMin" in $$source)) {
+            /**
+             * request ceiling assumed when the API sends no rate-limit header; 0 uses the default
+             * @member
+             * @type {number}
+             */
+            this["AssumedLimitPerMin"] = 0;
+        }
+        if (!("MaxSampleAgeSeconds" in $$source)) {
+            /**
+             * reject a live sample whose vendor time is older than this; 0 uses the default
+             * @member
+             * @type {number}
+             */
+            this["MaxSampleAgeSeconds"] = 0;
+        }
         if (!("Classic" in $$source)) {
             /**
              * @member
@@ -445,15 +469,15 @@ export class Settings {
         const $$createField14_0 = $$createType0;
         const $$createField30_0 = $$createType1;
         const $$createField31_0 = $$createType2;
-        const $$createField43_0 = $$createType2;
-        const $$createField44_0 = $$createType2;
-        const $$createField45_0 = $$createType2;
-        const $$createField46_0 = $$createType1;
-        const $$createField47_0 = $$createType1;
-        const $$createField48_0 = $$createType4;
-        const $$createField49_0 = $$createType0;
-        const $$createField50_0 = $$createType5;
-        const $$createField51_0 = $$createType0;
+        const $$createField46_0 = $$createType2;
+        const $$createField47_0 = $$createType2;
+        const $$createField48_0 = $$createType2;
+        const $$createField49_0 = $$createType1;
+        const $$createField50_0 = $$createType1;
+        const $$createField51_0 = $$createType4;
+        const $$createField52_0 = $$createType0;
+        const $$createField53_0 = $$createType5;
+        const $$createField54_0 = $$createType0;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("APISubscriptionTiers" in $$parsedSource) {
             $$parsedSource["APISubscriptionTiers"] = $$createField4_0($$parsedSource["APISubscriptionTiers"]);
@@ -468,31 +492,31 @@ export class Settings {
             $$parsedSource["ProfileSettings"] = $$createField31_0($$parsedSource["ProfileSettings"]);
         }
         if ("Classic" in $$parsedSource) {
-            $$parsedSource["Classic"] = $$createField43_0($$parsedSource["Classic"]);
+            $$parsedSource["Classic"] = $$createField46_0($$parsedSource["Classic"]);
         }
         if ("State" in $$parsedSource) {
-            $$parsedSource["State"] = $$createField44_0($$parsedSource["State"]);
+            $$parsedSource["State"] = $$createField47_0($$parsedSource["State"]);
         }
         if ("Orderflow" in $$parsedSource) {
-            $$parsedSource["Orderflow"] = $$createField45_0($$parsedSource["Orderflow"]);
+            $$parsedSource["Orderflow"] = $$createField48_0($$parsedSource["Orderflow"]);
         }
         if ("Charts" in $$parsedSource) {
-            $$parsedSource["Charts"] = $$createField46_0($$parsedSource["Charts"]);
+            $$parsedSource["Charts"] = $$createField49_0($$parsedSource["Charts"]);
         }
         if ("Tickers" in $$parsedSource) {
-            $$parsedSource["Tickers"] = $$createField47_0($$parsedSource["Tickers"]);
+            $$parsedSource["Tickers"] = $$createField50_0($$parsedSource["Tickers"]);
         }
         if ("TickerConfigs" in $$parsedSource) {
-            $$parsedSource["TickerConfigs"] = $$createField48_0($$parsedSource["TickerConfigs"]);
+            $$parsedSource["TickerConfigs"] = $$createField51_0($$parsedSource["TickerConfigs"]);
         }
         if ("TickerOrder" in $$parsedSource) {
-            $$parsedSource["TickerOrder"] = $$createField49_0($$parsedSource["TickerOrder"]);
+            $$parsedSource["TickerOrder"] = $$createField52_0($$parsedSource["TickerOrder"]);
         }
         if ("ChartColors" in $$parsedSource) {
-            $$parsedSource["ChartColors"] = $$createField50_0($$parsedSource["ChartColors"]);
+            $$parsedSource["ChartColors"] = $$createField53_0($$parsedSource["ChartColors"]);
         }
         if ("ChartColorsOff" in $$parsedSource) {
-            $$parsedSource["ChartColorsOff"] = $$createField51_0($$parsedSource["ChartColorsOff"]);
+            $$parsedSource["ChartColorsOff"] = $$createField54_0($$parsedSource["ChartColorsOff"]);
         }
         return new Settings(/** @type {Partial<Settings>} */($$parsedSource));
     }

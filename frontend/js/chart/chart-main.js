@@ -219,6 +219,13 @@ function captureWindow() {
             
             const chartTickerEl = document.getElementById('chart-ticker');
             if (chartTickerEl) chartTickerEl.textContent = ticker;
+            // MGT-029: a futures ticker (ES_SPX, NQ_NDX, any *_*) is collected for
+            // the cash session only, so label it so the window does not imply
+            // overnight coverage.
+            const rthEl = document.getElementById('chart-rth');
+            if (rthEl) {
+                rthEl.hidden = ticker.indexOf('_') < 0;
+            }
             const chartDateEl = document.getElementById('chart-date');
             if (chartDateEl) chartDateEl.textContent = dateFromURL || 'Live';
             await logToBackend('info', `[Chart] Header set: ${ticker} (${dateFromURL || 'live'})`);

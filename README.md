@@ -106,7 +106,7 @@ Tickers 11.19.2026/
 ```
 
 - `Tickers*/` folders are ignored by Git and never committed.
-- Collecting full history for many tickers grows to tens of gigabytes. `Storage > Retention` prunes whole day folders older than the configured number of days; `0` keeps everything.
+- Budget roughly 4 GB per session with the full ticker set enabled (the ladders dominate; chart rows are a small fraction). `Storage > Retention` prunes whole day folders older than the configured number of days; `0` keeps everything, which grows without bound.
 - The last write of a session optimizes the file and truncates its WAL.
 - `cmd/trimprofiles` copies archived folders to the current ladder format, verifies them, and swaps them in. It runs offline, not from the app.
 
@@ -132,7 +132,7 @@ A recovery pass records each session it settles in a small ledger next to the da
 
 - `401` / `403` - the key is wrong or your plan does not include the endpoint. Disabled layers in the chart mean the same thing.
 - `429` - the app backs off and pauses that request wave. The request counter in the header shows how much a session is spending.
-- Empty chart on a non-trading day - weekends and holidays are treated as closed, so no session folder is created. A 1:00 PM early close is still a session and is collected through 1:00 PM ET.
+- Empty chart on a non-trading day - weekends and holidays are treated as closed, so no session folder is created. A 1:00 PM early close is still a session and is collected through 1:00 PM ET. The NYSE calendar is rule-based for 2025-2035; outside that range the app logs a warning and falls back to a fixed list, which can miss a closure.
 - Nothing collects - check the API key in Settings, then the `Log` button in the main header. File logging can be turned off in Settings.
 - Settings will not open - only one instance runs. A second launch focuses the first window.
 

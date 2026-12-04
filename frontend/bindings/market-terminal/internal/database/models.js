@@ -62,6 +62,25 @@ export class ProfileSnapshot {
              */
             this["missing"] = undefined;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * LayerTS is, per endpoint, the timestamp of the row actually served.
+             * LayerSeen is, per endpoint, the newest vendor timestamp recorded in
+             * endpoint_seen (MGT-010), advanced even when the ladder was unchanged. A
+             * layer whose `at` is far past LayerSeen has stopped being collected, not
+             * merely stopped changing, and the UI greys it.
+             * @member
+             * @type {{ [_: string]: number } | undefined}
+             */
+            this["layer_ts"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {{ [_: string]: number } | undefined}
+             */
+            this["layer_seen"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }
@@ -73,9 +92,17 @@ export class ProfileSnapshot {
      */
     static createFrom($$source = {}) {
         const $$createField3_0 = $$createType0;
+        const $$createField6_0 = $$createType1;
+        const $$createField7_0 = $$createType1;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("profiles" in $$parsedSource) {
             $$parsedSource["profiles"] = $$createField3_0($$parsedSource["profiles"]);
+        }
+        if ("layer_ts" in $$parsedSource) {
+            $$parsedSource["layer_ts"] = $$createField6_0($$parsedSource["layer_ts"]);
+        }
+        if ("layer_seen" in $$parsedSource) {
+            $$parsedSource["layer_seen"] = $$createField7_0($$parsedSource["layer_seen"]);
         }
         return new ProfileSnapshot(/** @type {Partial<ProfileSnapshot>} */($$parsedSource));
     }
@@ -83,3 +110,4 @@ export class ProfileSnapshot {
 
 // Private type creation functions
 const $$createType0 = $Create.Map($Create.Any, $Create.Any);
+const $$createType1 = $Create.Map($Create.Any, $Create.Any);
