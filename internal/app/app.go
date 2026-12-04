@@ -35,6 +35,7 @@ type App struct {
 	perTickerScheduler *scheduler.PerTickerScheduler
 	coordinator        *coordinator.DataCollectionCoordinator
 	backfillManager    *backfill.Manager
+	recoveryController *recoveryController
 	chartTracker       *charts.ChartTracker
 	enabledTickers     []string // live-polled tickers (scheduler + coordinator)
 	collectionTickers  []string // all collection-enabled tickers, incl. archive-only

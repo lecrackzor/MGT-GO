@@ -65,12 +65,12 @@ type DataCollectionCoordinator struct {
 //	PlaceholderZero      a level field arrived as 0 and was nulled
 //	OwnerMissing         the owning endpoint did not answer this poll
 type IngestStats struct {
-	Accepted             map[string]int64
-	RejectedStale        map[string]int64
-	RejectedOutOfSession map[string]int64
-	RejectedNoTimestamp  map[string]int64
-	PlaceholderZero      map[string]int64
-	OwnerMissing         map[string]int64
+	Accepted             map[string]int64 `json:"accepted"`
+	RejectedStale        map[string]int64 `json:"rejected_stale"`
+	RejectedOutOfSession map[string]int64 `json:"rejected_out_of_session"`
+	RejectedNoTimestamp  map[string]int64 `json:"rejected_no_timestamp"`
+	PlaceholderZero      map[string]int64 `json:"placeholder_zero"`
+	OwnerMissing         map[string]int64 `json:"owner_missing"`
 }
 
 // newIngestStats returns a stats object with every map allocated.

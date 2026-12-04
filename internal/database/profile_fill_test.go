@@ -55,11 +55,43 @@ func TestWriteFillLaddersIsAtomicAndIdempotent(t *testing.T) {
 	}
 	defer db.Close()
 	var rows int
-	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill`).Scan(&rows); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill2`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != n {
 		t.Fatalf("stored rows = %d, want %d", rows, n)
+	}
+
+	// M1: the v1.3.0-readable table receives full ladders only, so a rollback
+	// cannot serve a delta as a complete profile. It is intentionally sparser.
+	legacyRows, err := db.Query(`SELECT payload FROM endpoint_profile_fill`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCount := 0
+	for legacyRows.Next() {
+		var payload []byte
+		if err := legacyRows.Scan(&payload); err != nil {
+			legacyRows.Close()
+			t.Fatal(err)
+		}
+		raw, err := gunzipBytes(payload)
+		if err != nil {
+			legacyRows.Close()
+			t.Fatal(err)
+		}
+		if isProfileDelta(raw) {
+			legacyRows.Close()
+			t.Fatalf("delta row mirrored into endpoint_profile_fill: %s", raw)
+		}
+		legacyCount++
+	}
+	legacyRows.Close()
+	if legacyCount == 0 {
+		t.Fatal("no full ladder mirrored into endpoint_profile_fill; a rollback would read nothing")
+	}
+	if legacyCount >= n {
+		t.Fatalf("legacy mirror stored %d rows, want fewer than %d (full ladders only)", legacyCount, n)
 	}
 
 	// A retry with the same fills must add nothing.
@@ -70,7 +102,7 @@ func TestWriteFillLaddersIsAtomicAndIdempotent(t *testing.T) {
 	if again.Written != 0 {
 		t.Fatalf("retry wrote %d rows, want 0", again.Written)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill`).Scan(&rows); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile_fill2`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != n {
@@ -186,6 +218,82 @@ func TestFillLadderDeltaRoundTrip(t *testing.T) {
 	midBody := string(snapMid.Profiles["classic_zero"])
 	if !strings.Contains(midBody, `[6000,75,0`) {
 		t.Fatalf("mid ladder not rebuilt at %v: %s", mid, midBody)
+	}
+}
+
+// M4: an intraday fill followed by an EOD fill of the same day must resolve
+// both ladders correctly. Each WriteFillLadders batch opens its own chain, and
+// the two overlap in time, so a reader that walks raw timestamps could apply an
+// intraday delta onto the EOD keyframe. The chain tag keeps them apart.
+func TestIntradayThenEODFillResolvesEachChain(t *testing.T) {
+	settings := fillTestSettings(t)
+	dw := NewDataWriter(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dw.Close() })
+
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 10, 0, 0, 0, et)
+	open, _ := utils.MarketOpenCloseTimes(date)
+	openTS := float64(open.Unix())
+
+	ladder := func(v int) []byte {
+		return []byte(fmt.Sprintf(`{"spot":6000,"strikes":[[6000,%d,0,[1,2,3,4,5]],[6010,%d,0,[1,2,3,4,5]]]}`, v, v+1))
+	}
+
+	// Intraday sweep: 10:00:01 through 10:05:01 every 5 seconds. These deltas
+	// fall inside the EOD chain's first keyframe window (09:30 -> 10:10).
+	intraday := make([]LadderFill, 0, 61)
+	intradayStart := openTS + 30*60 + 1 // 10:00:01 ET
+	for i := 0; i < 61; i++ {
+		intraday = append(intraday, LadderFill{
+			Timestamp: intradayStart + float64(i*5),
+			Endpoint:  "classic_zero",
+			Payload:   ladder(500000 + i),
+		})
+	}
+	if _, err := dw.WriteFillLadders("SPX", date, intraday, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// EOD archive: the whole session every 60 seconds, at a different cadence
+	// and offset so no timestamp collides with the intraday sweep.
+	eod := make([]LadderFill, 0, 391)
+	eodValue := make(map[float64]int, 391)
+	for i := 0; i < 391; i++ {
+		ts := openTS + float64(i*60)
+		v := 100000 + i
+		eodValue[ts] = v
+		eod = append(eod, LadderFill{Timestamp: ts, Endpoint: "classic_zero", Payload: ladder(v)})
+	}
+	if _, err := dw.WriteFillLadders("SPX", date, eod, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := NewDataLoader(settings, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+
+	// Every EOD instant must resolve to that EOD sample, never to an intraday
+	// delta merged onto the EOD keyframe.
+	for ts, v := range eodValue {
+		snap, err := dl.LoadProfile("SPX", date, &ts, []string{"classic_zero"})
+		if err != nil {
+			t.Fatalf("EOD instant %v: %v", ts, err)
+		}
+		body := string(snap.Profiles["classic_zero"])
+		if !strings.Contains(body, fmt.Sprintf(`[6000,%d,0`, v)) {
+			t.Fatalf("EOD instant %v resolved to the wrong ladder: %s (want value %d)", ts, body, v)
+		}
+	}
+
+	// And an intraday instant must resolve to the intraday sample.
+	at := intradayStart + 30 // 10:00:31
+	snap, err := dl.LoadProfile("SPX", date, &at, []string{"classic_zero"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 10:00:31 is 30s into the 5s sweep: sample index 6.
+	want := 500000 + 6
+	if body := string(snap.Profiles["classic_zero"]); !strings.Contains(body, fmt.Sprintf(`[6000,%d,0`, want)) {
+		t.Fatalf("intraday instant %v resolved to the wrong ladder: %s (want value %d)", at, body, want)
 	}
 }
 

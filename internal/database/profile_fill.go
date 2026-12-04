@@ -2,8 +2,11 @@ package database
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -11,11 +14,24 @@ import (
 	"market-terminal/internal/config"
 )
 
-// endpoint_profile_fill holds ladders recovered from the intraday history route
-// and the end-of-day archive. It is strictly additive: no live row is rewritten.
-// Recovered ladders are stored as their own delta chains (a full ladder every
-// profileFillKeyframeEvery rows), so a recovered timestamp and a live delta
-// never mix chains. The chain is resolved by profileFillAt.
+// endpoint_profile_fill holds the ladders recovered by v1.3.0 as full
+// snapshots. It stays readable exactly as that build wrote it, and revamp
+// mirrors one full ladder into it per recovered chain so a rollback reads a
+// correct (if sparser) ladder instead of a delta it would serve as a full one.
+//
+// endpoint_profile_fill2 is revamp's own fill store. It keeps the delta chains
+// (a full ladder every profileFillKeyframeEvery rows) and tags every row with
+// the batch that wrote it, so an intraday fill and an EOD fill of the same day
+// never mix their deltas when read back. v1.3.0 does not know this table, so
+// after a rollback it sees no fill rather than a corrupt one.
+
+// fillChainRow is one stored fill payload while a chain is rebuilt.
+type fillChainRow struct {
+	ts  float64
+	raw []byte
+}
+
+// ensureProfileFillTable creates the v1.3.0-compatible full-snapshot table.
 func ensureProfileFillTable(db *sql.DB) error {
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS endpoint_profile_fill (
@@ -28,11 +44,105 @@ func ensureProfileFillTable(db *sql.DB) error {
 	return err
 }
 
+func ensureProfileFill2Table(db *sql.DB) error {
+	_, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS endpoint_profile_fill2 (
+			timestamp REAL NOT NULL,
+			endpoint TEXT NOT NULL,
+			chain INTEGER NOT NULL,
+			payload BLOB NOT NULL,
+			PRIMARY KEY (timestamp, endpoint)
+		) WITHOUT ROWID
+	`)
+	return err
+}
+
 // profileFillAt returns the recovered snapshot for an endpoint at or before at
-// (nil means the newest one), rebuilt from its delta chain. A file without the
-// table answers nil. Each batch opens with a full ladder, so the newest row and
-// the keyframe before it are always within this scan.
+// (nil means the newest one), rebuilt from its chain. It reads revamp's tagged
+// chains first and falls back to the v1.3.0 full-snapshot table. A file without
+// either table answers nil.
 func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float64, error) {
+	body, ts, found, err := profileFill2At(db, endpoint, at)
+	if err != nil {
+		return nil, 0, err
+	}
+	if found {
+		return body, ts, nil
+	}
+	return profileFillLegacyAt(db, endpoint, at)
+}
+
+// profileFill2At rebuilds one endpoint from the chain that owns the newest fill
+// at or before at. Filtering by chain is what keeps an intraday batch and an EOD
+// batch from applying each other's deltas (M4).
+func profileFill2At(db profileQuery, endpoint string, at *float64) ([]byte, float64, bool, error) {
+	probe := `SELECT timestamp, chain FROM endpoint_profile_fill2 WHERE endpoint = ?`
+	probeArgs := []interface{}{endpoint}
+	if at != nil {
+		probe += ` AND timestamp <= ?`
+		probeArgs = append(probeArgs, *at)
+	}
+	probe += ` ORDER BY timestamp DESC LIMIT 1`
+
+	var newestTS float64
+	var chain int64
+	err := db.QueryRow(probe, probeArgs...).Scan(&newestTS, &chain)
+	if err == sql.ErrNoRows {
+		return nil, 0, false, nil
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, err
+	}
+
+	const maxScanRows = profileFillKeyframeEvery + 2
+	query := `SELECT timestamp, payload FROM endpoint_profile_fill2 WHERE endpoint = ? AND chain = ?`
+	args := []interface{}{endpoint, chain}
+	if at != nil {
+		query += ` AND timestamp <= ?`
+		args = append(args, *at)
+	}
+	query += ` ORDER BY timestamp DESC LIMIT ?`
+	args = append(args, maxScanRows)
+
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer rows.Close()
+
+	var items []fillChainRow
+	for rows.Next() {
+		var rowTS float64
+		var payload []byte
+		if err := rows.Scan(&rowTS, &payload); err != nil {
+			return nil, 0, false, err
+		}
+		raw, err := gunzipBytes(payload)
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("filled profile %s at %v: %w", endpoint, rowTS, err)
+		}
+		items = append(items, fillChainRow{ts: rowTS, raw: raw})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	if len(items) == 0 {
+		return nil, 0, false, nil
+	}
+	rebuilt, err := rebuildFillChain(endpoint, items)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return stripProfileMeta(rebuilt), items[0].ts, true, nil
+}
+
+// profileFillLegacyAt reads the v1.3.0 table. Rows written by v1.3.0 and the
+// revamp keyframe mirror are full ladders; the chain walk also tolerates a
+// delta run left by an earlier revamp build.
+func profileFillLegacyAt(db profileQuery, endpoint string, at *float64) ([]byte, float64, error) {
 	const maxScanRows = profileFillKeyframeEvery + 2
 	query := `SELECT timestamp, payload FROM endpoint_profile_fill WHERE endpoint = ?`
 	args := []interface{}{endpoint}
@@ -52,11 +162,7 @@ func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float
 	}
 	defer rows.Close()
 
-	type fillRow struct {
-		ts  float64
-		raw []byte
-	}
-	var items []fillRow
+	var items []fillChainRow
 	for rows.Next() {
 		var rowTS float64
 		var payload []byte
@@ -67,7 +173,7 @@ func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float
 		if err != nil {
 			return nil, 0, fmt.Errorf("filled profile %s at %v: %w", endpoint, rowTS, err)
 		}
-		items = append(items, fillRow{ts: rowTS, raw: raw})
+		items = append(items, fillChainRow{ts: rowTS, raw: raw})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
@@ -75,8 +181,16 @@ func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float
 	if len(items) == 0 {
 		return nil, 0, nil
 	}
-	// items[0] is the newest row. Walk back to the nearest full ladder and apply
-	// each delta forward onto it.
+	rebuilt, err := rebuildFillChain(endpoint, items)
+	if err != nil {
+		return nil, 0, err
+	}
+	return stripProfileMeta(rebuilt), items[0].ts, nil
+}
+
+// rebuildFillChain walks back from the newest row to the nearest full ladder
+// and applies each delta forward onto it.
+func rebuildFillChain(endpoint string, items []fillChainRow) ([]byte, error) {
 	base := -1
 	for i, item := range items {
 		if !isProfileDelta(item.raw) {
@@ -85,46 +199,57 @@ func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float
 		}
 	}
 	if base < 0 {
-		// Legacy rows written before delta encoding were all full ladders, so a
-		// window of deltas with no base means the chain is longer than expected.
-		return nil, 0, fmt.Errorf("filled profile %s: no full ladder within %d rows", endpoint, maxScanRows)
+		// A window of deltas with no base means the chain is longer than expected.
+		return nil, fmt.Errorf("filled profile %s: no full ladder within %d rows", endpoint, len(items))
 	}
 	rebuilt := items[base].raw
+	var err error
 	for i := base - 1; i >= 0; i-- {
 		rebuilt, err = applyProfileDelta(rebuilt, items[i].raw)
 		if err != nil {
-			return nil, 0, fmt.Errorf("filled profile %s at %v: %w", endpoint, items[i].ts, err)
+			return nil, fmt.Errorf("filled profile %s at %v: %w", endpoint, items[i].ts, err)
 		}
 	}
-	return stripProfileMeta(rebuilt), items[0].ts, nil
+	return rebuilt, nil
 }
 
 // profileFillEndpoints lists endpoints that only recovered snapshots can serve,
 // such as a day the app did not run.
 func profileFillEndpoints(db *sql.DB, at *float64) ([]string, error) {
-	query := `SELECT DISTINCT endpoint FROM endpoint_profile_fill`
-	var args []interface{}
-	if at != nil {
-		query += ` WHERE timestamp <= ?`
-		args = append(args, *at)
-	}
-	rows, err := db.Query(query, args...)
-	if err != nil {
-		if strings.Contains(err.Error(), "no such table") {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer rows.Close()
 	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+	seen := map[string]bool{}
+	for _, table := range []string{"endpoint_profile_fill2", "endpoint_profile_fill"} {
+		query := `SELECT DISTINCT endpoint FROM ` + table
+		var args []interface{}
+		if at != nil {
+			query += ` WHERE timestamp <= ?`
+			args = append(args, *at)
+		}
+		rows, err := db.Query(query, args...)
+		if err != nil {
+			if strings.Contains(err.Error(), "no such table") {
+				continue
+			}
 			return nil, err
 		}
-		names = append(names, name)
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	return names, rows.Err()
+	return names, nil
 }
 
 // LadderFill is one full ladder snapshot recovered for a timestamp the day does
@@ -149,6 +274,25 @@ type FillWriteResult struct {
 	CapHit bool
 }
 
+// fillChainID names one WriteFillLadders batch. It is derived from the endpoint
+// and the batch's timestamps, so a retry of the same batch lands on the same
+// chain and stays idempotent, while two batches with different cadences get
+// different chains.
+func fillChainID(endpoint string, list []LadderFill) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(endpoint))
+	var buf [8]byte
+	for _, fill := range list {
+		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(fill.Timestamp))
+		_, _ = h.Write(buf[:])
+	}
+	id := int64(h.Sum64() & 0x7fffffffffffffff)
+	if id == 0 {
+		id = 1
+	}
+	return id
+}
+
 // WriteFillLadders writes recovered snapshots into the additive fill table.
 // They are normalised to the current storage shape and gzipped like live rows.
 // maxBytes caps how much one ticker-day may add; a value <= 0 means the default
@@ -171,6 +315,10 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 		dw.pool.Discard(path)
 		return res, fmt.Errorf("failed to ensure fill table: %w", err)
 	}
+	if err := ensureProfileFill2Table(db); err != nil {
+		dw.pool.Discard(path)
+		return res, fmt.Errorf("failed to ensure fill2 table: %w", err)
+	}
 	markProfileStoreReady(path)
 
 	// One transaction for the whole batch. Each insert on its own commit costs
@@ -184,13 +332,25 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 	defer tx.Rollback()
 
 	stmt, err := tx.Prepare(`
-		INSERT INTO endpoint_profile_fill (timestamp, endpoint, payload) VALUES (?, ?, ?)
+		INSERT INTO endpoint_profile_fill2 (timestamp, endpoint, chain, payload) VALUES (?, ?, ?, ?)
 		ON CONFLICT(timestamp, endpoint) DO NOTHING
 	`)
 	if err != nil {
 		return res, fmt.Errorf("failed to prepare fill insert: %w", err)
 	}
 	defer stmt.Close()
+
+	// The v1.3.0 table only ever receives full ladders, so a rollback cannot
+	// serve a delta as a complete profile. It is sparser on purpose: one full
+	// ladder per chain instead of every recovered instant.
+	legacyStmt, err := tx.Prepare(`
+		INSERT INTO endpoint_profile_fill (timestamp, endpoint, payload) VALUES (?, ?, ?)
+		ON CONFLICT(timestamp, endpoint) DO NOTHING
+	`)
+	if err != nil {
+		return res, fmt.Errorf("failed to prepare legacy fill insert: %w", err)
+	}
+	defer legacyStmt.Close()
 
 	// Group by endpoint and store each as a delta chain, exactly as the live
 	// path does. A full ladder every profileFillKeyframeEvery rows is the
@@ -211,6 +371,7 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 	for _, endpoint := range endpoints {
 		list := byEndpoint[endpoint]
 		sort.Slice(list, func(i, j int) bool { return list[i].Timestamp < list[j].Timestamp })
+		chainID := fillChainID(endpoint, list)
 		var head []byte
 		chain := profileFillKeyframeEvery // force a full ladder to open the batch
 		for _, fill := range list {
@@ -235,13 +396,31 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 				res.CapHit = true
 				break
 			}
-			result, err := stmt.Exec(fill.Timestamp, endpoint, payload)
+			result, err := stmt.Exec(fill.Timestamp, endpoint, chainID, payload)
 			if err != nil {
 				return res, fmt.Errorf("failed to insert filled ladder %s: %w", endpoint, err)
 			}
-			if rows, err := result.RowsAffected(); err == nil && rows > 0 {
+			rows, _ := result.RowsAffected()
+			if rows > 0 {
 				res.Written++
 				res.Bytes += int64(len(payload))
+			} else {
+				// A retry or another chain already owns this instant, so the
+				// stored chain no longer matches head. Reopen it with a full
+				// ladder on the next stored row.
+				chain = profileFillKeyframeEvery
+			}
+			if !isProfileDelta(stored) {
+				legacy, err := gzipJSON(json.RawMessage(stripProfileMeta(stored)))
+				if err != nil {
+					return res, err
+				}
+				if _, err := legacyStmt.Exec(fill.Timestamp, endpoint, legacy); err != nil {
+					return res, fmt.Errorf("failed to mirror filled ladder %s: %w", endpoint, err)
+				}
+				if rows > 0 {
+					res.Bytes += int64(len(legacy))
+				}
 			}
 		}
 		if res.CapHit {
@@ -249,6 +428,7 @@ func (dw *DataWriter) WriteFillLadders(ticker string, date time.Time, fills []La
 		}
 	}
 	stmt.Close()
+	legacyStmt.Close()
 	if err := tx.Commit(); err != nil {
 		return res, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}

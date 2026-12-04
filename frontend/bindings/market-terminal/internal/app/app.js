@@ -225,6 +225,16 @@ export function GetVersion() {
 }
 
 /**
+ * HealthStatus serves the feed/write health the header renders. The counters
+ * already exist; this binding is what puts them on screen instead of leaving
+ * them in the log.
+ * @returns {$CancellablePromise<any>}
+ */
+export function HealthStatus() {
+    return $Call.ByID(275398233);
+}
+
+/**
  * IngestStats is served to the UI and logged once a minute: how many samples
  * the ingest gate accepted and why it rejected the rest, per ticker. A large
  * RejectedOutOfSession for a ticker is the pre-open misfile showing up live.

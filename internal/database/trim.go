@@ -23,6 +23,7 @@ type TrimReport struct {
 	SourceBytes int64
 	DestBytes   int64
 	FillRows    int
+	Fill2Rows   int
 	IntegrityOK bool
 	Endpoints   []TrimEndpoint
 }
@@ -154,6 +155,49 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 				return nil, fmt.Errorf("copy fill: %w", err)
 			}
 			report.FillRows++
+		}
+		rows.Close()
+		fillStmt.Close()
+	}
+
+	// Revamp's tagged fill chains are copied verbatim too: a trim must not drop
+	// the recovered ladders that only fill2 holds.
+	if tableExists(read, "endpoint_profile_fill2") {
+		if _, err := tx.Exec(`
+			CREATE TABLE IF NOT EXISTS endpoint_profile_fill2 (
+				timestamp REAL NOT NULL,
+				endpoint TEXT NOT NULL,
+				chain INTEGER NOT NULL,
+				payload BLOB NOT NULL,
+				PRIMARY KEY (timestamp, endpoint)
+			) WITHOUT ROWID`); err != nil {
+			return nil, fmt.Errorf("create fill2 table: %w", err)
+		}
+		fillStmt, err := tx.Prepare(`INSERT INTO endpoint_profile_fill2 VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return nil, fmt.Errorf("prepare fill2 insert: %w", err)
+		}
+		rows, err := read.Query(`SELECT timestamp, endpoint, chain, payload FROM endpoint_profile_fill2`)
+		if err != nil {
+			fillStmt.Close()
+			return nil, fmt.Errorf("read fill2: %w", err)
+		}
+		for rows.Next() {
+			var ts float64
+			var endpoint string
+			var chain int64
+			var payload []byte
+			if err := rows.Scan(&ts, &endpoint, &chain, &payload); err != nil {
+				rows.Close()
+				fillStmt.Close()
+				return nil, fmt.Errorf("scan fill2: %w", err)
+			}
+			if _, err := fillStmt.Exec(ts, endpoint, chain, payload); err != nil {
+				rows.Close()
+				fillStmt.Close()
+				return nil, fmt.Errorf("copy fill2: %w", err)
+			}
+			report.Fill2Rows++
 		}
 		rows.Close()
 		fillStmt.Close()

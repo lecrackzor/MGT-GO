@@ -4,6 +4,7 @@ import {
     getDefaultChartColors,
     computeNetGamma
 } from './js/shared/series.js';
+import { describeHealth } from './js/shared/health.js';
 
 // Import App bindings and Events - the import map will route @wailsio/runtime to our shim
 // We'll use dynamic import to handle any timing issues
@@ -999,6 +1000,23 @@ async function refreshTickersFromSettings() {
     }
 }
 
+// Feed and write health: the counters D1/MGT-003 already keep, aged against the
+// server clock and shown in the header. A stalled feed or a failed write is red
+// without anyone opening a log.
+async function updateFeedHealth() {
+    let payload = null;
+    try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (res.ok) payload = await res.json();
+    } catch (e) {}
+    const chip = document.getElementById('feed-health-chip');
+    if (!chip) return;
+    const d = describeHealth(payload);
+    chip.className = 'header-chip' + (d.level ? ' ' + d.level : '');
+    chip.textContent = d.text;
+    chip.title = d.title;
+}
+
 // Update the header's API request counter and backfill chip.
 async function updateHeaderStatus() {
     try {
@@ -1009,6 +1027,7 @@ async function updateHeaderStatus() {
             if (b) b.textContent = (d.count ?? 0).toLocaleString('en-US');
         }
     } catch (e) {}
+    await updateFeedHealth();
     try {
         const res = await fetch('/api/backfill-status', { cache: 'no-store' });
         if (res.ok) {
@@ -1016,7 +1035,14 @@ async function updateHeaderStatus() {
             const chip = document.getElementById('backfill-chip');
             if (!chip || !d) return;
             const progress = `tickers=${d.tickers ?? 0} requests=${d.requests ?? 0} rows=${d.scalars ?? 0} ladders=${d.ladders ?? 0}`;
-            if (d.running) {
+            if (d.paused) {
+                // M3: recovery is held by the disk floor. Say so, and say it
+                // resumes by itself, so nobody reads the idle chip as "done".
+                const free = (d.free_gb ?? 0).toFixed(1);
+                chip.className = 'header-chip err';
+                chip.textContent = `Recovery paused: ${free} GB free`;
+                chip.title = `${d.pause_reason || 'free space is below the floor'}. Intraday gap fill and the majors catch-up resume automatically when space returns. No data was deleted.`;
+            } else if (d.running) {
                 chip.className = 'header-chip pending';
                 chip.textContent = `Backfill: ${d.phase || 'running'}…`;
                 chip.title = `${progress} — running (click to open the log)`;
@@ -1183,11 +1209,17 @@ function updateTickerRow(ticker, data) {
     // Each field carries its own as-of time. A value older than three polling
     // intervals is greyed with its age so a stale number is not read as live;
     // "—" means no recent value at all.
-    setCell(`${ticker}-spot`, spot, asOfAgeSeconds(data, 'spot'));
+    const spotAge = asOfAgeSeconds(data, 'spot');
+    const posAge = asOfAgeSeconds(data, 'major_pos_vol');
+    const negAge = asOfAgeSeconds(data, 'major_neg_vol');
+    setCell(`${ticker}-spot`, spot, spotAge);
     setCell(`${ticker}-zero-gamma`, zeroGamma, asOfAgeSeconds(data, 'zero_gamma'));
-    setCell(`${ticker}-pos-gamma`, posGamma, asOfAgeSeconds(data, 'major_pos_vol'));
-    setCell(`${ticker}-neg-gamma`, negGamma, asOfAgeSeconds(data, 'major_neg_vol'));
-    setCell(`${ticker}-net`, netGamma, null);
+    setCell(`${ticker}-pos-gamma`, posGamma, posAge);
+    setCell(`${ticker}-neg-gamma`, negGamma, negAge);
+    // Net is derived from spot and the two majors: it is only as fresh as its
+    // oldest input, so grey it whenever any of them is stale (M2).
+    const netAge = staleAge([spotAge, posAge, negAge]);
+    setCell(`${ticker}-net`, netGamma, netAge);
     
     // Get API timestamp from data (when the data was actually collected)
     const timestamps = data.timestamp;
@@ -1223,6 +1255,18 @@ function asOfAgeSeconds(data, field) {
         return null;
     }
     return Math.max(0, Math.round(Date.now() / 1000 - ts));
+}
+
+// The age a derived value inherits from its inputs: the oldest known age, so a
+// derived cell is grey whenever any input is. A missing age is ignored here
+// because the derived value itself is then null.
+function staleAge(ages) {
+    let oldest = null;
+    for (const age of ages) {
+        if (typeof age !== 'number') continue;
+        if (oldest === null || age > oldest) oldest = age;
+    }
+    return oldest;
 }
 
 // Write a value into a table cell, or "—" when the field is null. When the value
