@@ -1035,7 +1035,14 @@ async function updateHeaderStatus() {
             const chip = document.getElementById('backfill-chip');
             if (!chip || !d) return;
             const progress = `tickers=${d.tickers ?? 0} requests=${d.requests ?? 0} rows=${d.scalars ?? 0} ladders=${d.ladders ?? 0}`;
-            if (d.running) {
+            if (d.paused) {
+                // M3: recovery is held by the disk floor. Say so, and say it
+                // resumes by itself, so nobody reads the idle chip as "done".
+                const free = (d.free_gb ?? 0).toFixed(1);
+                chip.className = 'header-chip err';
+                chip.textContent = `Recovery paused: ${free} GB free`;
+                chip.title = `${d.pause_reason || 'free space is below the floor'}. Intraday gap fill and the majors catch-up resume automatically when space returns. No data was deleted.`;
+            } else if (d.running) {
                 chip.className = 'header-chip pending';
                 chip.textContent = `Backfill: ${d.phase || 'running'}…`;
                 chip.title = `${progress} — running (click to open the log)`;

@@ -8,6 +8,7 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"market-terminal/internal/backfill"
 	"market-terminal/internal/config"
 	"market-terminal/internal/coordinator"
 	"market-terminal/internal/database"
@@ -65,46 +66,70 @@ func (a *App) fillTodayBeforeQuit() {
 
 // watchBackfill recovers the last completed session at startup and runs the
 // archive pass after the configured evening time while the app is still open.
+//
+// The 30 s loop keeps running even when free space is below the floor. It holds
+// recovery instead of returning, records the pause durably, and resumes the
+// catch-up automatically once space returns: a session missed while the disk
+// was full must not be lost for the rest of the run.
 func (a *App) watchBackfill() {
 	if a.ctx == nil || a.backfillManager == nil {
 		return
 	}
-	go func() {
-		// A full disk is why the archive pass is held, not a reason to prune.
-		// Skip the recovery work and say so; collection data is never deleted.
+	if a.recoveryController == nil {
+		a.recoveryController = newRecoveryController()
 		if settings := a.settingsManager.GetSettings(); settings != nil {
-			ok, freeGB, minGB, err := database.DiskWatermarkStatus(settings.DataDirectory, settings.MinFreeGB)
-			if err != nil {
-				utils.Logf("[system] Disk watermark check failed: %v", err)
-			} else if !ok {
-				utils.Logf("[system] Archive pass held: only %.1f GB free, floor is %d GB. No data was deleted.", freeGB, minGB)
-				a.debugPrint(fmt.Sprintf("Archive pass held: %.1f GB free, floor %d GB", freeGB, minGB), "system")
-				return
+			a.recoveryController.gate.restore(settings.DataDirectory)
+		}
+	}
+	go a.backfillLoop(a.ctx)
+}
+
+func (a *App) backfillLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	nextIngestLog := time.Now().Add(time.Minute)
+	for {
+		settings := a.settingsManager.GetSettings()
+		dataDir, minGB := "", 0
+		if settings != nil {
+			dataDir = settings.DataDirectory
+			minGB = settings.MinFreeGB
+		}
+		plan, err := a.recoveryController.plan(dataDir, minGB)
+		if err != nil {
+			utils.Logf("[system] Disk watermark check failed: %v", err)
+		}
+		if plan.Paused {
+			if plan.JustPaused {
+				info := a.recoveryController.gate.Status()
+				msg := fmt.Sprintf("Recovery paused: %s. Intraday gap fill and the majors catch-up resume when free space returns. No data was deleted.", info.Reason)
+				utils.Logf("[system] %s", msg)
+				a.debugPrint(msg, "system")
+			}
+		} else {
+			if plan.RunCatchUp {
+				a.backfillManager.CatchUp(ctx)
+				// After the archive catch-up, top up the historical major levels
+				// for any recent session that still has empty columns. The feed
+				// keeps only a few days, so a backlog has to be taken while it is
+				// still served; the ledger stops the sweep from asking for a
+				// settled day again.
+				a.backfillManager.FillMajorsCatchUp(ctx)
+			}
+			now := time.Now()
+			a.backfillManager.RunEODIfDue(ctx, now)
+			a.backfillManager.RunIntradayIfDue(ctx, now)
+			if !now.Before(nextIngestLog) {
+				nextIngestLog = now.Add(time.Minute)
+				a.logIngestStats()
 			}
 		}
-		a.backfillManager.CatchUp(a.ctx)
-		// After the archive catch-up, top up the historical major levels for
-		// any recent session that still has empty columns. The feed keeps only
-		// a few days, so a backlog has to be taken while it is still served;
-		// the ledger stops the sweep from asking for a settled day again.
-		a.backfillManager.FillMajorsCatchUp(a.ctx)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		nextIngestLog := time.Now().Add(time.Minute)
-		for {
-			select {
-			case <-a.ctx.Done():
-				return
-			case now := <-ticker.C:
-				a.backfillManager.RunEODIfDue(a.ctx, now)
-				a.backfillManager.RunIntradayIfDue(a.ctx, now)
-				if !now.Before(nextIngestLog) {
-					nextIngestLog = now.Add(time.Minute)
-					a.logIngestStats()
-				}
-			}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
-	}()
+	}
 }
 
 // backfillAfterEnable attempts archive recovery for tickers that were just
@@ -122,12 +147,34 @@ func (a *App) backfillAfterEnable() {
 	a.backfillManager.CatchUp(ctx)
 }
 
-// BackfillStatus is served to the UI so a recovery pass is visible.
+// BackfillStatusView flattens the last recovery pass and the disk-floor pause
+// into one payload, so the header can say "recovery paused: N GB free" instead
+// of showing an idle chip while nothing runs.
+type BackfillStatusView struct {
+	backfill.Report
+	Paused      bool      `json:"paused"`
+	PauseReason string    `json:"pause_reason,omitempty"`
+	FreeGB      float64   `json:"free_gb,omitempty"`
+	MinGB       int       `json:"min_gb,omitempty"`
+	PausedSince time.Time `json:"paused_since,omitempty"`
+}
+
+// BackfillStatus is served to the UI so a recovery pass or a disk-floor pause
+// is visible.
 func (a *App) BackfillStatus() interface{} {
 	if a.backfillManager == nil {
 		return nil
 	}
-	return a.backfillManager.Status()
+	view := BackfillStatusView{Report: a.backfillManager.Status()}
+	if a.recoveryController != nil {
+		info := a.recoveryController.gate.Status()
+		view.Paused = info.Paused
+		view.PauseReason = info.Reason
+		view.FreeGB = info.FreeGB
+		view.MinGB = info.MinGB
+		view.PausedSince = info.Since
+	}
+	return view
 }
 
 // IngestStats is served to the UI and logged once a minute: how many samples
