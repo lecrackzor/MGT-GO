@@ -50,18 +50,19 @@ func TestIngestStatsCountsAcceptedAndNoTimestamp(t *testing.T) {
 }
 
 // freshInSessionTimestamp returns a vendor timestamp that the session gate
-// accepts: within the last minute and inside today's cash session. Tests run on
-// a wall clock that may be at any hour, so this is not time.Now().
+// accepts: inside the cash session the gate compares against. Tests run on a
+// wall clock that may be at any hour, so this is not time.Now().
+//
+// The session is taken from GetMarketDateForDate, which applies the 8:30 ET
+// rollover and the weekend/holiday fallback exactly as rejectSample does.
+// Picking "today at 10:00" instead would be out of session between midnight and
+// 08:30 ET, when the live session is still the previous trading day.
 func freshInSessionTimestamp() float64 {
 	loc := utils.GetMarketTimezone()
 	now := time.Now().In(loc)
-	openAt, closeAt := utils.MarketOpenCloseTimes(now)
-	// If now is inside the session use it; otherwise 10:00 ET of today.
-	if !now.Before(openAt.Add(time.Minute)) && !now.After(closeAt) {
-		return float64(now.Unix())
-	}
-	mid := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc)
-	return float64(mid.Unix())
+	session := utils.GetMarketDateForDate(now)
+	openAt, _ := utils.MarketOpenCloseTimes(session)
+	return float64(openAt.Add(30 * time.Minute).Unix())
 }
 
 // OwnerMissing counts a chart field no endpoint supplied this poll.

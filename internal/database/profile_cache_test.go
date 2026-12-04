@@ -2,11 +2,129 @@ package database
 
 import (
 	"bytes"
+	"database/sql"
+	"encoding/json"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
 	"market-terminal/internal/utils"
 )
+
+// lateRowDB builds a temp profile file whose classic_zero live chain has a
+// full ladder at T and deltas after it, then returns the open handle. store
+// inserts one row so a test can drop a "late flush" into an already-served
+// range.
+func lateRowDB(t *testing.T) (*sql.DB, string, func(ts float64, raw string)) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "SPY.profiles.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE endpoint_profile (
+		timestamp REAL, endpoint TEXT, payload BLOB,
+		PRIMARY KEY(timestamp, endpoint)) WITHOUT ROWID`); err != nil {
+		t.Fatal(err)
+	}
+	store := func(ts float64, raw string) {
+		t.Helper()
+		payload, err := gzipJSON(json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO endpoint_profile VALUES (?, 'classic_zero', ?)`, ts, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db, path, store
+}
+
+func delta(i int, extra string) string {
+	return `{"_d":1,"n":` + strconv.Itoa(i) + `,"set":{"spot":` + strconv.Itoa(i) + extra + `}}`
+}
+
+// MGT-030/D4: a ladder row that lands late, inside an instant already served,
+// must not leave a stale cached body. The cache keys on the newest row applied,
+// so a request at T+120 replays the late rows in (T+30, T+60] instead of
+// extending from the requested instant T+60 and skipping them.
+func TestProfileCacheSeesLateRowsAfterServedInstant(t *testing.T) {
+	db, path, store := lateRowDB(t)
+	dl := NewDataLoader(nil, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+
+	const T = 1000.0
+	store(T, `{"spot":0,"strikes":[[100,1,0]]}`)
+	store(T+10, delta(10, ""))
+	store(T+30, delta(30, ""))
+
+	// Serve T+60: the newest row is T+30, so the entry is keyed on T+30.
+	at60 := T + 60
+	if _, _, _, err := dl.profileAtCached(path, db, "classic_zero", &at60); err != nil {
+		t.Fatalf("serve T+60: %v", err)
+	}
+
+	// A lagging flush lands rows in (T+30, T+60] after that instant was served.
+	store(T+40, delta(40, `,"min_dte":7`))
+	store(T+60, delta(60, ""))
+
+	at120 := T + 120
+	cached, _, _, err := dl.profileAtCached(path, db, "classic_zero", &at120)
+	if err != nil {
+		t.Fatalf("serve T+120: %v", err)
+	}
+	fresh, _, _, err := profileAt(db, "classic_zero", &at120)
+	if err != nil {
+		t.Fatalf("uncached T+120: %v", err)
+	}
+	if !bytes.Equal(cached, fresh) {
+		t.Fatalf("cached body at T+120 differs from profileAt (late rows skipped):\n cached=%s\n fresh =%s", cached, fresh)
+	}
+	if !bytes.Contains(cached, []byte(`"min_dte":7`)) {
+		t.Fatalf("cached body at T+120 lost the late row's min_dte: %s", cached)
+	}
+}
+
+// D4, second clause: a row inserted at or BEFORE the entry's ts changes the
+// covered-row count, so the entry is refused and rebuilt instead of extended.
+func TestProfileCacheRebuildsWhenRowLandsBeforeEntryTS(t *testing.T) {
+	db, path, store := lateRowDB(t)
+	dl := NewDataLoader(nil, func(string, string) {})
+	t.Cleanup(func() { _ = dl.Close() })
+
+	const T = 2000.0
+	store(T, `{"spot":0,"strikes":[[100,1,0]]}`)
+	store(T+10, delta(10, ""))
+	store(T+30, delta(30, "")) // T+20 is a gap for now
+
+	at60 := T + 60
+	if _, _, _, err := dl.profileAtCached(path, db, "classic_zero", &at60); err != nil {
+		t.Fatalf("serve T+60: %v", err)
+	}
+
+	// A late row lands at T+20, before the entry's ts T+30. Only a full rebuild
+	// sees it; extending from T+30 would start after it.
+	store(T+20, delta(20, `,"min_dte":9`))
+
+	at120 := T + 120
+	cached, _, _, err := dl.profileAtCached(path, db, "classic_zero", &at120)
+	if err != nil {
+		t.Fatalf("serve T+120: %v", err)
+	}
+	fresh, _, _, err := profileAt(db, "classic_zero", &at120)
+	if err != nil {
+		t.Fatalf("uncached T+120: %v", err)
+	}
+	if !bytes.Equal(cached, fresh) {
+		t.Fatalf("cached body differs from profileAt after a pre-entry late row (stale base extended):\n cached=%s\n fresh =%s", cached, fresh)
+	}
+	if !bytes.Contains(cached, []byte(`"min_dte":9`)) {
+		t.Fatalf("cached body lost the pre-entry late row's min_dte: %s", cached)
+	}
+}
 
 // MGT-030: the replay cache must be byte-identical to the uncached rebuild for
 // sampled timestamps in the same keyframe. The fixture's profile rows are the

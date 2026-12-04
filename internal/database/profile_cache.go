@@ -3,6 +3,7 @@ package database
 import (
 	"container/list"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -23,9 +24,17 @@ type profileCacheKey struct {
 
 type profileCacheEntry struct {
 	key profileCacheKey
-	ts  float64 // the instant the cached body is built for
-	// body is the stripped live ladder at ts.
+	// ts is the newest ROW timestamp applied to body, not the instant it was
+	// requested for. A later request in the same keyframe reads only rows newer
+	// than this, so a lagging row that lands inside (ts, at] is still applied.
+	ts float64
+	// body is the stripped live ladder as of ts.
 	body []byte
+	// rows is the number of endpoint_profile rows for this endpoint with
+	// timestamp <= ts at the moment body was built. A late row inserted at or
+	// before ts changes this count without changing ts, so the entry becomes a
+	// stale base and must be rebuilt rather than extended (D4).
+	rows int64
 	// keyframeTS is the timestamp of the full ladder this body was built from.
 	// A request in a different keyframe cannot extend this entry.
 	keyframeTS float64
@@ -71,17 +80,6 @@ func (c *profileCache) put(e *profileCacheEntry) {
 	}
 }
 
-func (c *profileCache) invalidate(path string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key, el := range c.byK {
-		if key.path == path {
-			c.lru.Remove(el)
-			delete(c.byK, key)
-		}
-	}
-}
-
 // profileAtCached is profileAt with the MGT-030 replay cache for the live part.
 // It mirrors profileAt exactly: the live chain is rebuilt (or extended from the
 // cache), then a newer recovered snapshot, if any, wins.
@@ -111,11 +109,20 @@ func (dl *DataLoader) profileAtLiveCached(path string, db profileQuery, endpoint
 		return body, ts, chain, err
 	}
 	if e := dl.profileCache.get(key); e != nil && *at >= e.ts && *at-e.ts <= profileKeyframeEvery*10 {
-		// Try to extend from the cached body by reading only newer rows.
-		if body, ts, chain, ok, err := dl.extendLiveFrom(db, endpoint, at, e); err != nil {
+		// Try to extend from the cached body by reading only newer rows. The
+		// extension is refused when a row landed at or before e.ts since the
+		// body was built: a late row would otherwise be skipped and the body
+		// would answer with values that never existed (D4).
+		fresh, err := dl.entryStillFresh(db, endpoint, e)
+		if err != nil {
 			return nil, 0, 0, err
-		} else if ok {
-			return body, ts, chain, nil
+		}
+		if fresh {
+			if body, ts, chain, ok, err := dl.extendLiveFrom(db, endpoint, at, e); err != nil {
+				return nil, 0, 0, err
+			} else if ok {
+				return body, ts, chain, nil
+			}
 		}
 	}
 	body, ts, chain, err := profileAtLive(db, endpoint, at)
@@ -123,9 +130,35 @@ func (dl *DataLoader) profileAtLiveCached(path string, db profileQuery, endpoint
 		return nil, 0, 0, err
 	}
 	if at != nil && body != nil {
-		dl.cacheLive(key, *at, body)
+		covered, countErr := countRowsUpTo(db, endpoint, ts)
+		if countErr != nil {
+			covered = -1 // unknown fingerprint: force a rebuild next time
+		}
+		dl.cacheLiveRow(key, ts, body, covered)
 	}
 	return body, ts, chain, nil
+}
+
+// entryStillFresh reports whether the cached entry's rowset has not changed at
+// or before its ts. A new row beyond e.ts does not disturb the base (the extend
+// path reads it); a new row at or before e.ts does, and forces a rebuild.
+//
+// endpoint_profile is WITHOUT ROWID, so max(rowid) is not available; the row
+// count of the covered range is the fingerprint instead. A late insert inside
+// the range raises it, and since a live row is never deleted or rewritten at an
+// instant the base already covers, the count can only grow.
+func (dl *DataLoader) entryStillFresh(db profileQuery, endpoint string, e *profileCacheEntry) (bool, error) {
+	if e.rows < 0 {
+		return false, nil
+	}
+	var count int64
+	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile WHERE endpoint = ? AND timestamp <= ?`, endpoint, e.ts).Scan(&count); err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return count == e.rows, nil
+		}
+		return false, err
+	}
+	return count == e.rows, nil
 }
 
 // extendLiveFrom reads rows in (e.ts, at] and applies them on top of e.body. It
@@ -192,17 +225,34 @@ func (dl *DataLoader) extendLiveFrom(db profileQuery, endpoint string, at *float
 		chain = profileDeltaChain(items[len(items)-1].raw)
 	}
 	stripped := stripProfileMeta(body)
-	dl.cacheLive(profileCacheKey{path: e.key.path, endpoint: endpoint}, lastTS, stripped)
+	covered, countErr := countRowsUpTo(db, endpoint, lastTS)
+	if countErr != nil {
+		covered = -1 // unknown fingerprint: force a rebuild next time
+	}
+	dl.cacheLiveRow(profileCacheKey{path: e.key.path, endpoint: endpoint}, lastTS, stripped, covered)
 	return stripped, lastTS, chain, true, nil
 }
 
-func (dl *DataLoader) cacheLive(key profileCacheKey, ts float64, body []byte) {
+// countRowsUpTo is the fingerprint of the live rows a cached body covers.
+func countRowsUpTo(db profileQuery, endpoint string, ts float64) (int64, error) {
+	var count int64
+	err := db.QueryRow(`SELECT count(*) FROM endpoint_profile WHERE endpoint = ? AND timestamp <= ?`, endpoint, ts).Scan(&count)
+	if err != nil && strings.Contains(err.Error(), "no such table") {
+		return 0, nil
+	}
+	return count, err
+}
+
+// cacheLiveRow stores a rebuilt body keyed on the newest row timestamp applied,
+// with the covered-row count as its freshness fingerprint. A nil fingerprint
+// (rows < 0) is never extended, so a failed count only costs a rebuild.
+func (dl *DataLoader) cacheLiveRow(key profileCacheKey, ts float64, body []byte, rows int64) {
 	if dl.profileCache == nil || body == nil {
 		return
 	}
 	cp := make([]byte, len(body))
 	copy(cp, body)
-	dl.profileCache.put(&profileCacheEntry{key: key, ts: ts, body: cp})
+	dl.profileCache.put(&profileCacheEntry{key: key, ts: ts, body: cp, rows: rows})
 }
 
 // isLiveReadAt is true for a read at a concrete instant (nil means "newest",
