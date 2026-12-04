@@ -1,5 +1,5 @@
 import { logToBackend, setChartDebug } from '../shared/logging.js';
-import { getDefaultChartColors, datasetLabelsFromMetadata, priceScaleTag, isChartColorOffValue, computeNetSeries } from '../shared/series.js';
+import { getDefaultChartColors, datasetLabelsFromMetadata, priceScaleTag, isChartColorOffValue } from '../shared/series.js';
 import { splitSegmentsToLwArrays, SegmentPrimitive, segmentPairsToLineDataWithGaps, HorizontalSegmentsPaneView } from './series.js';
 import { optimizeDataPoints, getMarketDate, getMarketHoursLocal, filterToMarketHours } from './data.js';
 import { installZoom } from './zoom.js';
@@ -1215,7 +1215,7 @@ function captureWindow() {
                         }
                         return;
                     }
-                    const keys = ['timestamp', 'spot', 'zero_gamma', 'major_pos_vol', 'major_neg_vol', 'major_call_gamma', 'major_put_gamma', 'major_long_gamma', 'major_short_gamma', 'major_positive', 'major_negative', 'major_pos_oi', 'major_neg_oi', 'net'];
+                    const keys = ['timestamp', 'spot', 'zero_gamma', 'major_pos_vol', 'major_neg_vol', 'major_call_gamma', 'major_put_gamma', 'major_long_gamma', 'major_short_gamma', 'major_positive', 'major_negative', 'major_pos_oi', 'major_neg_oi'];
                     if (Number(data.timestamp[0]) === Number(lastChartTimestamp)) {
                         for (const key of keys) {
                             if (Array.isArray(chartDataCache[key]) && chartDataCache[key].length > 0) {
@@ -1238,12 +1238,8 @@ function captureWindow() {
                     data = chartDataCache;
                     await logToBackend('info', `[Chart] Merged incremental: ${data.timestamp.length} points, lastTs=${lastChartTimestamp}`);
                 } else if (data && data.incremental !== true && data.timestamp && Array.isArray(data.timestamp) && data.timestamp.length > 0) {
-                    chartDataCache = { ticker, dateStr, timestamp: [...data.timestamp], spot: data.spot ? [...data.spot] : [], zero_gamma: data.zero_gamma ? [...data.zero_gamma] : [], major_pos_vol: data.major_pos_vol ? [...data.major_pos_vol] : [], major_neg_vol: data.major_neg_vol ? [...data.major_neg_vol] : [], major_call_gamma: data.major_call_gamma ? [...data.major_call_gamma] : [], major_put_gamma: data.major_put_gamma ? [...data.major_put_gamma] : [], major_long_gamma: data.major_long_gamma ? [...data.major_long_gamma] : [], major_short_gamma: data.major_short_gamma ? [...data.major_short_gamma] : [], major_positive: data.major_positive ? [...data.major_positive] : [], major_negative: data.major_negative ? [...data.major_negative] : [], major_pos_oi: data.major_pos_oi ? [...data.major_pos_oi] : [], major_neg_oi: data.major_neg_oi ? [...data.major_neg_oi] : [], net: [] };
+                    chartDataCache = { ticker, dateStr, timestamp: [...data.timestamp], spot: data.spot ? [...data.spot] : [], zero_gamma: data.zero_gamma ? [...data.zero_gamma] : [], major_pos_vol: data.major_pos_vol ? [...data.major_pos_vol] : [], major_neg_vol: data.major_neg_vol ? [...data.major_neg_vol] : [], major_call_gamma: data.major_call_gamma ? [...data.major_call_gamma] : [], major_put_gamma: data.major_put_gamma ? [...data.major_put_gamma] : [], major_long_gamma: data.major_long_gamma ? [...data.major_long_gamma] : [], major_short_gamma: data.major_short_gamma ? [...data.major_short_gamma] : [], major_positive: data.major_positive ? [...data.major_positive] : [], major_negative: data.major_negative ? [...data.major_negative] : [], major_pos_oi: data.major_pos_oi ? [...data.major_pos_oi] : [], major_neg_oi: data.major_neg_oi ? [...data.major_neg_oi] : [] };
                     lastChartTimestamp = data.timestamp[data.timestamp.length - 1];
-                }
-                computeNetSeries(data);
-                if (chartDataCache && chartDataCache.ticker === ticker && chartDataCache.dateStr === dateStr) {
-                    computeNetSeries(chartDataCache);
                 }
                 if (typeof live.noteChartClock === 'function') live.noteChartClock();
                 
@@ -1447,7 +1443,6 @@ function captureWindow() {
                     'major_neg_vol',    // Negative gamma from live classic snapshots
                     'major_call_gamma', // Historical call gamma from the Ninja majors feed
                     'major_put_gamma',  // Historical put gamma from the Ninja majors feed
-                    'net',              // Net gamma (computed)
                     'major_long_gamma', // Long gamma
                     'major_short_gamma', // Short gamma
                     'major_positive',   // Major positive strike
