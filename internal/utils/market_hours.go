@@ -2,6 +2,7 @@ package utils
 
 import (
 	"log"
+	"sync"
 	"time"
 )
 
@@ -354,13 +355,187 @@ func sessionDateKey(date time.Time) string {
 	return date.Format("2006-01-02")
 }
 
+// calendarFirstYear and calendarLastYear bound the rule-based NYSE calendar.
+// Inside them the closures are computed, so no year is missed as 2025 once was.
+// Outside them the app falls back to the explicit tables and logs a warning.
+const (
+	calendarFirstYear = 2025
+	calendarLastYear  = 2035
+)
+
+// nthWeekday returns the day-of-month of the n-th weekday (0=Sunday) in a month.
+func nthWeekday(year int, month time.Month, weekday time.Weekday, n int) int {
+	first := time.Date(year, month, 1, 0, 0, 0, 0, MARKET_TIMEZONE)
+	delta := (int(weekday) - int(first.Weekday()) + 7) % 7
+	return 1 + delta + (n-1)*7
+}
+
+// lastWeekday returns the day-of-month of the last weekday in a month.
+func lastWeekday(year int, month time.Month, weekday time.Weekday) int {
+	last := time.Date(year, month+1, 0, 0, 0, 0, 0, MARKET_TIMEZONE) // day 0 of next month = last of this
+	delta := (int(last.Weekday()) - int(weekday) + 7) % 7
+	return last.Day() - delta
+}
+
+// observedWeekday applies the NYSE observance rule: Saturday -> Friday,
+// Sunday -> Monday. It returns the observed date's year/month/day.
+func observedWeekday(year int, month time.Month, day int) time.Time {
+	d := time.Date(year, month, day, 0, 0, 0, 0, MARKET_TIMEZONE)
+	switch d.Weekday() {
+	case time.Saturday:
+		return d.AddDate(0, 0, -1)
+	case time.Sunday:
+		return d.AddDate(0, 0, 1)
+	}
+	return d
+}
+
+// easterSunday returns Easter Sunday for a year (anonymous Gregorian algorithm).
+func easterSunday(year int) time.Time {
+	a := year % 19
+	b := year / 100
+	c := year % 100
+	d := b / 4
+	e := b % 4
+	f := (b + 8) / 25
+	g := (b - f + 1) / 3
+	h := (19*a + b - d - g + 15) % 30
+	i := c / 4
+	k := c % 4
+	l := (32 + 2*e + 2*i - h - k) % 7
+	m := (a + 11*h + 22*l) / 451
+	month := (h + l - 7*m + 114) / 31
+	day := ((h + l - 7*m + 114) % 31) + 1
+	return time.Date(year, time.Month(month), day, 0, 0, 0, 0, MARKET_TIMEZONE)
+}
+
+// computedClosure returns whether year has a full NYSE closure on this date and,
+// when it does, the observed date. It follows the NYSE rules; the explicit
+// tables below are the override for one-off special closures.
+func computedClosure(year int, month time.Month, day int) (time.Time, bool) {
+	// New Year's Day: observed. A Saturday Jan 1 has no Friday observance (the
+	// market is closed on the preceding Friday only when Jan 1 itself is Sunday).
+	if month == time.January && day == 1 {
+		if time.Date(year, 1, 1, 0, 0, 0, 0, MARKET_TIMEZONE).Weekday() == time.Saturday {
+			return time.Date(year, 1, 1, 0, 0, 0, 0, MARKET_TIMEZONE), true // no observance: the day itself
+		}
+		return observedWeekday(year, 1, 1), true
+	}
+	// MLK Day: 3rd Monday of January.
+	if month == time.January && day == nthWeekday(year, time.January, time.Monday, 3) {
+		return time.Date(year, 1, day, 0, 0, 0, 0, MARKET_TIMEZONE), true
+	}
+	// Presidents' Day: 3rd Monday of February.
+	if month == time.February && day == nthWeekday(year, time.February, time.Monday, 3) {
+		return time.Date(year, 2, day, 0, 0, 0, 0, MARKET_TIMEZONE), true
+	}
+	// Good Friday: Easter Sunday - 2 days.
+	if gf := easterSunday(year).AddDate(0, 0, -2); month == gf.Month() && day == gf.Day() {
+		return gf, true
+	}
+	// Memorial Day: last Monday of May.
+	if month == time.May && day == lastWeekday(year, time.May, time.Monday) {
+		return time.Date(year, 5, day, 0, 0, 0, 0, MARKET_TIMEZONE), true
+	}
+	// Juneteenth (from 2022): observed. The check is on the observed date, which
+	// can fall on Jun 18 (Saturday) or Jun 20 (Sunday).
+	if year >= 2022 {
+		if obs := observedWeekday(year, 6, 19); obs.Month() == month && obs.Day() == day {
+			return obs, true
+		}
+	}
+	// Independence Day: observed (Jul 3 when Jul 4 is Saturday, Jul 5 when it is
+	// Sunday).
+	if obs := observedWeekday(year, 7, 4); obs.Month() == month && obs.Day() == day {
+		return obs, true
+	}
+	// Labor Day: 1st Monday of September.
+	if month == time.September && day == nthWeekday(year, time.September, time.Monday, 1) {
+		return time.Date(year, 9, day, 0, 0, 0, 0, MARKET_TIMEZONE), true
+	}
+	// Thanksgiving: 4th Thursday of November.
+	if month == time.November && day == nthWeekday(year, time.November, time.Thursday, 4) {
+		return time.Date(year, 11, day, 0, 0, 0, 0, MARKET_TIMEZONE), true
+	}
+	// Christmas: observed (Dec 24 when Dec 25 is Saturday, Dec 26 when Sunday).
+	if obs := observedWeekday(year, 12, 25); obs.Month() == month && obs.Day() == day {
+		return obs, true
+	}
+	return time.Time{}, false
+}
+
 // IsFullMarketClosure reports an NYSE session that does not open at all.
 func IsFullMarketClosure(date time.Time) bool {
-	_, ok := nyseFullClosures[sessionDateKey(date)]
+	date = date.In(MARKET_TIMEZONE)
+	key := sessionDateKey(date)
+	// The rules are authoritative inside their range, so a year the tables do
+	// not list is still handled. Outside the range the explicit tables are all
+	// that remain, and the app warns once per year.
+	if date.Year() >= calendarFirstYear && date.Year() <= calendarLastYear {
+		if observed, ok := computedClosure(date.Year(), date.Month(), date.Day()); ok {
+			return sessionDateKey(observed) == key
+		}
+		// A special closure (a national day of mourning, say) is not derivable;
+		// the explicit table still flags it.
+		if _, ok := nyseFullClosures[key]; ok {
+			return true
+		}
+		return false
+	}
+	warnCalendarOutOfRange(date.Year())
+	_, ok := nyseFullClosures[key]
 	return ok
 }
 
+// earlyCloseComputed reports whether a market day closes at 13:00 ET under the
+// rules: the day after Thanksgiving, Dec 24 when it is a weekday and Dec 25 is
+// not a Monday, and Jul 3 when it is a weekday and Jul 4 is not a Monday.
+func earlyCloseComputed(date time.Time) bool {
+	year := date.Year()
+	// Day after Thanksgiving (4th Thursday of November + 1).
+	thanks := time.Date(year, 11, nthWeekday(year, time.November, time.Thursday, 4), 0, 0, 0, 0, MARKET_TIMEZONE)
+	if sessionDateKey(date) == sessionDateKey(thanks.AddDate(0, 0, 1)) {
+		return true
+	}
+	// Dec 24, weekday, and Dec 25 is not a Monday.
+	if date.Month() == time.December && date.Day() == 24 && date.Weekday() != time.Saturday && date.Weekday() != time.Sunday {
+		if time.Date(year, 12, 25, 0, 0, 0, 0, MARKET_TIMEZONE).Weekday() != time.Monday {
+			return true
+		}
+	}
+	// Jul 3, weekday, and Jul 4 is not a Monday.
+	if date.Month() == time.July && date.Day() == 3 && date.Weekday() != time.Saturday && date.Weekday() != time.Sunday {
+		if time.Date(year, 7, 4, 0, 0, 0, 0, MARKET_TIMEZONE).Weekday() != time.Monday {
+			return true
+		}
+	}
+	return false
+}
+
 func isEarlyClose(date time.Time) bool {
+	date = date.In(MARKET_TIMEZONE)
+	if date.Year() >= calendarFirstYear && date.Year() <= calendarLastYear {
+		if earlyCloseComputed(date) {
+			return true
+		}
+		if _, ok := nyseEarlyCloses[sessionDateKey(date)]; ok {
+			return true
+		}
+		return false
+	}
+	warnCalendarOutOfRange(date.Year())
 	_, ok := nyseEarlyCloses[sessionDateKey(date)]
 	return ok
+}
+
+// warnedYears remembers which out-of-range years have already logged, so the
+// warning is printed once per year instead of on every session check.
+var warnedYears sync.Map
+
+func warnCalendarOutOfRange(year int) {
+	if _, seen := warnedYears.LoadOrStore(year, struct{}{}); seen {
+		return
+	}
+	log.Printf("[CALENDAR] NYSE calendar has no rules for %d (range %d-%d); using the explicit tables only",
+		year, calendarFirstYear, calendarLastYear)
 }
