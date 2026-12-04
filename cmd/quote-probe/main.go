@@ -5,7 +5,9 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -18,6 +20,11 @@ import (
 )
 
 func main() {
+	keysMode := flag.Bool("keys", false, "dump the full JSON key tree of classic_zero for -tickers and exit")
+	tickersFlag := flag.String("tickers", "ES_SPX,NQ_NDX", "comma-separated tickers for -keys")
+	findFlag := flag.String("find", "contract,expir,basis,settle,roll,month,symbol,series", "substrings to flag among the dumped keys (comma-separated)")
+	flag.Parse()
+
 	cfgPath, err := config.GetConfigPath()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config path:", err)
@@ -34,6 +41,30 @@ func main() {
 		os.Exit(1)
 	}
 
+	client := api.NewClient(settings.APITKey, func(string, string) {})
+
+	// -keys names its own tickers, so it does not depend on what is enabled for
+	// collection.
+	if *keysMode {
+		tickers := splitList(*tickersFlag)
+		if len(tickers) == 0 {
+			fmt.Fprintln(os.Stderr, "no tickers given")
+			os.Exit(1)
+		}
+		find := splitList(*findFlag)
+		var failed bool
+		for _, t := range tickers {
+			if err := dumpEndpointKeys(client, t, "classic_zero", find, os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "keys %s: %v\n", t, err)
+				failed = true
+			}
+		}
+		if failed {
+			os.Exit(1)
+		}
+		return
+	}
+
 	enabled := config.GetEnabledTickers(settings.TickerConfigs)
 	if len(enabled) == 0 {
 		fmt.Fprintln(os.Stderr, "no tickers with collection_enabled")
@@ -41,7 +72,6 @@ func main() {
 	}
 	sort.Strings(enabled)
 
-	client := api.NewClient(settings.APITKey, func(string, string) {})
 	querySystem := api.NewQuerySystem(settings, client)
 
 	planned := api.PlannedEndpoints(settings)
@@ -183,6 +213,176 @@ func main() {
 
 	fmt.Printf("\nfield coverage: spot missing on %d tickers, zero_gamma on %d, strikes on %d, mini_contracts on %d\n",
 		spotMissing, zeroMissing, strikesMissing, miniMissing)
+}
+
+func splitList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// dumpEndpointKeys prints every JSON key of one endpoint response as a sorted
+// dotted path, then flags any path containing one of the find substrings. It
+// answers "does the vendor send a contract/expiry/basis field" from the payload
+// itself, so nothing has to be inferred from the docs.
+func dumpEndpointKeys(client *api.Client, ticker, endpoint string, find []string, w io.Writer) error {
+	res, err := client.FetchEndpoint(nil, endpoint, ticker)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return fmt.Errorf("empty response")
+	}
+
+	var paths []string
+	collectKeyPaths("", res, &paths)
+	sort.Strings(paths)
+
+	// The client adds these to every decoded response; they are not vendor
+	// fields and must not be counted as such in the doc.
+	injected := map[string]bool{"_response_time": true, "_response_headers": true}
+
+	fmt.Fprintf(w, "\n=== %s %s ===\n", ticker, endpoint)
+	fmt.Fprintf(w, "captured_at_utc=%s\n", time.Now().UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "top_level_keys=%d (vendor=%d client_added=%d) dotted_paths=%d\n",
+		len(res), len(res)-countInjected(res, injected), countInjected(res, injected), len(paths))
+
+	fmt.Fprintln(w, "\n-- top-level keys --")
+	var top []string
+	for k := range res {
+		top = append(top, k)
+	}
+	sort.Strings(top)
+	for _, k := range top {
+		note := ""
+		if injected[k] {
+			note = "  (client-added)"
+		}
+		fmt.Fprintf(w, "  %s\t%s%s\n", k, jsonType(res[k]), note)
+	}
+
+	fmt.Fprintln(w, "\n-- all dotted key paths --")
+	for _, p := range paths {
+		fmt.Fprintf(w, "  %s\n", p)
+	}
+
+	fmt.Fprintln(w, "\n-- keyword matches --")
+	matched := false
+	for _, p := range paths {
+		lower := strings.ToLower(p)
+		for _, needle := range find {
+			if strings.Contains(lower, strings.ToLower(needle)) {
+				fmt.Fprintf(w, "  MATCH %-10s %s\n", needle, p)
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		fmt.Fprintln(w, "  (none)")
+	}
+	return nil
+}
+
+// collectKeyPaths walks a decoded JSON value and records a dotted path for every
+// object key. Arrays are descended without indexing so strike arrays do not
+// print one path per element; the array itself is reported as "path[]".
+//
+// The client keeps arrays and objects as json.RawMessage (decodeResponse), so
+// those have to be unmarshalled here or their keys would be invisible.
+func collectKeyPaths(prefix string, v interface{}, out *[]string) {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		for k, child := range val {
+			p := k
+			if prefix != "" {
+				p = prefix + "." + k
+			}
+			if isJSONArray(child) {
+				*out = append(*out, p+"[]")
+				collectKeyPaths(p, child, out)
+				continue
+			}
+			*out = append(*out, p)
+			collectKeyPaths(p, child, out)
+		}
+	case []interface{}:
+		for _, item := range val {
+			collectKeyPaths(prefix, item, out)
+		}
+	case json.RawMessage:
+		decoded, ok := decodeRawJSON(val)
+		if ok {
+			collectKeyPaths(prefix, decoded, out)
+		}
+	}
+}
+
+func countInjected(res map[string]interface{}, injected map[string]bool) int {
+	n := 0
+	for k := range res {
+		if injected[k] {
+			n++
+		}
+	}
+	return n
+}
+
+// isJSONArray reports whether a value is an array, whether it has already been
+// decoded or is still the raw slice the client keeps.
+func isJSONArray(v interface{}) bool {
+	switch val := v.(type) {
+	case []interface{}:
+		return true
+	case json.RawMessage:
+		trimmed := strings.TrimSpace(string(val))
+		return strings.HasPrefix(trimmed, "[")
+	}
+	return false
+}
+
+// decodeRawJSON turns a raw JSON array or object into the generic form the
+// walker understands. A scalar is returned as-is, and anything that does not
+// parse is reported as undecodable so the dump never silently drops a branch.
+func decodeRawJSON(raw json.RawMessage) (interface{}, bool) {
+	var decoded interface{}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func jsonType(v interface{}) string {
+	switch val := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "bool"
+	case float64:
+		return "number"
+	case string:
+		return "string"
+	case []interface{}:
+		return "array"
+	case map[string]interface{}:
+		return "object"
+	case json.RawMessage:
+		// The client keeps arrays and objects raw; report what they are.
+		switch {
+		case isJSONArray(val):
+			return "array"
+		case strings.HasPrefix(strings.TrimSpace(string(val)), "{"):
+			return "object"
+		default:
+			return "raw"
+		}
+	default:
+		return fmt.Sprintf("%T", v)
+	}
 }
 
 func arrayLen(v interface{}) int {

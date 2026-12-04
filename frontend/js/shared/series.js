@@ -6,7 +6,6 @@ export const CHART_SERIES_METADATA = [
     { key: 'major_neg_vol', label: 'Negative Gamma', defaultColor: '#F44336' },
     { key: 'major_call_gamma', label: 'Call Gamma', defaultColor: '#2BE05C' },
     { key: 'major_put_gamma', label: 'Put Gamma', defaultColor: '#FF4747' },
-    { key: 'net', label: 'Net Gamma', defaultColor: '#00FFFF' },
     { key: 'major_long_gamma', label: 'Long Gamma', defaultColor: '#9C27B0' },
     { key: 'major_short_gamma', label: 'Short Gamma', defaultColor: '#00BCD4' },
     { key: 'major_positive', label: 'Major Positive Strike', defaultColor: '#8BC34A' },
@@ -59,7 +58,9 @@ export function getChartColorsOffFromSettings(settings) {
     return off;
 }
 
-// Match NinjaScript Net plot level: spot + ((pos - abs(neg)) / 100)
+// Match NinjaScript Net plot level: spot + ((pos - abs(neg)) / 100).
+// Used by the main window's Net column; the chart no longer draws a Net line
+// (MGT-034) because it sat within a couple of points of spot and duplicated it.
 export function computeNetGamma(spot, posGamma, negGamma) {
     if (typeof spot !== 'number' || typeof posGamma !== 'number' || typeof negGamma !== 'number') {
         return null;
@@ -68,19 +69,4 @@ export function computeNetGamma(spot, posGamma, negGamma) {
         return null;
     }
     return spot + ((posGamma - Math.abs(negGamma)) / 100);
-}
-
-export function computeNetSeries(dataObj) {
-    if (!dataObj || !Array.isArray(dataObj.major_pos_vol) || !Array.isArray(dataObj.major_neg_vol) || !Array.isArray(dataObj.spot)) {
-        return;
-    }
-    const len = Math.min(dataObj.major_pos_vol.length, dataObj.major_neg_vol.length, dataObj.spot.length);
-    const net = new Array(len);
-    for (let i = 0; i < len; i++) {
-        const pos = Number(dataObj.major_pos_vol[i]);
-        const neg = Number(dataObj.major_neg_vol[i]);
-        const spot = Number(dataObj.spot[i]);
-        net[i] = computeNetGamma(spot, pos, neg);
-    }
-    dataObj.net = net;
 }
