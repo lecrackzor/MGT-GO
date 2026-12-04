@@ -158,11 +158,16 @@ func alignToRows(timestamps database.ChartSeries, samples []api.HistMajor) []dat
 		if !liveValue(call) && !liveValue(put) {
 			continue
 		}
+		// A side the feed had no value for is the NaN sentinel, not 0. Writing 0
+		// would store a fabricated level the fill can never replace (it only
+		// touches NULL columns), and a level 0 is the vendor's placeholder in
+		// any case (LevelFields). FillMajorLevels turns the sentinel into NULL
+		// so a later sample can fill it (D7), the same as app_majors_store.go.
 		if !liveValue(call) {
-			call = 0
+			call = database.MajorLevelMissing
 		}
 		if !liveValue(put) {
-			put = 0
+			put = database.MajorLevelMissing
 		}
 		out = append(out, database.MajorLevel{Timestamp: ts, Call: call, Put: put})
 	}

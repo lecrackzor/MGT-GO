@@ -20,8 +20,11 @@ import (
 type MajorLevel struct {
 	Timestamp float64
 	// Call and Put are the two levels. A side the feed did not give a value for
-	// is left as a NaN sentinel, and FillMajorLevels writes NULL for it rather
-	// than a fabricated 0. A genuine 0 is a real level and is stored.
+	// is the MajorLevelMissing NaN sentinel, and FillMajorLevels writes NULL for
+	// it rather than a fabricated 0. major_call_gamma / major_put_gamma are level
+	// columns, so a stored 0 is the vendor placeholder, not a price (LevelFields);
+	// the sentinel keeps "unknown" distinct from it so a later sample can fill it
+	// (D7).
 	Call float64
 	Put  float64
 }
