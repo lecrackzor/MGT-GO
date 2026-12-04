@@ -350,6 +350,12 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 
 	// Execute queries in parallel, bounded globally so every ticker batch
 	// shares one pool of connections.
+	//
+	// The batch's fetch time is taken once, before the requests go out, so every
+	// endpoint in this wave is aged against the same instant. It is what the
+	// per-endpoint staleness gate (D2) compares each endpoint's own vendor time
+	// against.
+	fetchedAt := time.Now()
 	results := make(map[api.Query]map[string]interface{})
 	fetchErrors := make(map[api.Query]error)
 	var wg sync.WaitGroup
@@ -390,7 +396,9 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 	wg.Wait()
 
 	// Aggregate results by ticker in endpoint order, not map iteration order.
-	tickerData := dcc.aggregateResults(validatedQueries, results, fetchErrors)
+	// The per-endpoint gates need the batch's fetch time to age each endpoint
+	// against the same instant.
+	tickerData := dcc.aggregateResultsAt(validatedQueries, results, fetchErrors, fetchedAt)
 
 	for ticker, data := range tickerData {
 		if len(data) == 0 {
@@ -562,10 +570,37 @@ func keepChartScalar(written map[string]map[string]int, ticker, endpoint, field 
 // so two ladders that both use "strikes" do not overwrite each other.
 // A null from a later endpoint does not erase a value already kept.
 // The row timestamp is the newest timestamp across the endpoints.
+//
+// It runs the merge with no fetch-time reference, so the per-endpoint staleness
+// gate (D2) is inert here. Production goes through aggregateResultsAt with the
+// batch's fetch time; unit tests that only exercise merge behaviour keep using
+// this entry point unchanged.
 func (dcc *DataCollectionCoordinator) aggregateResults(
 	queries []api.Query,
 	results map[api.Query]map[string]interface{},
 	fetchErrors map[api.Query]error,
+) map[string]map[string]interface{} {
+	return dcc.aggregateResultsAt(queries, results, fetchErrors, time.Time{})
+}
+
+// aggregateResultsAt merges endpoint payloads, gating each endpoint on its OWN
+// vendor timestamp.
+//
+// D2: an endpoint whose own vendor time is more than MaxSampleAgeSeconds older
+// than fetchedAt contributes no scalars and no ladder, so a fresh sibling cannot
+// stamp its stale values with the newer row time. It is counted under
+// RejectedStale as "<ticker>:<endpoint>", not the bare ticker, so the offending
+// endpoint is visible. A gated-out endpoint does not set the row time either: a
+// row must not gain a timestamp from an endpoint whose values were dropped. If
+// every endpoint is gated out, the ticker has no timestamp and the sample is
+// rejected downstream, exactly as MGT-007 describes.
+//
+// fetchedAt zero means "no fetch-time reference" and disables the age gate.
+func (dcc *DataCollectionCoordinator) aggregateResultsAt(
+	queries []api.Query,
+	results map[api.Query]map[string]interface{},
+	fetchErrors map[api.Query]error,
+	fetchedAt time.Time,
 ) map[string]map[string]interface{} {
 	tickerData := make(map[string]map[string]interface{})
 	newest := make(map[string]float64)
@@ -575,6 +610,12 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 	// carried out of the merge under "_endpoint_ts" so the writer can stamp
 	// each ladder correctly.
 	endpointTS := make(map[string]map[string]float64)
+
+	fetchedUnix := 0.0
+	if !fetchedAt.IsZero() {
+		fetchedUnix = float64(fetchedAt.Unix())
+	}
+	maxAge := dcc.maxSampleAgeSeconds()
 
 	for _, query := range queries {
 		data, exists := tickerData[query.Ticker]
@@ -588,6 +629,16 @@ func (dcc *DataCollectionCoordinator) aggregateResults(
 		}
 		if ts, ok := floatFrom(result["timestamp"]); ok {
 			ts = unixSeconds(ts)
+			// D2: this endpoint's own vendor time is aged against the batch's
+			// fetch time, not against a fresher sibling's timestamp. A stale
+			// endpoint's scalars and ladder must not be stored at the newer row
+			// time, so it contributes nothing at all.
+			if fetchedUnix > 0 && fetchedUnix-ts > float64(maxAge) {
+				dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, query.Ticker+":"+query.Endpoint)
+				dcc.logf("coordinator", "Dropping %s:%s: stale by %.0fs (limit %ds)",
+					query.Ticker, query.Endpoint, fetchedUnix-ts, maxAge)
+				continue
+			}
 			// Keep each endpoint's own vendor timestamp alongside the merged row
 			// time, so a stale ladder is stored at its real time, not the newest.
 			m := endpointTS[query.Ticker]
@@ -714,16 +765,24 @@ func isBlank(v interface{}) bool {
 // before 09:30 by clock skew, and should not be rejected for it.
 const sessionSlackSeconds = 60
 
+// maxSampleAgeSeconds is the configured age limit for a live sample, or the
+// default when unset. The per-endpoint gate (D2) and the whole-sample gate
+// (MGT-006) must agree on it, so both read it here.
+func (dcc *DataCollectionCoordinator) maxSampleAgeSeconds() int {
+	if dcc.querySystem != nil {
+		if settings := dcc.querySystem.Settings(); settings != nil && settings.MaxSampleAgeSeconds > 0 {
+			return settings.MaxSampleAgeSeconds
+		}
+	}
+	return config.DefaultMaxSampleAgeSeconds
+}
+
 // rejectSample decides whether a live sample must be dropped, and returns why:
 // "stale" (older than MaxSampleAgeSeconds) or "out_of_session" (its vendor time
 // is outside the current session). "" means accept. Recovery passes never call
 // this: they carry their own date and range.
 func (dcc *DataCollectionCoordinator) rejectSample(ticker string, vendorTS, fetchedAt float64) string {
-	settings := dcc.querySystem.Settings()
-	maxAge := config.DefaultMaxSampleAgeSeconds
-	if settings != nil && settings.MaxSampleAgeSeconds > 0 {
-		maxAge = settings.MaxSampleAgeSeconds
-	}
+	maxAge := dcc.maxSampleAgeSeconds()
 	// A snapshot stamped in the future relative to fetch is as wrong as an old
 	// one; the age test below is one-sided on purpose (vendorTS <= fetchedAt).
 	if fetchedAt-vendorTS > float64(maxAge) {
