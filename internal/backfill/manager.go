@@ -76,6 +76,21 @@ func (g *eodGate) stop() {
 	g.mu.Unlock()
 }
 
+// dropReason explains why a worker gave a ticker up without attempting it, so
+// the report records the cause instead of a bare "skipped".
+func (g *eodGate) dropReason(ctx context.Context) string {
+	g.mu.Lock()
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped {
+		return "archive access denied"
+	}
+	if ctx.Err() != nil {
+		return "pass cancelled"
+	}
+	return "gate closed"
+}
+
 // wait blocks until a worker may issue another request. It returns false when
 // the queue was stopped (a 401/403) or the context was cancelled.
 func (g *eodGate) wait(ctx context.Context) bool {
@@ -98,6 +113,17 @@ func (g *eodGate) wait(ctx context.Context) bool {
 		case <-timer.C:
 		}
 	}
+}
+
+// recordDropped appends a ticker the queue did not attempt to the report, so a
+// cancelled or stopped pass lists every ticker it left undone instead of
+// returning a silently short report. The ticker has no ledger record, so the
+// next pass retries it; only the reason is recorded here.
+func (m *Manager) recordDropped(mu *sync.Mutex, report *Report, ticker, reason string) {
+	mu.Lock()
+	report.Skipped = append(report.Skipped, ticker+": "+reason)
+	report.LastError = reason
+	mu.Unlock()
 }
 
 // Report is the outcome of one recovery pass.
@@ -756,12 +782,18 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 			defer wg.Done()
 			for ticker := range jobs {
 				if ctx.Err() != nil {
+					// The pass context is gone, so this ticker was not
+					// attempted. Record it: a cancelled pass must never look
+					// like a clean run that simply had fewer tickers.
+					m.recordDropped(&mu, &report, ticker, "pass cancelled")
 					continue
 				}
 				// The gate holds every worker while a 429's Retry-After window
 				// is open, and stops the queue after a 401/403. A worker that
-				// cannot proceed keeps draining jobs so the feeder never blocks.
+				// cannot proceed keeps draining jobs so the feeder never blocks,
+				// and records each ticker it drops so a stopped pass is visible.
 				if !gate.wait(ctx) {
+					m.recordDropped(&mu, &report, ticker, gate.dropReason(ctx))
 					continue
 				}
 				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date)
