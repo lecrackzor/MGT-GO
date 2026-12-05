@@ -424,36 +424,111 @@ func (m *Manager) CatchUp(ctx context.Context) {
 	}
 }
 
-// RunEODIfDue runs the archive pass once the configured time has passed. It
-// retries a partial pass at most every fifteen minutes and never starts after
-// 19:00 ET, so the app can quit instead of waiting.
+// eodRetryInterval is the minimum gap between two archive attempts for the same
+// session. A failed ticker is retried at this cadence for the whole lifetime of
+// its archive, never faster.
+const eodRetryInterval = 15 * time.Minute
+
+// nextTradingDay returns the session after date, skipping weekends and full
+// NYSE closures.
+func nextTradingDay(date time.Time) time.Time {
+	d := date.In(utils.GetMarketTimezone())
+	for {
+		d = d.AddDate(0, 0, 1)
+		if !utils.IsWeekend(d) && !utils.IsFullMarketClosure(d) {
+			return d
+		}
+	}
+}
+
+// archiveRetryWindow is the span over which a session's end-of-day archive is
+// the latest report the server serves: from the moment it becomes eligible
+// (17:00 ET, never earlier than the configured EODBackfillTime, which defaults
+// to 17:15 and so also covers a short publication lag) until 17:00 ET on the
+// next trading day, when that day's export supersedes it.
+func archiveRetryWindow(date time.Time, startHour, startMin int) (time.Time, time.Time) {
+	et := utils.GetMarketTimezone()
+	y, mo, d := date.Date()
+	start := time.Date(y, mo, d, 17, 0, 0, 0, et)
+	if configured := time.Date(y, mo, d, startHour, startMin, 0, 0, et); configured.After(start) {
+		start = configured
+	}
+	next := nextTradingDay(date)
+	end := time.Date(next.Year(), next.Month(), next.Day(), 17, 0, 0, 0, et)
+	return start, end
+}
+
+// archiveSessionServedAt returns the session whose end-of-day archive the
+// server is currently serving, and whether now falls inside that session's
+// retry window. Before today's 17:00 export the server still serves the
+// previous trading day, so that is the session returned: an attempt must target
+// the report that is actually published, never a session that is not out yet.
+func archiveSessionServedAt(now time.Time, startHour, startMin int) (time.Time, bool) {
+	today := utils.GetMarketDateForDate(now)
+	if start, end := archiveRetryWindow(today, startHour, startMin); !now.Before(start) && now.Before(end) {
+		return today, true
+	}
+	previous := utils.GetLastTradingDay(today.AddDate(0, 0, -1))
+	if start, end := archiveRetryWindow(previous, startHour, startMin); !now.Before(start) && now.Before(end) {
+		return previous, true
+	}
+	return time.Time{}, false
+}
+
+// allSettled reports whether every enabled ticker already has a ledger record
+// for the session, so a pass would only re-scan settled days. Without this the
+// window, which runs until the next trading day's export, would log a full
+// "already recovered" pass every fifteen minutes all night.
+func (m *Manager) allSettled(settings *config.Settings, date time.Time) bool {
+	store := m.state(settings)
+	dateStr := date.Format("2006-01-02")
+	for _, ticker := range m.tickers(settings) {
+		if _, ok := store.record(dateStr, ticker); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// RunEODIfDue retries the session whose archive the server is currently serving,
+// at most once every fifteen minutes, for as long as that archive is live. The
+// window closes when the next trading day's 17:00 ET export supersedes it, not
+// at 19:00 the same evening, so a day left unsettled in the evening is still
+// retried overnight and into the next morning.
 func (m *Manager) RunEODIfDue(ctx context.Context, now time.Time) {
 	settings := m.settings()
 	if !m.enabled(settings) {
 		return
 	}
 	now = now.In(utils.GetMarketTimezone())
-	if now.Hour() >= 19 {
-		return
-	}
 	hour, minute := parseClock(settings.EODBackfillTime, 17, 15)
-	if now.Hour()*60+now.Minute() < hour*60+minute {
+	date, ok := archiveSessionServedAt(now, hour, minute)
+	if !ok {
 		return
 	}
-	date := utils.GetMarketDate()
-	if !m.markPass(date.Format("2006-01-02"), 15*time.Minute) {
+	if m.allSettled(settings, date) {
+		return
+	}
+	if !m.markPassAt(date.Format("2006-01-02"), now, eodRetryInterval) {
 		return
 	}
 	m.RunEOD(ctx, date)
 }
 
 func (m *Manager) markPass(date string, interval time.Duration) bool {
+	return m.markPassAt(date, time.Now(), interval)
+}
+
+// markPassAt is markPass with the clock supplied by the caller, so the archive
+// pass enforces its interval against the same `now` it evaluates its window
+// with instead of the wall clock.
+func (m *Manager) markPassAt(date string, now time.Time, interval time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if last, ok := m.lastPass[date]; ok && time.Since(last) < interval {
+	if last, ok := m.lastPass[date]; ok && now.Sub(last) < interval {
 		return false
 	}
-	m.lastPass[date] = time.Now()
+	m.lastPass[date] = now
 	return true
 }
 
