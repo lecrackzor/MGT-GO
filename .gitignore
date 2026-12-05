@@ -78,3 +78,6 @@ dist/
 *.pb.gz
 *.prof
 pprof/
+
+# Command Code local state
+.commandcode/
