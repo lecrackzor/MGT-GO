@@ -1078,7 +1078,14 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		Scalars:     report.Scalars,
 		Ladders:     report.Ladders,
 		LadderBytes: report.LadderBytes,
-		At:          time.Now(),
+		// A capped day is recorded as capped, not left open. The per-day byte
+		// cap is a deliberate bound on how much one ticker-day may add; retrying
+		// would download the whole archive again and, because the cap is applied
+		// per batch, keep adding another cap's worth until the archive rolls off.
+		// So it stays settled, but the record carries the truncation so a capped
+		// day is not mistaken for a complete one.
+		Capped: report.LadderCapHit > 0,
+		At:     time.Now(),
 	})
 	return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit}
 }
