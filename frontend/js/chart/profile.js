@@ -318,40 +318,62 @@ function levelPrice(data, field) {
     return null;
 }
 
-// The chart's own column for one field, but only at the exact timestamp the
-// profile snapshot is showing. The columns are index-aligned with
-// chartDataCache.timestamp, so the timestamp is located first and the value is
-// read at that index. No nearest point, no interpolation, no carry-forward: a
-// level from another minute is worse than a gap.
-function chartLevelAt(cache, field, at) {
+// Resolves a timestamp to its index in a chart clock. The clock is ascending,
+// so a binary search finds it; duplicates resolve to the first, and an
+// unordered clock falls back to the scan this replaces so the result always
+// matches `Number(times[i]) === ts`. Resolving once per publish keeps marksFor
+// from scanning the whole session timestamp array once per level.
+export function chartTimeIndex(times, at) {
     const ts = Number(at);
-    if (!cache || !Array.isArray(cache.timestamp) || !Number.isFinite(ts)) return null;
-    const column = cache[field];
-    if (!Array.isArray(column)) return null;
-    const times = cache.timestamp;
-    for (let i = 0; i < times.length; i++) {
-        if (Number(times[i]) !== ts) continue;
-        return i < column.length ? finitePrice(column[i]) : null;
+    if (!Array.isArray(times) || !Number.isFinite(ts)) return -1;
+    let lo = 0;
+    let hi = times.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const value = Number(times[mid]);
+        if (value === ts) {
+            let first = mid;
+            while (first > 0 && Number(times[first - 1]) === ts) first -= 1;
+            // A preceding stamp above ts means the clock is not ascending, so
+            // the binary result cannot be trusted; defer to the scan below.
+            if (first === 0 || Number(times[first - 1]) < ts) return first;
+            break;
+        }
+        if (value < ts) lo = mid + 1;
+        else hi = mid - 1;
     }
-    return null;
+    for (let i = 0; i < times.length; i++) {
+        if (Number(times[i]) === ts) return i;
+    }
+    return -1;
 }
 
-// The level price for the snapshot on screen. The profile payload wins. When
-// the endpoints stored for this instant do not carry the field, fall back to
-// the chart's series value at this same timestamp; a level that has neither
-// still draws nothing rather than a wrong number.
-export function levelValueFor(data, field, cache) {
+// The chart's own column for one field at an already-resolved index. The
+// columns are index-aligned with chartDataCache.timestamp. No nearest point,
+// no interpolation, no carry-forward: a level from another minute is worse
+// than a gap, and a 0 stays absent.
+export function levelValueAt(data, field, cache, index) {
     const price = levelPrice(data, field);
     if (price != null) return price;
-    return chartLevelAt(cache, field, data && data.timestamp);
+    if (index < 0 || !cache) return null;
+    const column = cache[field];
+    if (!Array.isArray(column) || index >= column.length) return null;
+    return finitePrice(column[index]);
+}
+
+// One-shot form for single callers and tests: resolve the snapshot's timestamp
+// to an index, then read the level, falling back to the chart value there.
+export function levelValueFor(data, field, cache) {
+    return levelValueAt(data, field, cache, chartTimeIndex(cache && cache.timestamp, data && data.timestamp));
 }
 
 export function marksFor(data, ticker, dateStr, cache) {
     const enabled = levelPrefs(readChartPrefs(ticker, dateStr));
+    const index = chartTimeIndex(cache && cache.timestamp, data && data.timestamp);
     const marks = [];
     for (const level of PROFILE_LEVELS) {
         if (enabled[level.id] === false) continue;
-        const price = levelValueFor(data, level.field, cache);
+        const price = levelValueAt(data, level.field, cache, index);
         if (price == null) continue;
         marks.push({ id: level.id, price: price, color: level.color, label: level.label });
     }
