@@ -1,11 +1,14 @@
 package app
 
 import (
+	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -110,5 +113,55 @@ func TestCommittedBindingsMatchAppMethods(t *testing.T) {
 			b.WriteString("binding functions with no App method:\n  " + strings.Join(stale, "\n  ") + "\n")
 		}
 		t.Fatal(b.String())
+	}
+}
+
+// fnvID is the method id Wails derives at call time: FNV-1a of
+// "<import path>.<Type>.<Method>".
+func fnvID(s string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum32()
+}
+
+// TestBindingIDsMatchRuntimeIDs compares the ids the generated file calls by with
+// the ids Wails computes from this package. TestCommittedBindingsMatchAppMethods
+// only checks names, so a rename followed by a regenerate that changed a
+// receiver or import path would keep every name in place while every id shifted;
+// the frontend would then call a function that exists by name and fails at
+// runtime with no build error.
+func TestBindingIDsMatchRuntimeIDs(t *testing.T) {
+	path := filepath.Join("..", "..", "frontend", "bindings", "market-terminal", "internal", "app", "app.js")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read bindings: %v", err)
+	}
+
+	re := regexp.MustCompile(`\$Call\.ByID\((\d+)`)
+	matches := re.FindAllStringSubmatch(string(raw), -1)
+	if len(matches) == 0 {
+		t.Fatal("no ByID calls in the bindings; the pattern missed the file")
+	}
+
+	ptrType := reflect.TypeOf(&App{})
+	namedType := ptrType.Elem()
+	pkgPath := namedType.PkgPath()
+	want := map[uint32]string{}
+	for i := 0; i < ptrType.NumMethod(); i++ {
+		name := ptrType.Method(i).Name
+		want[fnvID(fmt.Sprintf("%s.%s.%s", pkgPath, namedType.Name(), name))] = name
+	}
+	if len(want) == 0 {
+		t.Fatal("no methods reflected off App")
+	}
+
+	for _, m := range matches {
+		id, err := strconv.ParseUint(m[1], 10, 32)
+		if err != nil {
+			t.Fatalf("binding id %q is not a uint32: %v", m[1], err)
+		}
+		if _, ok := want[uint32(id)]; !ok {
+			t.Fatalf("binding id %s matches no method of %s.%s; regenerate the bindings", m[1], pkgPath, namedType.Name())
+		}
 	}
 }
