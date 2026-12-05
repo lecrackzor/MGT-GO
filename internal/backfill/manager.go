@@ -909,7 +909,11 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time, gate *eodGate) (result recoveryResult, majors int) {
 	defer func() {
 		if r := recover(); r != nil {
-			result = recoveryResult{err: fmt.Errorf("panic recovering %s: %v", ticker, r)}
+			// Keep whatever the archive already recovered — scalars, ladders,
+			// bytes and cap hits were written before the panic — and add the
+			// panic as this ticker's error. Zeroing the counts here reported a
+			// successful recovery as if it had written nothing.
+			result.err = fmt.Errorf("panic recovering %s: %v", ticker, r)
 			m.log("backfill", "archive pass: recovered from panic on %s: %v", ticker, r)
 		}
 	}()
