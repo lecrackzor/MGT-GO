@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -87,12 +89,41 @@ func TestEODLadderCapIsRecordedInLedger(t *testing.T) {
 		t.Fatalf("reloaded ledger record = %+v ok=%v, want Capped=true", reloaded, ok)
 	}
 
+	// The truncation must be visible in the written ledger row itself, not only
+	// in the pass report or the console log. Read the file back as text so this
+	// asserts the persisted key a user or a support dump would actually see.
+	raw, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatalf("reading the written ledger: %v", err)
+	}
+	if !strings.Contains(string(raw), `"ladder_capped": true`) {
+		t.Fatalf("written ledger row does not show the cap; on-disk row:\n%s", ledgerRowFor(t, raw, "2026-11-17", "SPX"))
+	}
+
 	// The capped day stays settled: a second pass must not download it again.
 	before := atomic.LoadInt64(&requests)
 	manager.RunEOD(context.Background(), date)
 	if after := atomic.LoadInt64(&requests); after != before {
 		t.Fatalf("a capped day was retried: requests %d -> %d", before, after)
 	}
+}
+
+// ledgerRowFor returns the raw JSON object the ledger holds for one ticker-day,
+// so a failure message shows the row actually written rather than a re-encoded
+// struct that could hide a missing field.
+func ledgerRowFor(t *testing.T, raw []byte, date, ticker string) string {
+	t.Helper()
+	var file struct {
+		Dates map[string]map[string]json.RawMessage `json:"dates"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return "could not parse ledger: " + err.Error()
+	}
+	row, ok := file.Dates[date][ticker]
+	if !ok {
+		return "no ledger row for " + date + " " + ticker
+	}
+	return string(row)
 }
 
 // buildLargeLadderArchive builds a zip with one classic/gex_zero entry whose
