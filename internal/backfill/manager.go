@@ -55,6 +55,10 @@ type eodGate struct {
 	mu      sync.Mutex
 	stopped bool
 	until   time.Time
+	// wake is closed by stop. A worker sleeping out a 429 window selects on it
+	// so a stop returns at once instead of waiting out the timer, which can be
+	// fifteen minutes. It is created lazily under mu so the zero value works.
+	wake chan struct{}
 }
 
 // pause moves the gate's open time forward by d, never backwards.
@@ -69,11 +73,23 @@ func (g *eodGate) pause(d time.Duration) {
 	g.mu.Unlock()
 }
 
-// stop closes the gate for the rest of the pass.
+// stop closes the gate for the rest of the pass and wakes every sleeper.
 func (g *eodGate) stop() {
 	g.mu.Lock()
-	g.stopped = true
+	if !g.stopped {
+		g.stopped = true
+		close(g.wakeLocked())
+	}
 	g.mu.Unlock()
+}
+
+// wakeLocked returns the channel stop closes, creating it on first use. Callers
+// hold mu, so a waiter can never read a nil channel that stop then replaces.
+func (g *eodGate) wakeLocked() chan struct{} {
+	if g.wake == nil {
+		g.wake = make(chan struct{})
+	}
+	return g.wake
 }
 
 // wait blocks until a worker may issue another request. It returns false when
@@ -86,6 +102,7 @@ func (g *eodGate) wait(ctx context.Context) bool {
 			return false
 		}
 		delay := time.Until(g.until)
+		wake := g.wakeLocked()
 		g.mu.Unlock()
 		if delay <= 0 {
 			return true
@@ -95,9 +112,36 @@ func (g *eodGate) wait(ctx context.Context) bool {
 		case <-ctx.Done():
 			timer.Stop()
 			return false
+		case <-wake:
+			timer.Stop()
+			return false
 		case <-timer.C:
 		}
 	}
+}
+
+// dropReason explains why wait turned a worker away, so a dropped ticker is
+// recorded with the cause instead of a generic "skipped".
+func (g *eodGate) dropReason(ctx context.Context) string {
+	g.mu.Lock()
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped {
+		return "archive access denied"
+	}
+	if ctx.Err() != nil {
+		return "pass cancelled"
+	}
+	return "gate closed"
+}
+
+// recordDropped appends a ticker the queue did not process to the report, so a
+// stopped or cancelled pass shows every ticker it left undone instead of a
+// silent shortfall.
+func (m *Manager) recordDropped(mu *sync.Mutex, report *Report, ticker, reason string) {
+	mu.Lock()
+	report.Skipped = append(report.Skipped, ticker+": "+reason)
+	mu.Unlock()
 }
 
 // Report is the outcome of one recovery pass.
@@ -756,12 +800,15 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 			defer wg.Done()
 			for ticker := range jobs {
 				if ctx.Err() != nil {
+					m.recordDropped(&mu, &report, ticker, "pass cancelled")
 					continue
 				}
 				// The gate holds every worker while a 429's Retry-After window
 				// is open, and stops the queue after a 401/403. A worker that
-				// cannot proceed keeps draining jobs so the feeder never blocks.
+				// cannot proceed keeps draining jobs so the feeder never blocks,
+				// and records each one it drops so a stopped pass is visible.
 				if !gate.wait(ctx) {
+					m.recordDropped(&mu, &report, ticker, gate.dropReason(ctx))
 					continue
 				}
 				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date)

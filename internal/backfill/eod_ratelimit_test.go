@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -96,6 +97,69 @@ func TestEODPassHonoursRetryAfter(t *testing.T) {
 	for _, start := range starts {
 		if start.After(rateLimitedAt) && start.Before(rateLimitedAt.Add(retryAfter-200*time.Millisecond)) {
 			t.Fatalf("a request started %v after the 429, inside the %v Retry-After window", start.Sub(rateLimitedAt), retryAfter)
+		}
+	}
+}
+
+// A stop must wake a worker that is sleeping out a 429 window. Before the fix
+// the sleeper waited for the timer, so a 401 landing during a 15 minute pause
+// held the pass open for the rest of it.
+func TestEODGateStopWakesASleeper(t *testing.T) {
+	gate := &eodGate{}
+	gate.pause(15 * time.Minute)
+
+	started := make(chan struct{})
+	returned := make(chan bool, 1)
+	go func() {
+		close(started)
+		returned <- gate.wait(context.Background())
+	}()
+	<-started
+	// Let wait reach its select on the timer.
+	time.Sleep(50 * time.Millisecond)
+	gate.stop()
+
+	select {
+	case allowed := <-returned:
+		if allowed {
+			t.Fatal("wait returned true after a stop")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a stopped gate left a worker sleeping out a 15 minute 429 window")
+	}
+}
+
+// Tickers the queue drops after a stop must be visible in the report, not
+// silently omitted from the pass.
+func TestEODStoppedPassRecordsSkippedTickers(t *testing.T) {
+	previous := eodConcurrency
+	eodConcurrency = 1
+	defer func() { eodConcurrency = previous }()
+
+	dir := t.TempDir()
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	settings := eodTestSettings(t, dir, "SPX", "AAPL", "QQQ", "IWM")
+	client := api.NewClient("test-key", func(string, string) {})
+	client.SetBaseURL(server.URL)
+	defer client.Close()
+	writer := database.NewDataWriter(settings, func(string, string) {})
+	defer writer.Close()
+
+	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
+	report := manager.RunEOD(context.Background(), date)
+
+	// SPX is attempted and fails; the other three are dropped by the stop.
+	skipped := strings.Join(report.Skipped, "\n")
+	for _, ticker := range []string{"AAPL", "IWM", "QQQ"} {
+		if !strings.Contains(skipped, ticker) {
+			t.Fatalf("%s is missing from Skipped after a stop; skipped = %v", ticker, report.Skipped)
 		}
 	}
 }
