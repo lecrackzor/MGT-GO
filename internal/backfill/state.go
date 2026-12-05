@@ -59,6 +59,10 @@ type stateStore struct {
 
 func newStateStore(path string) *stateStore {
 	store := &stateStore{path: path, data: stateFile{Dates: map[string]map[string]record{}, Majors: map[string]majorsRecord{}}}
+	// Sweep leftover temp files from a previous process killed mid-save. Each
+	// save writes a unique "*.tmp" sibling and renames it into place; a kill
+	// between write and rename leaves that file behind forever otherwise.
+	removeOrphanTemps(path)
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) == 0 {
 		return store
@@ -133,6 +137,23 @@ func (s *stateStore) forgetMajorsState(date, ticker string) {
 	s.save()
 }
 
+// renameFile is os.Rename, swapped in tests to force a stale-rename failure
+// deterministically instead of racing a real filesystem.
+var renameFile = os.Rename
+
+// removeOrphanTemps deletes "*.tmp" siblings a killed save left behind. The
+// pattern matches exactly the files save creates (base + ".*.tmp"), so it never
+// touches the ledger or an unrelated sibling.
+func removeOrphanTemps(path string) {
+	matches, err := filepath.Glob(path + ".*.tmp")
+	if err != nil {
+		return
+	}
+	for _, match := range matches {
+		_ = os.Remove(match)
+	}
+}
+
 // save writes the ledger atomically and keeps the newest 45 sessions.
 //
 // The whole marshal-write-rename runs under saveMu with a unique temp file.
@@ -183,28 +204,66 @@ func (s *stateStore) save() {
 	raw, err := json.MarshalIndent(s.data, "", "  ")
 	s.mu.Unlock()
 	if err != nil {
+		// Marshal failures are a programming error, not a transient disk fault;
+		// surface them rather than reporting a save that never happened.
+		s.warn("could not be saved", err)
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(s.path), 0755); err != nil {
+		s.warn("could not be saved", err)
 		return
 	}
 	// A unique temp file per save means a concurrent save can never write into
 	// or rename the file this one is about to move into place.
 	temp, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".*.tmp")
 	if err != nil {
+		s.warn("could not be saved", err)
 		return
 	}
 	tempName := temp.Name()
 	if _, err := temp.Write(raw); err != nil {
 		temp.Close()
 		_ = os.Remove(tempName)
+		s.warn("could not be saved", err)
 		return
 	}
 	if err := temp.Close(); err != nil {
 		_ = os.Remove(tempName)
+		s.warn("could not be saved", err)
 		return
 	}
-	if err := os.Rename(tempName, s.path); err != nil {
+	// A transient rename failure (an antivirus lock, a brief Windows sharing
+	// violation while a reader has the file open) must not throw the snapshot
+	// away: silently dropping it leaves an older ledger on disk, which reads
+	// back as "settled days were never recovered". Retry a few times with a
+	// short backoff, then give up loudly and remove the temp so it is not left
+	// as an orphan.
+	if err := s.renameIntoPlace(tempName); err != nil {
 		_ = os.Remove(tempName)
+		s.warn("could not be saved", err)
 	}
+}
+
+// renameIntoPlace renames temp onto the ledger path, retrying a few times with
+// a short backoff. It returns the last error if every attempt fails.
+func (s *stateStore) renameIntoPlace(tempName string) error {
+	const attempts = 5
+	delay := time.Millisecond
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = renameFile(tempName, s.path); err == nil {
+			return nil
+		}
+		if i < attempts-1 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+	}
+	return err
+}
+
+// warn logs a save failure with the store's path, so a snapshot that did not
+// land on disk is visible instead of silently reported as saved.
+func (s *stateStore) warn(message string, err error) {
+	log.Printf("[backfill] warning: ledger %s %s: %v", s.path, message, err)
 }

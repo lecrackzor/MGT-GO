@@ -26,10 +26,12 @@ import (
 // this host's cores idle, which is why a 59-ticker day took about an hour.
 //
 // Pass-level benchmark, 16 tickers through the real pipeline, twice each:
-//   10 -> 116.4 s / 11.67 MB/s
-//   12 -> 110.0 s / 12.34 MB/s   <- chosen
-//   14 -> 109.1 s / 12.44 MB/s
-//   16 -> 132.1 s / 10.28 MB/s
+//
+//	10 -> 116.4 s / 11.67 MB/s
+//	12 -> 110.0 s / 12.34 MB/s   <- chosen
+//	14 -> 109.1 s / 12.44 MB/s
+//	16 -> 132.1 s / 10.28 MB/s
+//
 // 12 and 14 tie within noise. 16 is ~20% slower with ~13% more CPU, because this
 // host has 24 logical but 16 physical cores and 16 workers oversubscribe them.
 // Memory is flat across the range (~15.7 GB peak heap, ~24 GB RSS), so the limit
@@ -55,6 +57,10 @@ type eodGate struct {
 	mu      sync.Mutex
 	stopped bool
 	until   time.Time
+	// wake is closed by stop. A worker sleeping out a 429 window selects on it
+	// so a stop returns at once instead of waiting out the timer, which can be
+	// fifteen minutes. It is created lazily under mu so the zero value works.
+	wake chan struct{}
 }
 
 // pause moves the gate's open time forward by d, never backwards.
@@ -69,10 +75,13 @@ func (g *eodGate) pause(d time.Duration) {
 	g.mu.Unlock()
 }
 
-// stop closes the gate for the rest of the pass.
+// stop closes the gate for the rest of the pass and wakes every sleeper.
 func (g *eodGate) stop() {
 	g.mu.Lock()
-	g.stopped = true
+	if !g.stopped {
+		g.stopped = true
+		close(g.wakeLocked())
+	}
 	g.mu.Unlock()
 }
 
@@ -91,6 +100,24 @@ func (g *eodGate) dropReason(ctx context.Context) string {
 	return "gate closed"
 }
 
+// wakeLocked returns the channel stop closes, creating it on first use. Callers
+// hold mu, so a waiter can never read a nil channel that stop then replaces.
+func (g *eodGate) wakeLocked() chan struct{} {
+	if g.wake == nil {
+		g.wake = make(chan struct{})
+	}
+	return g.wake
+}
+
+// blocked reports whether the gate would turn a worker away: the queue was
+// stopped, or a 429's window is still open. The majors fill consults it before
+// spending a request of its own.
+func (g *eodGate) blocked() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stopped || time.Now().Before(g.until)
+}
+
 // wait blocks until a worker may issue another request. It returns false when
 // the queue was stopped (a 401/403) or the context was cancelled.
 func (g *eodGate) wait(ctx context.Context) bool {
@@ -101,6 +128,7 @@ func (g *eodGate) wait(ctx context.Context) bool {
 			return false
 		}
 		delay := time.Until(g.until)
+		wake := g.wakeLocked()
 		g.mu.Unlock()
 		if delay <= 0 {
 			return true
@@ -110,15 +138,18 @@ func (g *eodGate) wait(ctx context.Context) bool {
 		case <-ctx.Done():
 			timer.Stop()
 			return false
+		case <-wake:
+			timer.Stop()
+			return false
 		case <-timer.C:
 		}
 	}
 }
 
-// recordDropped appends a ticker the queue did not attempt to the report, so a
-// cancelled or stopped pass lists every ticker it left undone instead of
-// returning a silently short report. The ticker has no ledger record, so the
-// next pass retries it; only the reason is recorded here.
+// recordDropped appends a ticker the queue did not process to the report, so a
+// stopped or cancelled pass shows every ticker it left undone instead of a
+// silent shortfall. The ticker has no ledger record, so the next pass retries
+// it; only the reason is recorded here.
 func (m *Manager) recordDropped(mu *sync.Mutex, report *Report, ticker, reason string) {
 	mu.Lock()
 	report.Skipped = append(report.Skipped, ticker+": "+reason)
@@ -525,10 +556,22 @@ func (m *Manager) backOff(err error) {
 		}
 		delay = time.Duration(seconds) * time.Second
 	}
-	m.mu.Lock()
-	m.rateLimitedUntil = time.Now().Add(delay)
-	m.mu.Unlock()
+	m.setRateLimitedUntil(delay)
 	m.log("backfill", "rate limited on intraday sweep; backing off for %v", delay)
+}
+
+// setRateLimitedUntil feeds a 429 into the shared backoff the periodic intraday
+// sweep reads. The archive and the intraday route draw on the same account
+// quota, so an archive 429 must pause the sweep too.
+func (m *Manager) setRateLimitedUntil(delay time.Duration) {
+	if delay <= 0 {
+		return
+	}
+	m.mu.Lock()
+	if next := time.Now().Add(delay); next.After(m.rateLimitedUntil) {
+		m.rateLimitedUntil = next
+	}
+	m.mu.Unlock()
 }
 
 // eodBackoffDelay is the pass-wide pause a 429 imposes on the archive workers.
@@ -796,7 +839,7 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 					m.recordDropped(&mu, &report, ticker, gate.dropReason(ctx))
 					continue
 				}
-				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date)
+				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date, gate)
 				scalars, ladders, bytes, requests, err := got.scalars, got.ladders, got.bytes, got.requests, got.err
 				mu.Lock()
 				report.Majors += majors
@@ -823,13 +866,16 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				}
 
 				// A 429 pauses every worker for the Retry-After window instead
-				// of hammering through it; a 401/403 stops the queue rather
-				// than spending the rest of the day's calls on a route the
-				// account cannot use.
+				// of hammering through it, and feeds the same window into the
+				// shared backoff the intraday sweep reads: both routes draw on
+				// one account quota. A 401/403 stops the queue rather than
+				// spending the rest of the day's calls on a route the account
+				// cannot use.
 				if isRateLimited(err) {
 					delay := eodBackoffDelay(err)
 					gate.pause(delay)
-					m.log("backfill", "archive pass %s: rate limited; pausing all workers for %v", dateStr, delay)
+					m.setRateLimitedUntil(delay)
+					m.log("backfill", "archive pass %s: rate limited; pausing all workers and the intraday sweep for %v", dateStr, delay)
 				} else if isSubscriptionDenied(err) {
 					gate.stop()
 					m.log("backfill", "archive pass %s: archive access denied (%v); stopping the queue", dateStr, err)
@@ -848,7 +894,11 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	// The archive only covers its own day. Older sessions that still have
 	// empty level columns are picked up here, while the feed still serves
 	// them, and each one is settled in the ledger so it is not asked again.
-	m.fillMajorsCatchUpLocked(ctx)
+	// The sweep spends its own requests, so a stopped or still-paused pass
+	// leaves it to the next sweep rather than firing into a closed gate.
+	if !gate.blocked() {
+		m.fillMajorsCatchUpLocked(ctx)
+	}
 	return m.finish(report)
 }
 
@@ -856,14 +906,31 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 // then fill its historical levels. A panic anywhere inside is turned into this
 // ticker's error so the rest of the pass keeps running instead of the whole app
 // dying; a malformed payload is not worth losing 58 other tickers over.
-func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) (result recoveryResult, majors int) {
+//
+// gate is the pass-wide rate-limit gate. The majors fill spends its own request
+// on the same quota, so it is skipped while the gate is closed (a 429 window or
+// a stop) and whenever this ticker's archive call was itself rate limited or
+// denied — otherwise it would fire into the very window the archive just
+// opened. A skipped fill is not settled in the ledger, so the next sweep or pass
+// retries it once the window has passed.
+func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time, gate *eodGate) (result recoveryResult, majors int) {
 	defer func() {
 		if r := recover(); r != nil {
-			result = recoveryResult{err: fmt.Errorf("panic recovering %s: %v", ticker, r)}
+			// Keep whatever the archive already recovered — scalars, ladders,
+			// bytes and cap hits were written before the panic — and add the
+			// panic as this ticker's error. Zeroing the counts here reported a
+			// successful recovery as if it had written nothing.
+			result.err = fmt.Errorf("panic recovering %s: %v", ticker, r)
 			m.log("backfill", "archive pass: recovered from panic on %s: %v", ticker, r)
 		}
 	}()
 	result = m.recoverTickerEOD(ctx, settings, store, ticker, date)
+	if isRateLimited(result.err) || isSubscriptionDenied(result.err) {
+		return result, 0
+	}
+	if gate != nil && gate.blocked() {
+		return result, 0
+	}
 	// The majors feed is independent of the archive, so this runs even when the
 	// ledger already considers the day settled: a day recovered before this
 	// fill existed still has empty columns.
