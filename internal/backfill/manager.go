@@ -30,7 +30,9 @@ import (
 // full pass is CPU-bound, so 16 uses the cores rather than the pipe. Lower it
 // if memory pressure appears: each worker can hold 512 MB of temp file plus its
 // per-ticker decoded maps.
-const eodWorkers = 16
+// It is a var (not a const) so a benchmark or test can vary the count without a
+// public API; the default is unchanged.
+var eodWorkers = 16
 
 // Report is the outcome of one recovery pass.
 type Report struct {
@@ -490,11 +492,16 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 				if !config.KeepProfileEndpoint(settings, category.Endpoint) {
 					continue
 				}
-				payload := database.BackfillLadderPayload(rowProfiles)
-				if payload == nil || covered(live, sample.Timestamp, cadence) {
+				// Same ordering as the archive pass: drop covered and off-cadence
+				// samples before paying for the ladder payload.
+				if covered(live, sample.Timestamp, cadence) {
 					continue
 				}
 				if last, ok := lastFill[category.Endpoint]; ok && sample.Timestamp-last < cadence-0.05 {
+					continue
+				}
+				payload := database.BackfillLadderPayload(rowProfiles)
+				if payload == nil {
 					continue
 				}
 				lastFill[category.Endpoint] = sample.Timestamp
@@ -747,10 +754,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		if endpoint == "" || !config.KeepProfileEndpoint(settings, endpoint) {
 			return nil
 		}
-		payload := database.BackfillLadderPayload(rowProfiles)
-		if payload == nil {
-			return nil
-		}
+		// The archive is 1 Hz while ladders are sampled on the cadence, so most
+		// samples are discarded. Run the cheap coverage and cadence checks first
+		// and build the ladder payload only for a sample that is kept.
 		timestamps, known := live[endpoint]
 		if !known {
 			timestamps, _ = liveProfileTimestamps(profilePath, endpoint, open, closeAt)
@@ -760,6 +766,10 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			return nil
 		}
 		if last, ok := lastFill[endpoint]; ok && sample.Timestamp-last < cadence-0.05 {
+			return nil
+		}
+		payload := database.BackfillLadderPayload(rowProfiles)
+		if payload == nil {
 			return nil
 		}
 		lastFill[endpoint] = sample.Timestamp
