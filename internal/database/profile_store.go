@@ -575,7 +575,11 @@ func strikeToken(row json.RawMessage) (string, bool) {
 // element is a bare JSON number, which is every strike row. handled is false
 // when the row is not that shape, and the caller must use the general decoder.
 func strikeTokenNumber(row json.RawMessage) (token string, ok, handled bool) {
-	raw := bytes.TrimSpace(row)
+	// Trim only the four bytes RFC 8259 calls whitespace, which is all
+	// encoding/json skips. bytes.TrimSpace also strips Unicode spaces, so a row
+	// prefixed with a form feed or a no-break space would pass the fast path
+	// while the decoder rejects it.
+	raw := trimJSONSpace(row)
 	if len(raw) < 2 || raw[0] != '[' {
 		return "", false, false
 	}
@@ -646,6 +650,19 @@ func scanJSONNumber(raw []byte, i int) int {
 
 func isJSONSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// trimJSONSpace strips only the bytes JSON treats as whitespace, so the fast
+// path sees exactly what encoding/json would skip.
+func trimJSONSpace(raw []byte) []byte {
+	start, end := 0, len(raw)
+	for start < end && isJSONSpace(raw[start]) {
+		start++
+	}
+	for end > start && isJSONSpace(raw[end-1]) {
+		end--
+	}
+	return raw[start:end]
 }
 
 func joinRows(rows []json.RawMessage) json.RawMessage {

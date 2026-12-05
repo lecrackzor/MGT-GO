@@ -56,6 +56,10 @@ func TestStrikeTokenMatchesDecoder(t *testing.T) {
 		`[1e,2]`,
 		`[1e+,2]`,
 		`[26580` + "\n" + `, 0]`,
+		// Unicode whitespace is not JSON whitespace. encoding/json rejects it
+		// before the '[', so the fast path must fall through and reject it too.
+		"\f[26580,0]",
+		"\u00a0[26580,0]",
 	}
 	for _, input := range cases {
 		gotToken, gotOK := strikeToken(json.RawMessage(input))
