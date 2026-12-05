@@ -144,6 +144,12 @@ type Manager struct {
 	// majorsDryRun suppresses ledger writes during a sweep, so a dry run can
 	// walk the same code path without settling days it did not write.
 	majorsDryRun bool
+
+	// eodVisitHook, when set, is called for every archive sample before the
+	// recovery work. It exists only so a test can inject a panic into the
+	// per-ticker path and prove the worker turns it into that ticker's error.
+	// Production leaves it nil.
+	eodVisitHook func(endpoint string, sample api.HistorySample)
 }
 
 // MajorsResult is the outcome of one historical-majors fill for a ticker-day.
@@ -743,12 +749,8 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				if !gate.wait(ctx) {
 					continue
 				}
-				got := m.recoverTickerEOD(ctx, settings, store, ticker, date)
+				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date)
 				scalars, ladders, bytes, requests, err := got.scalars, got.ladders, got.bytes, got.requests, got.err
-				// The majors feed is independent of the archive, so this runs
-				// even when the ledger already considers the day settled: a day
-				// recovered before this fill existed still has empty columns.
-				majors := m.fillTickerMajors(ctx, ticker, date, store)
 				mu.Lock()
 				report.Majors += majors
 				report.Tickers++
@@ -801,6 +803,25 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	// them, and each one is settled in the ledger so it is not asked again.
 	m.fillMajorsCatchUpLocked(ctx)
 	return m.finish(report)
+}
+
+// processTickerEOD is one ticker's unit of archive work: recover the archive,
+// then fill its historical levels. A panic anywhere inside is turned into this
+// ticker's error so the rest of the pass keeps running instead of the whole app
+// dying; a malformed payload is not worth losing 58 other tickers over.
+func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) (result recoveryResult, majors int) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = recoveryResult{err: fmt.Errorf("panic recovering %s: %v", ticker, r)}
+			m.log("backfill", "archive pass: recovered from panic on %s: %v", ticker, r)
+		}
+	}()
+	result = m.recoverTickerEOD(ctx, settings, store, ticker, date)
+	// The majors feed is independent of the archive, so this runs even when the
+	// ledger already considers the day settled: a day recovered before this
+	// fill existed still has empty columns.
+	majors = m.fillTickerMajors(ctx, ticker, date, store)
+	return result, majors
 }
 
 // recoveryResult is the outcome of one ticker's archive recovery.
@@ -868,7 +889,17 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return nil
 	}
 
-	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visit)
+	// A test-only hook lets the recovery path be driven through a panic. It is
+	// nil in production, so this wrapper adds nothing to the hot path.
+	visitWithHook := visit
+	if m.eodVisitHook != nil {
+		visitWithHook = func(endpoint string, sample api.HistorySample) error {
+			m.eodVisitHook(endpoint, sample)
+			return visit(endpoint, sample)
+		}
+	}
+
+	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visitWithHook)
 	if err != nil {
 		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient:
 		// no ledger entry is written and the next scheduled pass retries.
