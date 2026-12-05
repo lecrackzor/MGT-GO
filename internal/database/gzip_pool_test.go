@@ -64,6 +64,9 @@ func gzipJSONNaive(value interface{}) ([]byte, error) {
 // is ~170x because the pooled path no longer allocates the compressor window
 // and a fresh buffer.)
 func TestGzipPoolAllocationReduction(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("-race inflates allocations, so the ratio this test asserts is meaningless in that build")
+	}
 	v := benchPayload()
 	pooled := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
