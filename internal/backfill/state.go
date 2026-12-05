@@ -2,6 +2,7 @@ package backfill
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,19 +50,31 @@ type stateStore struct {
 	mu   sync.Mutex
 	path string
 	data stateFile
+	// saveMu serializes the whole marshal-write-rename so two saves cannot
+	// interleave, share a temp file, or rename out of order. It is separate
+	// from mu so a writer's disk I/O does not block readers of the in-memory
+	// ledger.
+	saveMu sync.Mutex
 }
 
 func newStateStore(path string) *stateStore {
 	store := &stateStore{path: path, data: stateFile{Dates: map[string]map[string]record{}, Majors: map[string]majorsRecord{}}}
-	if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
-		var loaded stateFile
-		if json.Unmarshal(raw, &loaded) == nil && loaded.Dates != nil {
-			if loaded.Majors == nil {
-				loaded.Majors = map[string]majorsRecord{}
-			}
-			store.data = loaded
-		}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return store
 	}
+	var loaded stateFile
+	if json.Unmarshal(raw, &loaded) == nil && loaded.Dates != nil {
+		if loaded.Majors == nil {
+			loaded.Majors = map[string]majorsRecord{}
+		}
+		store.data = loaded
+		return store
+	}
+	// The file exists but could not be parsed. Falling back to an empty ledger
+	// is silent data loss: every settled ticker looks unrecovered and is
+	// downloaded again. Make it loud so a torn or corrupt ledger is visible.
+	log.Printf("[backfill] warning: ledger %s exists but could not be parsed; starting with an empty ledger, settled tickers will be re-downloaded", path)
 	return store
 }
 
@@ -121,7 +134,15 @@ func (s *stateStore) forgetMajorsState(date, ticker string) {
 }
 
 // save writes the ledger atomically and keeps the newest 45 sessions.
+//
+// The whole marshal-write-rename runs under saveMu with a unique temp file.
+// Holding only the data lock for the marshal let two saves write the same
+// path+".tmp" and rename out of order, so a stale snapshot could land on disk
+// or a torn one could be read back as an empty ledger.
 func (s *stateStore) save() {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
 	// The window is the union of both maps' dates: a majors record can exist
 	// for a session the archive ledger has no entry for, and pruning on the
@@ -167,11 +188,23 @@ func (s *stateStore) save() {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0755); err != nil {
 		return
 	}
-	temp := s.path + ".tmp"
-	if err := os.WriteFile(temp, raw, 0644); err != nil {
+	// A unique temp file per save means a concurrent save can never write into
+	// or rename the file this one is about to move into place.
+	temp, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".*.tmp")
+	if err != nil {
 		return
 	}
-	if err := os.Rename(temp, s.path); err != nil {
-		_ = os.Remove(temp)
+	tempName := temp.Name()
+	if _, err := temp.Write(raw); err != nil {
+		temp.Close()
+		_ = os.Remove(tempName)
+		return
+	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(tempName)
+		return
+	}
+	if err := os.Rename(tempName, s.path); err != nil {
+		_ = os.Remove(tempName)
 	}
 }

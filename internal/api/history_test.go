@@ -94,7 +94,7 @@ func TestParseHistoryStreamForms(t *testing.T) {
 	array := `[{"timestamp":1700000000,"spot":6000,"strikes":[[6000,1,2,[9,8,7,6,5]]]},{"timestamp":1700000001,"spot":6001}]`
 	for name, body := range map[string]string{"ndjson": ndjson, "array": array} {
 		var got []HistorySample
-		err := parseHistoryStream(strings.NewReader(body), func(sample HistorySample) error {
+		err := parseHistoryStream(context.Background(), strings.NewReader(body), func(sample HistorySample) error {
 			got = append(got, sample)
 			return nil
 		})

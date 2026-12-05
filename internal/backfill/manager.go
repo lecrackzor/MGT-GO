@@ -34,6 +34,68 @@ import (
 // public API; the default is unchanged.
 var eodWorkers = 16
 
+// eodConcurrency is the archive pass worker count. It is a variable so a test
+// can force serial processing to make request ordering deterministic;
+// production always leaves it at eodWorkers.
+var eodConcurrency = eodWorkers
+
+// visitCtxCheckEvery is how many archive samples the recovery visit processes
+// between context checks, so a quit stops mid-entry instead of after it.
+const visitCtxCheckEvery = 256
+
+// eodGate is the pass-wide rate-limit gate for the archive pass. The archive
+// worker used to ignore rateLimitedUntil, so it kept requesting through a 429
+// (and through a 403). A 429 pauses every worker for the Retry-After window; a
+// 401/403 stops the queue instead of spending the rest of the day's calls.
+type eodGate struct {
+	mu      sync.Mutex
+	stopped bool
+	until   time.Time
+}
+
+// pause moves the gate's open time forward by d, never backwards.
+func (g *eodGate) pause(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	g.mu.Lock()
+	if next := time.Now().Add(d); next.After(g.until) {
+		g.until = next
+	}
+	g.mu.Unlock()
+}
+
+// stop closes the gate for the rest of the pass.
+func (g *eodGate) stop() {
+	g.mu.Lock()
+	g.stopped = true
+	g.mu.Unlock()
+}
+
+// wait blocks until a worker may issue another request. It returns false when
+// the queue was stopped (a 401/403) or the context was cancelled.
+func (g *eodGate) wait(ctx context.Context) bool {
+	for {
+		g.mu.Lock()
+		if g.stopped {
+			g.mu.Unlock()
+			return false
+		}
+		delay := time.Until(g.until)
+		g.mu.Unlock()
+		if delay <= 0 {
+			return true
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
 // Report is the outcome of one recovery pass.
 type Report struct {
 	Phase       string    `json:"phase"`
@@ -88,6 +150,12 @@ type Manager struct {
 	// majorsDryRun suppresses ledger writes during a sweep, so a dry run can
 	// walk the same code path without settling days it did not write.
 	majorsDryRun bool
+
+	// eodVisitHook, when set, is called for every archive sample before the
+	// recovery work. It exists only so a test can inject a panic into the
+	// per-ticker path and prove the worker turns it into that ticker's error.
+	// Production leaves it nil.
+	eodVisitHook func(endpoint string, sample api.HistorySample)
 }
 
 // MajorsResult is the outcome of one historical-majors fill for a ticker-day.
@@ -433,6 +501,25 @@ func (m *Manager) backOff(err error) {
 	m.log("backfill", "rate limited on intraday sweep; backing off for %v", delay)
 }
 
+// eodBackoffDelay is the pass-wide pause a 429 imposes on the archive workers.
+// Retry-After wins when the API sent one; otherwise a five minute cool-down
+// applies. The Retry-After value is capped the same way as backOff so a
+// malformed or huge header cannot park the pass for hours.
+func eodBackoffDelay(err error) time.Duration {
+	var limited *api.RateLimitError
+	if !errors.As(err, &limited) {
+		return 0
+	}
+	delay := 5 * time.Minute
+	if seconds, convErr := strconv.Atoi(strings.TrimSpace(limited.RetryAfter)); convErr == nil && seconds > 0 {
+		if seconds > 900 {
+			seconds = 900
+		}
+		delay = time.Duration(seconds) * time.Second
+	}
+	return delay
+}
+
 func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Settings, ticker string, date time.Time, end float64, report *Report) error {
 	chartPath := database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill")
 	if chartPath == "" {
@@ -658,7 +745,8 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	jobs := make(chan string)
-	for worker := 0; worker < eodWorkers; worker++ {
+	gate := &eodGate{}
+	for worker := 0; worker < eodConcurrency; worker++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -666,12 +754,14 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				if ctx.Err() != nil {
 					continue
 				}
-				got := m.recoverTickerEOD(ctx, settings, store, ticker, date)
+				// The gate holds every worker while a 429's Retry-After window
+				// is open, and stops the queue after a 401/403. A worker that
+				// cannot proceed keeps draining jobs so the feeder never blocks.
+				if !gate.wait(ctx) {
+					continue
+				}
+				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date)
 				scalars, ladders, bytes, requests, err := got.scalars, got.ladders, got.bytes, got.requests, got.err
-				// The majors feed is independent of the archive, so this runs
-				// even when the ledger already considers the day settled: a day
-				// recovered before this fill existed still has empty columns.
-				majors := m.fillTickerMajors(ctx, ticker, date, store)
 				mu.Lock()
 				report.Majors += majors
 				report.Tickers++
@@ -695,6 +785,19 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				} else {
 					m.log("backfill", "archive pass %s: %s already recovered, skipped [%d/%d]%s", dateStr, ticker, done, len(queue), etaSuffix(report.StartedAt, done, len(queue)))
 				}
+
+				// A 429 pauses every worker for the Retry-After window instead
+				// of hammering through it; a 401/403 stops the queue rather
+				// than spending the rest of the day's calls on a route the
+				// account cannot use.
+				if isRateLimited(err) {
+					delay := eodBackoffDelay(err)
+					gate.pause(delay)
+					m.log("backfill", "archive pass %s: rate limited; pausing all workers for %v", dateStr, delay)
+				} else if isSubscriptionDenied(err) {
+					gate.stop()
+					m.log("backfill", "archive pass %s: archive access denied (%v); stopping the queue", dateStr, err)
+				}
 			}
 		}()
 	}
@@ -711,6 +814,25 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	// them, and each one is settled in the ledger so it is not asked again.
 	m.fillMajorsCatchUpLocked(ctx)
 	return m.finish(report)
+}
+
+// processTickerEOD is one ticker's unit of archive work: recover the archive,
+// then fill its historical levels. A panic anywhere inside is turned into this
+// ticker's error so the rest of the pass keeps running instead of the whole app
+// dying; a malformed payload is not worth losing 58 other tickers over.
+func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) (result recoveryResult, majors int) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = recoveryResult{err: fmt.Errorf("panic recovering %s: %v", ticker, r)}
+			m.log("backfill", "archive pass: recovered from panic on %s: %v", ticker, r)
+		}
+	}()
+	result = m.recoverTickerEOD(ctx, settings, store, ticker, date)
+	// The majors feed is independent of the archive, so this runs even when the
+	// ledger already considers the day settled: a day recovered before this
+	// fill existed still has empty columns.
+	majors = m.fillTickerMajors(ctx, ticker, date, store)
+	return result, majors
 }
 
 // recoveryResult is the outcome of one ticker's archive recovery.
@@ -781,7 +903,26 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return nil
 	}
 
-	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visit)
+	// Poll ctx every visitCtxCheckEvery samples so a quit stops the parse even
+	// inside one long archive entry. The parse loop checks ctx per sample too;
+	// this covers the per-sample work the archive hands back in bulk. The
+	// test-only hook (nil in production) lets a test drive a panic through the
+	// recovery path.
+	visitCount := 0
+	visitWithHook := func(endpoint string, sample api.HistorySample) error {
+		visitCount++
+		if visitCount%visitCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if m.eodVisitHook != nil {
+			m.eodVisitHook(endpoint, sample)
+		}
+		return visit(endpoint, sample)
+	}
+
+	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visitWithHook)
 	if err != nil {
 		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient:
 		// no ledger entry is written and the next scheduled pass retries.
