@@ -124,7 +124,7 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 	}
 
 	var samples []HistorySample
-	err = parseHistoryStream(newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel), func(sample HistorySample) error {
+	err = parseHistoryStream(ctx, newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel), func(sample HistorySample) error {
 		samples = append(samples, sample)
 		return nil
 	})
@@ -204,7 +204,7 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 		if _, seekErr := spooled.Seek(0, io.SeekStart); seekErr != nil {
 			return archiveDate, fmt.Errorf("archive rewind failed: %w", seekErr)
 		}
-		err = parseHistoryStream(spooled, func(sample HistorySample) error {
+		err = parseHistoryStream(ctx, spooled, func(sample HistorySample) error {
 			return visit("", sample)
 		})
 		if err != nil {
@@ -244,7 +244,7 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 			}
 			data = gz
 		}
-		err = parseHistoryStream(data, func(sample HistorySample) error {
+		err = parseHistoryStream(ctx, data, func(sample HistorySample) error {
 			return visit(endpoint, sample)
 		})
 		if gz != nil {
@@ -310,8 +310,12 @@ func historyStatusError(resp *http.Response, what string) error {
 }
 
 // parseHistoryStream reads either an NDJSON stream or a JSON array of snapshot
-// objects and calls visit for each one.
-func parseHistoryStream(r io.Reader, visit func(HistorySample) error) error {
+// objects and calls visit for each one. It polls ctx on every sample so a quit
+// stops mid-entry instead of waiting for the current entry to finish.
+func parseHistoryStream(ctx context.Context, r io.Reader, visit func(HistorySample) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	buffered := bufio.NewReaderSize(r, 64*1024)
 	first, err := firstNonSpace(buffered)
 	if err != nil {
@@ -326,6 +330,9 @@ func parseHistoryStream(r io.Reader, visit func(HistorySample) error) error {
 			return err
 		}
 		for dec.More() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
 				return err
@@ -347,6 +354,9 @@ func parseHistoryStream(r io.Reader, visit func(HistorySample) error) error {
 	scanner := bufio.NewScanner(buffered)
 	scanner.Buffer(make([]byte, 0, 256*1024), 32<<20)
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue

@@ -37,6 +37,10 @@ const eodWorkers = 16
 // production always leaves it at eodWorkers.
 var eodConcurrency = eodWorkers
 
+// visitCtxCheckEvery is how many archive samples the recovery visit processes
+// between context checks, so a quit stops mid-entry instead of after it.
+const visitCtxCheckEvery = 256
+
 // eodGate is the pass-wide rate-limit gate for the archive pass. The archive
 // worker used to ignore rateLimitedUntil, so it kept requesting through a 429
 // (and through a 403). A 429 pauses every worker for the Retry-After window; a
@@ -889,14 +893,23 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return nil
 	}
 
-	// A test-only hook lets the recovery path be driven through a panic. It is
-	// nil in production, so this wrapper adds nothing to the hot path.
-	visitWithHook := visit
-	if m.eodVisitHook != nil {
-		visitWithHook = func(endpoint string, sample api.HistorySample) error {
-			m.eodVisitHook(endpoint, sample)
-			return visit(endpoint, sample)
+	// Poll ctx every visitCtxCheckEvery samples so a quit stops the parse even
+	// inside one long archive entry. The parse loop checks ctx per sample too;
+	// this covers the per-sample work the archive hands back in bulk. The
+	// test-only hook (nil in production) lets a test drive a panic through the
+	// recovery path.
+	visitCount := 0
+	visitWithHook := func(endpoint string, sample api.HistorySample) error {
+		visitCount++
+		if visitCount%visitCtxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
+		if m.eodVisitHook != nil {
+			m.eodVisitHook(endpoint, sample)
+		}
+		return visit(endpoint, sample)
 	}
 
 	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visitWithHook)
