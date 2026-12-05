@@ -552,6 +552,13 @@ func sameStrikeSeq(a, b []json.RawMessage) bool {
 }
 
 func strikeToken(row json.RawMessage) (string, bool) {
+	// Every vendor strike row starts with a JSON number, the strike itself.
+	// Reading it with a scanner avoids a json.Decoder and two allocations per
+	// row. Any other shape falls through to the decoder, so the result is
+	// identical to the general path.
+	if token, ok, handled := strikeTokenNumber(row); handled {
+		return token, ok
+	}
 	dec := json.NewDecoder(bytes.NewReader(row))
 	token, err := dec.Token()
 	if err != nil || token != json.Delim('[') {
@@ -562,6 +569,83 @@ func strikeToken(row json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return string(compact(first)), true
+}
+
+// strikeTokenNumber returns the compacted first element of a row whose first
+// element is a bare JSON number, which is every strike row. handled is false
+// when the row is not that shape, and the caller must use the general decoder.
+func strikeTokenNumber(row json.RawMessage) (token string, ok, handled bool) {
+	raw := bytes.TrimSpace(row)
+	if len(raw) < 2 || raw[0] != '[' {
+		return "", false, false
+	}
+	i := 1
+	for i < len(raw) && isJSONSpace(raw[i]) {
+		i++
+	}
+	start := i
+	i = scanJSONNumber(raw, i)
+	if i == start {
+		return "", false, false
+	}
+	numberEnd := i
+	for i < len(raw) && isJSONSpace(raw[i]) {
+		i++
+	}
+	if i >= len(raw) || (raw[i] != ',' && raw[i] != ']') {
+		return "", false, false
+	}
+	return string(raw[start:numberEnd]), true, true
+}
+
+// scanJSONNumber advances past one RFC 8259 number, returning the start index
+// when the bytes there are not a valid number.
+func scanJSONNumber(raw []byte, i int) int {
+	start := i
+	if i < len(raw) && raw[i] == '-' {
+		i++
+	}
+	if i >= len(raw) {
+		return start
+	}
+	switch {
+	case raw[i] == '0':
+		i++
+	case raw[i] >= '1' && raw[i] <= '9':
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	default:
+		return start
+	}
+	if i < len(raw) && raw[i] == '.' {
+		i++
+		digits := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+		if i == digits {
+			return start
+		}
+	}
+	if i < len(raw) && (raw[i] == 'e' || raw[i] == 'E') {
+		i++
+		if i < len(raw) && (raw[i] == '+' || raw[i] == '-') {
+			i++
+		}
+		digits := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+		if i == digits {
+			return start
+		}
+	}
+	return i
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func joinRows(rows []json.RawMessage) json.RawMessage {
