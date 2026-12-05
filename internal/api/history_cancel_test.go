@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 // buildSingleEntryArchive builds a zip with one gzipped NDJSON entry holding
@@ -76,9 +77,14 @@ func TestReadEODArchiveStopsMidEntryOnCancel(t *testing.T) {
 	}
 }
 
-// Cancelling before any sample is read must return without visiting anything.
-func TestReadEODArchiveStopsWhenAlreadyCancelled(t *testing.T) {
-	const samples = 1000
+// Cancelling while the archive body is being parsed must return promptly. The
+// body is spooled to a local file first, so the request context no longer
+// aborts the read: only a ctx poll inside the parse loop can stop it. Without
+// one the parse drains the whole entry, which on a real archive is millions of
+// samples. Per-sample work here is sized so a full drain takes far longer than
+// the bound below.
+func TestReadEODArchiveReturnsPromptlyWhenCancelledMidBody(t *testing.T) {
+	const samples = 60000
 	archive := buildSingleEntryArchive(t, "SPX/classic/gex_zero/SPX_2026-11-17.json.gz", samples)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,17 +99,29 @@ func TestReadEODArchiveStopsWhenAlreadyCancelled(t *testing.T) {
 	client.SetBaseURL(server.URL)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 
 	seen := 0
+	started := time.Now()
 	_, err := client.ReadEODArchive(ctx, "SPX", "", func(string, HistorySample) error {
 		seen++
+		if seen == 50 {
+			cancel()
+		}
+		// 60k samples at 100us each is ~6 s to drain; the poll must stop
+		// within a sample or two of the cancel.
+		time.Sleep(100 * time.Microsecond)
 		return nil
 	})
+	elapsed := time.Since(started)
+
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
+		t.Fatalf("err = %v, want context.Canceled after a mid-body cancel", err)
 	}
-	if seen != 0 {
-		t.Fatalf("visited %d samples after an already-cancelled context", seen)
+	if elapsed > 2*time.Second {
+		t.Fatalf("returned after %v; a mid-body cancel must stop the parse promptly, not drain the entry", elapsed)
+	}
+	if seen >= samples/2 {
+		t.Fatalf("visited %d of %d samples after cancel; the parse must stop mid-body", seen, samples)
 	}
 }
