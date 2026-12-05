@@ -5,6 +5,7 @@ import {
     computeNetGamma
 } from './js/shared/series.js';
 import { describeHealth } from './js/shared/health.js';
+import { cellView } from './js/shared/table_cell.js';
 
 // Import App bindings and Events - the import map will route @wailsio/runtime to our shim
 // We'll use dynamic import to handle any timing issues
@@ -1269,36 +1270,18 @@ function staleAge(ages) {
     return oldest;
 }
 
-// Write a value into a table cell, or "—" when the field is null. When the value
-// is stale (older than STALE_AFTER_SECONDS) grey it and append its age.
-const STALE_AFTER_SECONDS = 15; // 3 x a ~5 s refreshed row; the server also drops >15 min fallbacks
+// Write a value into a table cell, or "—" when the field is null. A stale value
+// is greyed, but its age goes in the tooltip, not the cell text: the Last
+// Update column is the one place a time belongs in the row.
 function setCell(elementId, value, ageSeconds) {
     const cell = document.getElementById(elementId);
     if (!cell) {
         return;
     }
-    if (value === null || value === undefined) {
-        cell.textContent = '—';
-        cell.className = '';
-        return;
-    }
-    if (typeof ageSeconds === 'number' && ageSeconds > STALE_AFTER_SECONDS) {
-        cell.textContent = `${formatNumber(value)} (${formatAge(ageSeconds)})`;
-        cell.className = 'stale';
-    } else {
-        cell.textContent = formatNumber(value);
-        cell.className = '';
-    }
-}
-
-// A compact age label: 45s, 12m, 1h05m.
-function formatAge(seconds) {
-    if (seconds < 60) return `${seconds}s`;
-    const m = Math.floor(seconds / 60);
-    if (m < 60) return `${m}m`;
-    const h = Math.floor(m / 60);
-    const rem = m % 60;
-    return rem ? `${h}h${String(rem).padStart(2, '0')}m` : `${h}h`;
+    const view = cellView(value, ageSeconds, formatNumber);
+    cell.textContent = view.text;
+    cell.title = view.title;
+    cell.className = view.stale ? 'stale' : '';
 }
 
 // Format number for display

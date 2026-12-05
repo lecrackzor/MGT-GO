@@ -448,6 +448,58 @@ function ProfilePrimitive() {
     };
 }
 
+// MGT-016: a layer whose newest endpoint_seen vendor time is far behind the
+// requested instant has stopped being collected, not merely stopped changing.
+// Group the endpoints by age so a paused collection reads as one fact
+// ("Stale 2h25m · 14 endpoints") rather than the same age fourteen times; the
+// per-endpoint list rides in the note's tooltip. The threshold mirrors the
+// design: 2x the ladder cadence plus a poll.
+const PROFILE_STALE_LIMIT_SECONDS = 2 * 5 + 2;
+export function staleSummary(layerSeen, atSeconds) {
+    if (!layerSeen || typeof layerSeen !== 'object') return null;
+    const at = numberOr(atSeconds, null);
+    if (at == null) return null;
+    const stale = [];
+    Object.keys(layerSeen).forEach(function (ep) {
+        const seen = numberOr(layerSeen[ep], null);
+        if (seen == null) return;
+        const age = Math.max(0, Math.round(at - seen));
+        if (age > PROFILE_STALE_LIMIT_SECONDS) stale.push({ ep: ep, age: age });
+    });
+    if (!stale.length) return null;
+    const groups = new Map();
+    stale.forEach(function (item) {
+        const label = staleAgeLabel(item.age);
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(item.ep);
+    });
+    const labels = Array.from(groups.keys());
+    let line;
+    if (labels.length === 1) {
+        line = 'Stale ' + labels[0];
+        if (stale.length > 1) line += ' · ' + stale.length + ' endpoints';
+    } else {
+        const parts = labels.map(function (label) {
+            return groups.get(label).length + ' stale ' + label;
+        });
+        line = parts.slice(0, 3).join(', ');
+        if (parts.length > 3) line += ', +' + (parts.length - 3) + ' more';
+    }
+    line += ' (collection paused).';
+    return {
+        line: line,
+        detail: stale.map(function (item) { return item.ep + ' ' + staleAgeLabel(item.age); }).join(', '),
+    };
+}
+
+function staleAgeLabel(seconds) {
+    if (seconds < 60) return seconds + 's';
+    const m = Math.round(seconds / 60);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    return h + 'h' + String(m % 60).padStart(2, '0') + 'm';
+}
+
 export function installProfile(live) {
     const btn = document.getElementById('profile-toggle-btn');
     const metricsBtn = document.getElementById('metrics-toggle-btn');
@@ -626,13 +678,15 @@ export function installProfile(live) {
     live.profileDotsOn = showDots;
     live.setProfileDots = setShowDots;
 
-    function showNote(text) {
+    function showNote(text, title) {
         const onChart = mode === 'chart';
         note.textContent = onChart ? '' : (text || '');
         note.hidden = onChart || !text;
+        note.title = title || '';
         if (chartNote) {
             chartNote.textContent = onChart ? (text || '') : '';
             chartNote.hidden = !onChart || !text;
+            chartNote.title = title || '';
         }
     }
 
@@ -709,45 +763,14 @@ export function installProfile(live) {
         }
     }
 
-    // MGT-016: a layer whose newest endpoint_seen vendor time is far behind the
-    // requested instant has stopped being collected, not merely stopped
-    // changing. Flag it and label its age so a frozen ladder is not read as live.
-    // The threshold mirrors the design: 2x the ladder cadence plus a poll.
-    const PROFILE_SAMPLE_SECONDS = 5;
-    const PROFILE_POLL_SECONDS = 2;
-    function staleLayerNote(data) {
-        if (!data || !data.layer_seen || !data.timestamp) return '';
-        const at = numberOr(data.timestamp, null);
-        if (at == null) return '';
-        const limit = 2 * PROFILE_SAMPLE_SECONDS + PROFILE_POLL_SECONDS;
-        const stale = [];
-        Object.keys(data.layer_seen).forEach(function (ep) {
-            const seen = numberOr(data.layer_seen[ep], null);
-            if (seen == null) return;
-            const age = Math.max(0, Math.round(at - seen));
-            if (age > limit) {
-                stale.push(ep + ' ' + ageLabel(age));
-            }
-        });
-        if (!stale.length) return '';
-        return 'Stale: ' + stale.join(', ') + ' (collection paused).';
-    }
-
-    function ageLabel(seconds) {
-        if (seconds < 60) return seconds + 's';
-        const m = Math.round(seconds / 60);
-        if (m < 60) return m + 'm';
-        const h = Math.floor(m / 60);
-        return h + 'h' + String(m % 60).padStart(2, '0') + 'm';
-    }
-
     function noteFor(data, layers) {
-        const stale = staleLayerNote(data);
-        if (stale) {
-            const base = noteForBase(data, layers);
-            return base ? base + ' · ' + stale : stale;
-        }
-        return noteForBase(data, layers);
+        const stale = staleSummary(data && data.layer_seen, data && data.timestamp);
+        const base = noteForBase(data, layers);
+        if (!stale) return { text: base, title: '' };
+        return {
+            text: base ? base + ' · ' + stale.line : stale.line,
+            title: stale.detail,
+        };
     }
 
     function noteForBase(data, layers) {
@@ -813,14 +836,16 @@ export function installProfile(live) {
             hoverState.space = '';
             clearCanvas(canvas);
             publish([], null, null);
-            showNote(noteFor(data, layers));
+            const noteView = noteFor(data, layers);
+            showNote(noteView.text, noteView.title);
             paintMetrics();
             return;
         }
         const spotNow = snapshotSpot(data);
         const zeroNow = numberOr(data.zero_gamma, null);
         publish(layers, spotNow, zeroNow);
-        showNote(noteFor(data, layers));
+        const noteView = noteFor(data, layers);
+        showNote(noteView.text, noteView.title);
         paintMetrics();
     }
 
