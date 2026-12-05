@@ -318,12 +318,40 @@ function levelPrice(data, field) {
     return null;
 }
 
-function marksFor(data, ticker, dateStr) {
+// The chart's own column for one field, but only at the exact timestamp the
+// profile snapshot is showing. The columns are index-aligned with
+// chartDataCache.timestamp, so the timestamp is located first and the value is
+// read at that index. No nearest point, no interpolation, no carry-forward: a
+// level from another minute is worse than a gap.
+function chartLevelAt(cache, field, at) {
+    const ts = Number(at);
+    if (!cache || !Array.isArray(cache.timestamp) || !Number.isFinite(ts)) return null;
+    const column = cache[field];
+    if (!Array.isArray(column)) return null;
+    const times = cache.timestamp;
+    for (let i = 0; i < times.length; i++) {
+        if (Number(times[i]) !== ts) continue;
+        return i < column.length ? finitePrice(column[i]) : null;
+    }
+    return null;
+}
+
+// The level price for the snapshot on screen. The profile payload wins. When
+// the endpoints stored for this instant do not carry the field, fall back to
+// the chart's series value at this same timestamp; a level that has neither
+// still draws nothing rather than a wrong number.
+export function levelValueFor(data, field, cache) {
+    const price = levelPrice(data, field);
+    if (price != null) return price;
+    return chartLevelAt(cache, field, data && data.timestamp);
+}
+
+export function marksFor(data, ticker, dateStr, cache) {
     const enabled = levelPrefs(readChartPrefs(ticker, dateStr));
     const marks = [];
     for (const level of PROFILE_LEVELS) {
         if (enabled[level.id] === false) continue;
-        const price = levelPrice(data, level.field);
+        const price = levelValueFor(data, level.field, cache);
         if (price == null) continue;
         marks.push({ id: level.id, price: price, color: level.color, label: level.label });
     }
@@ -724,7 +752,7 @@ export function installProfile(live) {
     function publish(layers, spot, zero) {
         const shown = open && docked;
         const onChart = shown && mode === 'chart';
-        const marks = marksFor(cached && cached.data, live.ticker, profileDate());
+        const marks = marksFor(cached && cached.data, live.ticker, profileDate(), live.chartDataCache);
         const labelX = levelLabelPercent(readChartPrefs(live.ticker, profileDate()));
         const levels = chartLevelState(cached && cached.data, layers, dte);
         if (levels) {
@@ -3971,7 +3999,7 @@ export function installStandaloneProfile() {
             side: sideSpec().side,
             axis: resolvedAxis(ticker, date, sideSpec().side),
             moves: moves || [],
-            marks: data ? marksFor(data, ticker, date) : [],
+            marks: data ? marksFor(data, ticker, date, null) : [],
             labelX: levelLabelPercent(readChartPrefs(ticker, date)),
         });
         if (data) showNote(noteForStandalone(data, layers, (id) => !!layersOn[id], dte));
