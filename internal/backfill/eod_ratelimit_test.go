@@ -99,6 +99,72 @@ func TestEODPassHonoursRetryAfter(t *testing.T) {
 			t.Fatalf("a request started %v after the 429, inside the %v Retry-After window", start.Sub(rateLimitedAt), retryAfter)
 		}
 	}
+	// The gate must reopen when the window ends, not stay closed forever. A
+	// request must start after the window elapses; a gate that never reopens
+	// makes no further requests and would satisfy the loop above vacuously.
+	afterWindow := false
+	for _, start := range starts {
+		if !start.Before(rateLimitedAt.Add(retryAfter)) {
+			afterWindow = true
+			break
+		}
+	}
+	if !afterWindow {
+		t.Fatalf("no request started after the %v Retry-After window; the gate never reopened", retryAfter)
+	}
+}
+
+// A 500 is a transient server fault, not a subscription denial or a rate limit.
+// It must fail only its own ticker and leave the gate open, so every remaining
+// ticker is still attempted. Force one worker so the request order is exact.
+func TestEODPassContinuesAfterServerError(t *testing.T) {
+	previous := eodConcurrency
+	eodConcurrency = 1
+	defer func() { eodConcurrency = previous }()
+
+	dir := t.TempDir()
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+	open, _ := utils.MarketOpenCloseTimes(date)
+	archive := buildArchive(t, "SPX", "classic", "gex_zero", date, open.Unix())
+
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		if n == 1 {
+			// The first ticker's archive is a 500.
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Disposition", `attachment; filename="SPX_2026-11-17.zip"`)
+		w.Header().Set("Content-Type", "application/zip")
+		w.Write(archive)
+	}))
+	defer server.Close()
+
+	settings := eodTestSettings(t, dir, "SPX", "AAPL", "QQQ", "IWM")
+	client := api.NewClient("test-key", func(string, string) {})
+	client.SetBaseURL(server.URL)
+	defer client.Close()
+	writer := database.NewDataWriter(settings, func(string, string) {})
+	defer writer.Close()
+
+	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
+	report := manager.RunEOD(context.Background(), date)
+
+	mu.Lock()
+	got := requests
+	mu.Unlock()
+	if got < 2 {
+		t.Fatalf("a 500 stopped the pass after %d request(s); it must not close the gate", got)
+	}
+	if report.Scalars == 0 {
+		t.Fatalf("a 500 on the first ticker left nothing recovered; the pass must continue: %+v", report)
+	}
 }
 
 // A stop must wake a worker that is sleeping out a 429 window. Before the fix
@@ -195,5 +261,44 @@ func TestEODPassStopsOnSubscriptionDenied(t *testing.T) {
 
 	if requests != 1 {
 		t.Fatalf("archive made %d requests after a 403; the queue must stop after the first", requests)
+	}
+}
+
+// A 401 is also a stop: the key is rejected, so retrying every remaining
+// ticker only spends requests. Force one worker so at most one is attempted.
+func TestEODPassStopsOnUnauthorized(t *testing.T) {
+	previous := eodConcurrency
+	eodConcurrency = 1
+	defer func() { eodConcurrency = previous }()
+
+	dir := t.TempDir()
+	et := utils.GetMarketTimezone()
+	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
+
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	settings := eodTestSettings(t, dir, "SPX", "AAPL", "QQQ", "IWM")
+	client := api.NewClient("test-key", func(string, string) {})
+	client.SetBaseURL(server.URL)
+	defer client.Close()
+	writer := database.NewDataWriter(settings, func(string, string) {})
+	defer writer.Close()
+
+	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
+	manager.RunEOD(context.Background(), date)
+
+	mu.Lock()
+	got := requests
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("archive made %d requests after a 401; the queue must stop after the first", got)
 	}
 }
