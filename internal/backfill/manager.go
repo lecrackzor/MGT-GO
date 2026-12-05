@@ -25,14 +25,18 @@ import (
 // ~123 s on that ticker (roughly 100x the download). Two workers left most of
 // this host's cores idle, which is why a 59-ticker day took about an hour.
 //
-// Concurrency was measured up to 16 in flight with no 429 from the vendor; the
-// download-only throughput peaked around 8 (40 MB/s) and fell at 12, but the
-// full pass is CPU-bound, so 16 uses the cores rather than the pipe. Lower it
-// if memory pressure appears: each worker can hold 512 MB of temp file plus its
-// per-ticker decoded maps.
+// Pass-level benchmark, 16 tickers through the real pipeline, twice each:
+//   10 -> 116.4 s / 11.67 MB/s
+//   12 -> 110.0 s / 12.34 MB/s   <- chosen
+//   14 -> 109.1 s / 12.44 MB/s
+//   16 -> 132.1 s / 10.28 MB/s
+// 12 and 14 tie within noise. 16 is ~20% slower with ~13% more CPU, because this
+// host has 24 logical but 16 physical cores and 16 workers oversubscribe them.
+// Memory is flat across the range (~15.7 GB peak heap, ~24 GB RSS), so the limit
+// is cores, not RAM. Re-measure on a host with more physical cores.
 // It is a var (not a const) so a benchmark or test can vary the count without a
 // public API; the default is unchanged.
-var eodWorkers = 16
+var eodWorkers = 12
 
 // eodConcurrency is the archive pass worker count. It is a variable so a test
 // can force serial processing to make request ordering deterministic;
