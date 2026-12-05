@@ -32,6 +32,64 @@ import (
 // per-ticker decoded maps.
 const eodWorkers = 16
 
+// eodConcurrency is the archive pass worker count. It is a variable so a test
+// can force serial processing to make request ordering deterministic;
+// production always leaves it at eodWorkers.
+var eodConcurrency = eodWorkers
+
+// eodGate is the pass-wide rate-limit gate for the archive pass. The archive
+// worker used to ignore rateLimitedUntil, so it kept requesting through a 429
+// (and through a 403). A 429 pauses every worker for the Retry-After window; a
+// 401/403 stops the queue instead of spending the rest of the day's calls.
+type eodGate struct {
+	mu      sync.Mutex
+	stopped bool
+	until   time.Time
+}
+
+// pause moves the gate's open time forward by d, never backwards.
+func (g *eodGate) pause(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	g.mu.Lock()
+	if next := time.Now().Add(d); next.After(g.until) {
+		g.until = next
+	}
+	g.mu.Unlock()
+}
+
+// stop closes the gate for the rest of the pass.
+func (g *eodGate) stop() {
+	g.mu.Lock()
+	g.stopped = true
+	g.mu.Unlock()
+}
+
+// wait blocks until a worker may issue another request. It returns false when
+// the queue was stopped (a 401/403) or the context was cancelled.
+func (g *eodGate) wait(ctx context.Context) bool {
+	for {
+		g.mu.Lock()
+		if g.stopped {
+			g.mu.Unlock()
+			return false
+		}
+		delay := time.Until(g.until)
+		g.mu.Unlock()
+		if delay <= 0 {
+			return true
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
 // Report is the outcome of one recovery pass.
 type Report struct {
 	Phase       string    `json:"phase"`
@@ -431,6 +489,25 @@ func (m *Manager) backOff(err error) {
 	m.log("backfill", "rate limited on intraday sweep; backing off for %v", delay)
 }
 
+// eodBackoffDelay is the pass-wide pause a 429 imposes on the archive workers.
+// Retry-After wins when the API sent one; otherwise a five minute cool-down
+// applies. The Retry-After value is capped the same way as backOff so a
+// malformed or huge header cannot park the pass for hours.
+func eodBackoffDelay(err error) time.Duration {
+	var limited *api.RateLimitError
+	if !errors.As(err, &limited) {
+		return 0
+	}
+	delay := 5 * time.Minute
+	if seconds, convErr := strconv.Atoi(strings.TrimSpace(limited.RetryAfter)); convErr == nil && seconds > 0 {
+		if seconds > 900 {
+			seconds = 900
+		}
+		delay = time.Duration(seconds) * time.Second
+	}
+	return delay
+}
+
 func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Settings, ticker string, date time.Time, end float64, report *Report) error {
 	chartPath := database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill")
 	if chartPath == "" {
@@ -651,12 +728,19 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	jobs := make(chan string)
-	for worker := 0; worker < eodWorkers; worker++ {
+	gate := &eodGate{}
+	for worker := 0; worker < eodConcurrency; worker++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for ticker := range jobs {
 				if ctx.Err() != nil {
+					continue
+				}
+				// The gate holds every worker while a 429's Retry-After window
+				// is open, and stops the queue after a 401/403. A worker that
+				// cannot proceed keeps draining jobs so the feeder never blocks.
+				if !gate.wait(ctx) {
 					continue
 				}
 				got := m.recoverTickerEOD(ctx, settings, store, ticker, date)
@@ -687,6 +771,19 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 					m.log("backfill", "archive pass %s: %s recovered %d scalars, %d ladders (%d KB) [%d/%d]%s", dateStr, ticker, scalars, ladders, bytes/1024, done, len(queue), etaSuffix(report.StartedAt, done, len(queue)))
 				} else {
 					m.log("backfill", "archive pass %s: %s already recovered, skipped [%d/%d]%s", dateStr, ticker, done, len(queue), etaSuffix(report.StartedAt, done, len(queue)))
+				}
+
+				// A 429 pauses every worker for the Retry-After window instead
+				// of hammering through it; a 401/403 stops the queue rather
+				// than spending the rest of the day's calls on a route the
+				// account cannot use.
+				if isRateLimited(err) {
+					delay := eodBackoffDelay(err)
+					gate.pause(delay)
+					m.log("backfill", "archive pass %s: rate limited; pausing all workers for %v", dateStr, delay)
+				} else if isSubscriptionDenied(err) {
+					gate.stop()
+					m.log("backfill", "archive pass %s: archive access denied (%v); stopping the queue", dateStr, err)
 				}
 			}
 		}()
