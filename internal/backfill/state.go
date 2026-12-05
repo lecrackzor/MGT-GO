@@ -14,14 +14,19 @@ import (
 // record is the outcome of one ticker-day recovery, kept so a pass is not
 // repeated and so a missing day is visible instead of silent.
 type record struct {
-	Source      string    `json:"source"`
-	ArchiveDate string    `json:"archive_date,omitempty"`
-	Scalars     int       `json:"scalars"`
-	Ladders     int       `json:"ladders"`
-	LadderBytes int64     `json:"ladder_bytes,omitempty"`
-	At          time.Time `json:"at"`
-	Skipped     bool      `json:"skipped,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
+	Source      string `json:"source"`
+	ArchiveDate string `json:"archive_date,omitempty"`
+	Scalars     int    `json:"scalars"`
+	Ladders     int    `json:"ladders"`
+	LadderBytes int64  `json:"ladder_bytes,omitempty"`
+	// Capped records that the ladder write for this ticker-day stopped at the
+	// per-day byte cap, so the day was recovered only in part. It is persisted
+	// so a truncated recovery stays distinguishable from a complete one after
+	// the pass ends and the ledger is read back.
+	Capped  bool      `json:"ladder_capped,omitempty"`
+	At      time.Time `json:"at"`
+	Skipped bool      `json:"skipped,omitempty"`
+	Reason  string    `json:"reason,omitempty"`
 }
 
 type stateFile struct {
