@@ -312,7 +312,7 @@ func TestEODEmptyRecoveryDoesNotSettle(t *testing.T) {
 	}
 
 	store := manager.state(settings)
-	if _, ok := store.record("2026-11-17", "SPX"); ok {
+	if store.settled("2026-11-17", "SPX") {
 		t.Fatal("ledger settled a day that recovered nothing")
 	}
 
@@ -367,7 +367,7 @@ func TestEODMissingArchiveDateDoesNotSettle(t *testing.T) {
 	if !strings.Contains(report.LastError, "archive date unknown") {
 		t.Fatalf("last error = %q, want an archive-date-unknown error", report.LastError)
 	}
-	if _, ok := manager.state(settings).record("2026-11-17", "SPX"); ok {
+	if manager.state(settings).settled("2026-11-17", "SPX") {
 		t.Fatal("ledger settled a day with no known archive date")
 	}
 }

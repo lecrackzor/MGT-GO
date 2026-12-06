@@ -27,6 +27,67 @@ type record struct {
 	At      time.Time `json:"at"`
 	Skipped bool      `json:"skipped,omitempty"`
 	Reason  string    `json:"reason,omitempty"`
+	// Attempts, LastError and LastAttempt mark a ticker-day that was attempted
+	// and did not settle: a rate limit, a not-yet-published archive, an unknown
+	// date, or a recovery that produced no rows. They are persisted so such a
+	// day is recognisable as "attempted and failing" after a restart instead of
+	// looking like one that was never tried. They do not settle the day: the
+	// next pass still retries it.
+	Attempts    int        `json:"attempts,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	LastAttempt *time.Time `json:"last_attempt,omitempty"`
+}
+
+// recordStatus is the single answer to "can this ticker-day be trusted?".
+type recordStatus string
+
+const (
+	// statusComplete: the archive recovered the day in full.
+	statusComplete recordStatus = "complete"
+	// statusCapped: the day is settled but truncated at the per-day cap.
+	statusCapped recordStatus = "capped"
+	// statusUnsettled: the day was attempted and is still failing. It remains
+	// retryable, unlike the other states.
+	statusUnsettled recordStatus = "unsettled"
+	// statusSkipped: the archive moved past this session, so the day is
+	// permanently unrecoverable, not merely incomplete.
+	statusSkipped recordStatus = "skipped"
+)
+
+// status derives the one-field answer a reader needs, so nobody has to combine
+// Skipped, Capped, LastError and Source by hand. It is computed, never stored:
+// the persisted "status" JSON field is written from this method on every save,
+// so it cannot drift from the fields it summarises.
+func (r record) status() recordStatus {
+	switch {
+	case r.Skipped:
+		return statusSkipped
+	case r.LastError != "":
+		// A failed attempt wins over Capped: an incomplete-and-failing day is
+		// first an unfinished one.
+		return statusUnsettled
+	case r.Capped:
+		return statusCapped
+	default:
+		return statusComplete
+	}
+}
+
+// settled reports whether a pass may stop looking at this ticker-day. Only an
+// unsettled day is retried; every other state is final.
+func (r record) settled() bool {
+	return r.status() != statusUnsettled
+}
+
+// MarshalJSON writes the derived status alongside the stored fields, so a
+// reader of the ledger JSON gets the one-field answer without a second source
+// of truth. Unmarshal ignores the field and recomputes it on the next save.
+func (r record) MarshalJSON() ([]byte, error) {
+	type plain record
+	return json.Marshal(struct {
+		plain
+		Status string `json:"status"`
+	}{plain: plain(r), Status: string(r.status())})
 }
 
 type stateFile struct {
@@ -108,6 +169,44 @@ func (s *stateStore) set(date, ticker string, rec record) {
 	byTicker[ticker] = rec
 	s.mu.Unlock()
 	s.save()
+}
+
+// attempt marks a ticker-day as attempted and failing, without settling it.
+// The day keeps its previous counters (a re-attempt of an already capped day
+// still reads as capped once it succeeds) and stays retryable: callers consult
+// settled(), which is false for the resulting record. A settled record is never
+// turned back into an unsettled one — the write paths settle explicitly — so
+// this only ever adds attempt evidence.
+func (s *stateStore) attempt(date, ticker, reason string) {
+	s.mu.Lock()
+	byTicker, ok := s.data.Dates[date]
+	if !ok {
+		byTicker = make(map[string]record)
+		s.data.Dates[date] = byTicker
+	}
+	rec := byTicker[ticker]
+	if _, exists := byTicker[ticker]; exists && rec.settled() {
+		s.mu.Unlock()
+		return
+	}
+	rec.Attempts++
+	rec.LastError = reason
+	now := time.Now()
+	rec.LastAttempt = &now
+	if rec.Source == "" {
+		rec.Source = "eod"
+	}
+	byTicker[ticker] = rec
+	s.mu.Unlock()
+	s.save()
+}
+
+// settled reports whether this ticker-day is final and must not be retried. A
+// day with no record at all is not settled either: it is simply untried, which
+// the same retry path covers.
+func (s *stateStore) settled(date, ticker string) bool {
+	rec, ok := s.record(date, ticker)
+	return ok && rec.settled()
 }
 
 func majorsKey(date, ticker string) string {

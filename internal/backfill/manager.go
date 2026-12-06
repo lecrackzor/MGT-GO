@@ -177,6 +177,10 @@ type Report struct {
 	// LadderCapHit counts ticker-days whose ladder write stopped at the per-day
 	// byte cap, so a truncated recovery is visible instead of silent.
 	LadderCapHit int `json:"ladder_cap_hit,omitempty"`
+	// Capped names the ticker-days counted by LadderCapHit. A bare count says
+	// three days were truncated without saying which, and the archive rolls off,
+	// so the count alone cannot point anyone at the incomplete day.
+	Capped []string `json:"capped,omitempty"`
 }
 
 // Manager runs both recovery passes. It never assumes a Quant key: every
@@ -475,15 +479,16 @@ func archiveSessionServedAt(now time.Time, startHour, startMin int) (time.Time, 
 	return time.Time{}, false
 }
 
-// allSettled reports whether every enabled ticker already has a ledger record
-// for the session, so a pass would only re-scan settled days. Without this the
-// window, which runs until the next trading day's export, would log a full
-// "already recovered" pass every fifteen minutes all night.
+// allSettled reports whether every enabled ticker already has a settled ledger
+// record for the session, so a pass would only re-scan settled days. Without
+// this the window, which runs until the next trading day's export, would log a
+// full "already recovered" pass every fifteen minutes all night. A day that was
+// attempted and failed is not settled, so it keeps the pass alive.
 func (m *Manager) allSettled(settings *config.Settings, date time.Time) bool {
 	store := m.state(settings)
 	dateStr := date.Format("2006-01-02")
 	for _, ticker := range m.tickers(settings) {
-		if _, ok := store.record(dateStr, ticker); !ok {
+		if !store.settled(dateStr, ticker) {
 			return false
 		}
 	}
@@ -924,6 +929,9 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				report.Ladders += ladders
 				report.LadderBytes += bytes
 				report.LadderCapHit += got.capHit
+				if got.capHit > 0 {
+					report.Capped = append(report.Capped, ticker)
+				}
 				done := report.Tickers
 				if err != nil {
 					report.Skipped = append(report.Skipped, ticker+": "+err.Error())
@@ -1025,14 +1033,27 @@ type recoveryResult struct {
 
 func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) recoveryResult {
 	dateStr := date.Format("2006-01-02")
-	if rec, ok := store.record(dateStr, ticker); ok && rec.Source == "eod" {
-		// A ledger record means this ticker-day is settled: either recovered
-		// successfully, or permanently skipped because the archive moved past
-		// this session. Neither is worth another download.
+	if rec, ok := store.record(dateStr, ticker); ok && rec.Source == "eod" && rec.settled() {
+		// A settled ledger record means this ticker-day is done: either
+		// recovered successfully, permanently skipped because the archive moved
+		// past this session, or recovered in part at the cap. None is worth
+		// another download. An unsettled record (attempted, still failing) is
+		// deliberately not matched here, so the retry continues.
 		return recoveryResult{}
 	}
 	if ctx.Err() != nil {
 		return recoveryResult{err: ctx.Err()}
+	}
+
+	// fail records that this ticker-day was attempted and did not settle, then
+	// returns the error. The day stays retryable: the note only adds evidence.
+	// A pass cancellation is not this ticker's failure, so it is left alone and
+	// stays a drop in the worker's report instead of a false attempt.
+	fail := func(err error) recoveryResult {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			store.attempt(dateStr, ticker, err.Error())
+		}
+		return recoveryResult{requests: 1, err: err}
 	}
 
 	open, closeAt := sessionBounds(date)
@@ -1102,15 +1123,17 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 
 	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visitWithHook)
 	if err != nil {
-		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient:
-		// no ledger entry is written and the next scheduled pass retries.
-		return recoveryResult{requests: 1, err: err}
+		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient,
+		// so the day is not settled and the next scheduled pass retries. The
+		// attempt is still marked, so the day reads as failing instead of
+		// untried while it waits for that retry.
+		return fail(err)
 	}
 	// Without a date from Content-Disposition the pass cannot prove the archive
 	// is for the session it asked for. Treat that as an error and do not settle,
 	// rather than accepting whatever rows came back as this day's.
 	if archiveDate == "" {
-		return recoveryResult{requests: 1, err: fmt.Errorf("archive date unknown for %s", dateStr)}
+		return fail(fmt.Errorf("archive date unknown for %s", dateStr))
 	}
 	if archiveDate != dateStr {
 		want, wantErr := time.Parse("2006-01-02", dateStr)
@@ -1118,7 +1141,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		switch {
 		case wantErr == nil && gotErr == nil && got.Before(want):
 			// The server has not published this session yet. Retry later.
-			return recoveryResult{requests: 1, err: fmt.Errorf("archive still serves %s", archiveDate)}
+			return fail(fmt.Errorf("archive still serves %s", archiveDate))
 		case wantErr == nil && gotErr == nil && got.After(want):
 			// The window closed. This day cannot be recovered without a Quant
 			// key, so record it once instead of burning requests.
@@ -1138,6 +1161,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		flat = append(flat, fills[endpoint]...)
 	}
 	if err := m.writeRecovered(ticker, date, settings, scalars, flat, report, database.RowSourceEOD); err != nil {
+		if ctx.Err() == nil {
+			store.attempt(dateStr, ticker, err.Error())
+		}
 		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
 	}
 	// A settled day is never retried. If the pass recovered nothing — every
@@ -1145,7 +1171,18 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// is a silent parse failure, not a completed download, so leave the day
 	// open and let the next pass retry instead of recording success.
 	if report.Scalars+report.Ladders == 0 {
-		return recoveryResult{requests: 1, capHit: report.LadderCapHit, err: fmt.Errorf("archive for %s recovered no rows", dateStr)}
+		err := fmt.Errorf("archive for %s recovered no rows", dateStr)
+		if ctx.Err() == nil {
+			store.attempt(dateStr, ticker, err.Error())
+		}
+		return recoveryResult{requests: 1, capHit: report.LadderCapHit, err: err}
+	}
+	// Preserve how often the day was attempted before it settled, but clear the
+	// error: a settled day derives from its counters, and a stale LastError
+	// would keep it reading as unsettled.
+	attempts := 0
+	if prev, ok := store.record(dateStr, ticker); ok {
+		attempts = prev.Attempts
 	}
 	store.set(dateStr, ticker, record{
 		Source:      "eod",
@@ -1159,8 +1196,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		// per batch, keep adding another cap's worth until the archive rolls off.
 		// So it stays settled, but the record carries the truncation so a capped
 		// day is not mistaken for a complete one.
-		Capped: report.LadderCapHit > 0,
-		At:     time.Now(),
+		Capped:   report.LadderCapHit > 0,
+		Attempts: attempts,
+		At:       time.Now(),
 	})
 	return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit}
 }
