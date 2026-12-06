@@ -15,6 +15,32 @@ import (
 	"market-terminal/internal/utils"
 )
 
+// ledgerSettled reports whether the ledger treats this ticker-day as settled,
+// i.e. a later pass may stop retrying it. It deliberately tests "settled", not
+// "a record exists".
+//
+// Before the incomplete-marker change (mgt/r04-incomplete-marker) only a
+// recovered, capped or permanently-skipped day had a record, so existence meant
+// settled. That change also writes an attempt record for a day that is still
+// failing, so existence alone stops meaning settled. The change derives the same
+// answer as record.settled() / status() != statusUnsettled.
+//
+// This helper recomputes that from fields that exist both before and after the
+// change, so it compiles unchanged on either branch: a settled day is one that
+// recovered rows (Scalars/Ladders), hit the per-day cap, or was skipped as
+// archive-moved-past. An attempt-only record of a failing day has none of those
+// and is therefore not settled.
+func ledgerSettled(store *stateStore, date, ticker string) (record, bool) {
+	rec, ok := store.record(date, ticker)
+	if !ok {
+		return record{}, false
+	}
+	if rec.Skipped || rec.Capped || rec.Scalars > 0 || rec.Ladders > 0 {
+		return rec, true
+	}
+	return rec, false
+}
+
 // newEODTestManager wires a manager against serverURL with one enabled ticker
 // set, so every test below drives the real RunEODIfDue path.
 func newEODTestManager(t *testing.T, dir, serverURL string, tickers ...string) (*Manager, *config.Settings) {
@@ -153,9 +179,11 @@ func TestRunEODIfDueRetriesADayThatNeverSettles(t *testing.T) {
 				defer mu.Unlock()
 				return requests
 			}
-			settled := func() (record, bool) { return store.record("2026-11-17", "SPX") }
+			settled := func() (record, bool) { return ledgerSettled(store, "2026-11-17", "SPX") }
 
-			// (a) the first failure leaves the day open.
+			// (a) the first failure leaves the day open: not settled, so a later
+			// pass still attempts it. A record may exist as attempt evidence, but
+			// it must not read as settled.
 			manager.RunEODIfDue(context.Background(), now)
 			if got := count(); got != 1 {
 				t.Fatalf("%s: first pass made %d archive request(s), want 1", tc.comment, got)
