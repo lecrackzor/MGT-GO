@@ -24,9 +24,17 @@ import (
 // endpoint, chain, gzip payload). They were captured before the ladder build was
 // moved below the coverage/cadence checks; the test exists to prove the
 // reordering changed only when the payload is computed, not what is kept.
+//
+// wantFillDigest was re-captured when recovery became write-through: ladders are
+// now flushed in per-endpoint chunks of ProfileFillChunkRows, so their chain ids
+// (derived from each batch's timestamps) and keyframe positions differ from the
+// one full-day batch. The ladders themselves are identical, row for row and
+// strike for strike; TestFlushedFillsEqualBufferedFills proves that equivalence
+// directly, so this digest still pins the content while allowing the encoding
+// to change with the chunk size.
 const (
 	wantChartDigest = "a4034ba9145022eca26dcc5c055265fdbf22082a4f159dfd6040e8d3113571b0"
-	wantFillDigest  = "4d793d43278b46ae6f72a8d758cf681b1c98024374fe485f6c7871ff635e5063"
+	wantFillDigest  = "03df32fbdf8da446f2b587486a918dba3a31159e31964c0823835a539f68bbb0"
 	wantChartRows   = 1200
 	wantFillRows    = 201
 )

@@ -144,6 +144,15 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 // returned so the caller can retry later without downloading it.
 // GET /hist/eod/{ticker}
 func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visit func(endpoint string, sample HistorySample) error) (string, error) {
+	return c.ReadEODArchiveObserved(ctx, ticker, expect, nil, visit)
+}
+
+// ReadEODArchiveObserved is ReadEODArchive with a begin callback invoked once
+// the served session date is known and before the body is read or parsed. A
+// caller that writes rows as they are decoded uses it to reject an archive for
+// the wrong session before any of that archive reaches the database; the error
+// begin returns is passed back from this call unread.
+func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect string, begin func(servedDate string) error, visit func(endpoint string, sample HistorySample) error) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -179,6 +188,11 @@ func (c *Client) ReadEODArchive(ctx context.Context, ticker, expect string, visi
 	// header older than the requested one means this session is not published.
 	if expect != "" && archiveDate != "" && archiveDate < expect {
 		return archiveDate, &ArchiveNotPublishedError{Requested: expect, Served: archiveDate}
+	}
+	if begin != nil {
+		if err := begin(archiveDate); err != nil {
+			return archiveDate, err
+		}
 	}
 
 	// Stream the body to a temp file rather than buffering it in RAM. A
