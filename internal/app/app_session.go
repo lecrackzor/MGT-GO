@@ -177,6 +177,16 @@ func (a *App) BackfillStatus() interface{} {
 	return view
 }
 
+// BackfillIncomplete serves /api/ledger-incomplete: the retained ticker-days
+// whose ledger record is not complete, so the header badge can show a capped or
+// unsettled day from an earlier pass that the current pass's chip would hide.
+func (a *App) BackfillIncomplete() []backfill.IncompleteDayView {
+	if a.backfillManager == nil {
+		return []backfill.IncompleteDayView{}
+	}
+	return a.backfillManager.IncompleteDays()
+}
+
 // IngestStats is served to the UI and logged once a minute: how many samples
 // the ingest gate accepted and why it rejected the rest, per ticker. A large
 // RejectedOutOfSession for a ticker is the pre-open misfile showing up live.

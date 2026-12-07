@@ -33,6 +33,16 @@ export function AttachProfileToChart(ticker, dateStr) {
 }
 
 /**
+ * BackfillIncomplete serves /api/ledger-incomplete: the retained ticker-days
+ * whose ledger record is not complete, so the header badge can show a capped or
+ * unsettled day from an earlier pass that the current pass's chip would hide.
+ * @returns {$CancellablePromise<any>}
+ */
+export function BackfillIncomplete() {
+    return $Call.ByID(1591793963);
+}
+
+/**
  * BackfillStatus is served to the UI so a recovery pass is visible.
  * @returns {$CancellablePromise<any>}
  */

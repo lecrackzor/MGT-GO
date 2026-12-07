@@ -319,6 +319,54 @@ func (m *Manager) Status() Report {
 	return report
 }
 
+// IncompleteDayView is one retained ticker-day whose ledger record is not
+// complete. It is the read-only answer the header badge shows, so a capped or
+// unsettled day from an earlier pass stays visible after today's pass runs.
+type IncompleteDayView struct {
+	Date     string `json:"date"`
+	Ticker   string `json:"ticker"`
+	Status   string `json:"status"`
+	Reason   string `json:"reason,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
+}
+
+// IncompleteDays lists the retained ticker-days that are not complete, newest
+// date first and ticker ascending within a date. It only reads the in-memory
+// ledger; the save path already keeps the retained window to 45 sessions.
+func (m *Manager) IncompleteDays() []IncompleteDayView {
+	settings := m.settings()
+	if settings == nil {
+		return []IncompleteDayView{}
+	}
+	store := m.state(settings)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	out := make([]IncompleteDayView, 0)
+	for date, byTicker := range store.data.Dates {
+		for ticker, rec := range byTicker {
+			st := rec.status()
+			if st == statusComplete {
+				continue
+			}
+			view := IncompleteDayView{Date: date, Ticker: ticker, Status: string(st), Attempts: rec.Attempts}
+			switch st {
+			case statusSkipped:
+				view.Reason = rec.Reason
+			case statusUnsettled:
+				view.Reason = rec.LastError
+			}
+			out = append(out, view)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Date != out[j].Date {
+			return out[i].Date > out[j].Date
+		}
+		return out[i].Ticker < out[j].Ticker
+	})
+	return out
+}
+
 // publishProgress snapshots a running pass into m.report so Status() and the
 // log window's progress bar see live counters, not the zeroed report begin()
 // installed. It copies only the scalar fields the UI reads; the Skipped list is
