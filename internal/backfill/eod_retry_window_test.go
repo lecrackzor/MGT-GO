@@ -113,7 +113,7 @@ func TestArchivePassRetriesPastNineteen(t *testing.T) {
 			if got := atomic.LoadInt64(&requests); got == 0 {
 				t.Fatalf("%s: pass made no archive request; the session was never retried", tc.comment)
 			}
-			if _, ok := manager.state(settings).record(tc.served.Format("2006-01-02"), "SPX"); !ok {
+			if !manager.state(settings).settled(tc.served.Format("2006-01-02"), "SPX") {
 				t.Fatalf("%s: %s was not settled by the retry", tc.comment, tc.served.Format("2006-01-02"))
 			}
 		})

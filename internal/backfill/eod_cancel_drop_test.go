@@ -104,8 +104,7 @@ func TestCancelledPassReportsUnsettledTickersAndRecoversLater(t *testing.T) {
 	}
 	var unsettled []string
 	for _, ticker := range all {
-		_, settled := store.record(date.Format("2006-01-02"), ticker)
-		if settled {
+		if store.settled(date.Format("2006-01-02"), ticker) {
 			continue
 		}
 		if !reported[ticker] {
@@ -128,7 +127,7 @@ func TestCancelledPassReportsUnsettledTickersAndRecoversLater(t *testing.T) {
 
 	second := manager.RunEOD(context.Background(), date)
 	for _, ticker := range unsettled {
-		if _, ok := store.record(date.Format("2006-01-02"), ticker); !ok {
+		if !store.settled(date.Format("2006-01-02"), ticker) {
 			t.Fatalf("a later pass did not recover %s; report=%+v", ticker, second)
 		}
 	}
