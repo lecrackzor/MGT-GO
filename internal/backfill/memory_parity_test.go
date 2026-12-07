@@ -1,12 +1,14 @@
 package backfill
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -22,9 +24,15 @@ import (
 // through recoverTickerEOD (which now flushes per endpoint chunk) and once
 // through a reference that does what the old code did — collect every kept
 // ladder in memory, then write them in one batch at the end — and compares the
-// two days as full ladders, not as stored bytes, so the storage encoding (chain
-// ids, keyframe positions, delta windows) is allowed to differ while the content
-// must not.
+// two days ladder by ladder.
+//
+// The comparison is on decoded content, not stored bytes: every kept ladder is
+// matched by endpoint and timestamp, its full JSON is unmarshalled, and the two
+// values are compared with reflect.DeepEqual, so every strike row and every
+// field in it must agree. Storage encoding (chain ids, keyframe positions,
+// delta windows) is allowed to differ; content is not.
+// TestFillComparisonDetectsOneStrikeChange proves the comparison fails when a
+// single strike value differs, so it cannot pass by comparing nothing.
 func TestFlushedFillsEqualBufferedFills(t *testing.T) {
 	archive, err := os.ReadFile(filepath.Join("testdata", "ndx_2026-12-04_classic_gex_zero.zip"))
 	if err != nil {
@@ -85,19 +93,109 @@ func TestFlushedFillsEqualBufferedFills(t *testing.T) {
 		t.Fatalf("read buffered fills: %v", err)
 	}
 
+	ladders, values, err := compareRecoveredFills(got, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ladders < 200 {
+		t.Fatalf("compared only %d ladders; want the fixture's full set (>=200)", ladders)
+	}
+	if values < 20000 {
+		t.Fatalf("compared only %d decoded values across the ladders; want the full strike data (>=20000)", values)
+	}
+	t.Logf("write-through and buffered recovery agree on %d ladders and %d decoded values", ladders, values)
+}
+
+// compareRecoveredFills compares two recovered-fill sets ladder by ladder and
+// value by value, returning how many ladders and how many leaf values were
+// compared. A ladder is identified by endpoint and timestamp; its payloads are
+// unmarshalled and compared with reflect.DeepEqual, so any difference in any
+// strike row or field is an error.
+func compareRecoveredFills(got, want []database.RecoveredFill) (ladders, values int, err error) {
 	if len(want) == 0 {
-		t.Fatal("buffered reference wrote no fills; the fixture or the seed is wrong")
+		return 0, 0, fmt.Errorf("buffered reference wrote no fills; the fixture or the seed is wrong")
 	}
 	if len(got) != len(want) {
-		t.Fatalf("flushed %d ladders, buffered %d: the ring buffer changed the number of kept ladders", len(got), len(want))
+		return 0, 0, fmt.Errorf("flushed %d ladders, buffered %d: the ring buffer changed the number of kept ladders", len(got), len(want))
 	}
 	for i := range want {
 		if got[i].Endpoint != want[i].Endpoint || got[i].Timestamp != want[i].Timestamp {
-			t.Fatalf("ladder %d: flushed %s@%v, buffered %s@%v", i, got[i].Endpoint, got[i].Timestamp, want[i].Endpoint, want[i].Timestamp)
+			return 0, 0, fmt.Errorf("ladder %d: flushed %s@%v, buffered %s@%v", i, got[i].Endpoint, got[i].Timestamp, want[i].Endpoint, want[i].Timestamp)
 		}
-		if !bytes.Equal(got[i].Payload, want[i].Payload) {
-			t.Fatalf("ladder %s@%v differs:\n flushed  %s\n buffered %s", want[i].Endpoint, want[i].Timestamp, got[i].Payload, want[i].Payload)
+		gotValue, err := decodeJSONValue(got[i].Payload)
+		if err != nil {
+			return 0, 0, fmt.Errorf("decode flushed ladder %s@%v: %w", got[i].Endpoint, got[i].Timestamp, err)
 		}
+		wantValue, err := decodeJSONValue(want[i].Payload)
+		if err != nil {
+			return 0, 0, fmt.Errorf("decode buffered ladder %s@%v: %w", want[i].Endpoint, want[i].Timestamp, err)
+		}
+		if !reflect.DeepEqual(gotValue, wantValue) {
+			return 0, 0, fmt.Errorf("ladder %s@%v differs:\n flushed  %s\n buffered %s", want[i].Endpoint, want[i].Timestamp, got[i].Payload, want[i].Payload)
+		}
+		ladders++
+		values += countLeaves(gotValue)
+	}
+	return ladders, values, nil
+}
+
+// decodeJSONValue unmarshals a ladder payload into plain Go values so two
+// encodings of the same ladder compare structurally. Numbers are decoded as
+// float64; both sides come from the same encoder, so the choice is consistent.
+func decodeJSONValue(raw []byte) (interface{}, error) {
+	var v interface{}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// countLeaves counts the scalar leaves of a decoded JSON value, i.e. the
+// individual numbers and strings, which is what "every strike and every value"
+// means for a ladder.
+func countLeaves(v interface{}) int {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		n := 0
+		for _, child := range t {
+			n += countLeaves(child)
+		}
+		return n
+	case []interface{}:
+		n := 0
+		for _, child := range t {
+			n += countLeaves(child)
+		}
+		return n
+	default:
+		return 1
+	}
+}
+
+// TestFillComparisonDetectsOneStrikeChange proves the parity comparison is not
+// vacuous: it takes two identical recovered ladders, changes exactly one strike
+// value in one, and asserts compareRecoveredFills reports the difference. Without
+// this, a comparison that silently compared nothing would let
+// TestFlushedFillsEqualBufferedFills pass against any output.
+func TestFillComparisonDetectsOneStrikeChange(t *testing.T) {
+	const ladder = `{"timestamp":1796394616,"spot":21000.5,"strikes":[[21000,100,200],[21005,101,201],[21010,102,202]]}`
+	base := []database.RecoveredFill{{Timestamp: 1796394616, Endpoint: "classic_zero", Payload: []byte(ladder)}}
+	same := []database.RecoveredFill{{Timestamp: 1796394616, Endpoint: "classic_zero", Payload: []byte(ladder)}}
+
+	if _, _, err := compareRecoveredFills(same, base); err != nil {
+		t.Fatalf("identical ladders reported a difference: %v", err)
+	}
+
+	// One strike's middle value, 101 -> 102. Nothing else changes.
+	changed := []database.RecoveredFill{{Timestamp: 1796394616, Endpoint: "classic_zero", Payload: []byte(`{"timestamp":1796394616,"spot":21000.5,"strikes":[[21000,100,200],[21005,102,201],[21010,102,202]]}`)}}
+	if _, _, err := compareRecoveredFills(changed, base); err == nil {
+		t.Fatal("a single changed strike value was not detected: the parity comparison is vacuous")
+	}
+
+	// A dropped strike must also be caught.
+	dropped := []database.RecoveredFill{{Timestamp: 1796394616, Endpoint: "classic_zero", Payload: []byte(`{"timestamp":1796394616,"spot":21000.5,"strikes":[[21000,100,200],[21010,102,202]]}`)}}
+	if _, _, err := compareRecoveredFills(dropped, base); err == nil {
+		t.Fatal("a dropped strike row was not detected: the parity comparison ignores ladder length")
 	}
 }
 
