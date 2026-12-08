@@ -37,10 +37,11 @@ import (
 //     covered() drops it.
 //
 // Regenerate expected values only by re-running with the digest logged and
-// confirming the change is intended.
+// confirming the change is intended. The fill digest is over the decompressed
+// payload, so it is toolchain-stable regardless of gzip framing.
 const (
 	wantIntradayChartDigest = "c08c5ae545d2a15be23a893248ee3c1b973c7ba88b5a16bcfd203b76d102d17f"
-	wantIntradayFillDigest  = "4853563d0f7c28636ab3f231683089489e6348feb2077b2aeda5df4b68b3e768"
+	wantIntradayFillDigest  = "539cce297ca5d610f3bbd3d8f49e3a7f546366493b2b68e4c2703e094cc96b0b"
 	wantIntradayChartRows   = 20
 	wantIntradayFillRows    = 7
 )

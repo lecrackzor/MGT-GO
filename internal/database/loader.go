@@ -1170,6 +1170,15 @@ func gunzipBytes(blob []byte) ([]byte, error) {
 	return io.ReadAll(zr)
 }
 
+// DecompressFillPayload returns the JSON bytes behind a stored fill payload.
+// It is the exported seam over gunzipBytes for callers outside this package
+// (the backfill golden tests): the gzip framing is the storage detail that
+// internal/database chose when it wrote the row, so the knowledge of how to undo
+// it stays beside the writer instead of being duplicated in a test.
+func DecompressFillPayload(blob []byte) ([]byte, error) {
+	return gunzipBytes(blob)
+}
+
 func cleanEndpointNames(names []string) []string {
 	if len(names) == 0 {
 		return nil
