@@ -91,6 +91,11 @@ type pooledConnection struct {
 	db       *sql.DB
 	lastUsed time.Time
 	filepath string
+	// pins is the number of live holders (a FillLadderSession) that keep the
+	// handle across an idle timeout. cleanupIdleConnections skips a pinned
+	// entry: the holder never re-enters GetConnection, so lastUsed cannot be
+	// refreshed and the reaper would otherwise close a handle still being used.
+	pins int
 }
 
 // NewConnectionPool creates a new connection pool.
@@ -339,17 +344,51 @@ func (p *ConnectionPool) startCleanup() {
 	}()
 }
 
-// cleanupIdleConnections closes connections that have been idle too long
+// cleanupIdleConnections closes connections that have been idle too long.
+// A pinned connection is skipped: a live session holds that handle for its whole
+// life and never calls GetConnection again, so its lastUsed would otherwise age
+// past the timeout and the reaper would close a handle still in use.
 func (p *ConnectionPool) cleanupIdleConnections() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	now := time.Now()
 	for filepath, pc := range p.connections {
+		if pc.pins > 0 {
+			continue
+		}
 		if now.Sub(pc.lastUsed) > p.idleTimeout {
 			pc.db.Close()
 			delete(p.connections, filepath)
 		}
+	}
+}
+
+// Pin marks the connection for path as held for the caller's lifetime, so the
+// idle reaper will not close it. It returns the handle. A caller must Unpin when
+// it is done. The handle must currently be pooled; a missing entry is a bug in
+// the caller (it holds a *sql.DB GetConnection returned) and returns nil, so the
+// session fails loudly rather than holding a handle the pool will reap.
+func (p *ConnectionPool) Pin(path string) *sql.DB {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pc, ok := p.connections[path]
+	if !ok {
+		return nil
+	}
+	pc.pins++
+	pc.lastUsed = time.Now()
+	return pc.db
+}
+
+// Unpin releases one Pin on path. The connection becomes reapable again on the
+// next cleanup pass; it is not closed here because other holders may still use it.
+func (p *ConnectionPool) Unpin(path string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pc, ok := p.connections[path]; ok && pc.pins > 0 {
+		pc.pins--
+		pc.lastUsed = time.Now()
 	}
 }
 

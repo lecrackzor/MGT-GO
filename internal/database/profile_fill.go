@@ -508,6 +508,8 @@ func (s *fillStatements) close() {
 type FillLadderSession struct {
 	ticker  string
 	date    time.Time
+	pool    *ConnectionPool
+	path    string
 	db      *sql.DB
 	tx      *sql.Tx
 	stmts   *fillStatements
@@ -535,6 +537,15 @@ func (dw *DataWriter) OpenFillLadderSession(ticker string, date time.Time, maxBy
 		dw.pool.Discard(path)
 		return nil, fmt.Errorf("failed to open profile database: %w", err)
 	}
+	// Pin the handle for the session's lifetime. The session keeps one
+	// transaction open across a whole archive parse and never calls
+	// GetConnection again, so its lastUsed cannot be refreshed; without the pin
+	// the idle reaper would close it mid-parse and the next checkpoint's
+	// db.Begin() would fail with "sql: database is closed".
+	if dw.pool.Pin(path) == nil {
+		dw.pool.Discard(path)
+		return nil, fmt.Errorf("fill session: connection for %s vanished before it could be pinned", path)
+	}
 	if err := ensureProfileFillTable(db); err != nil {
 		dw.pool.Discard(path)
 		return nil, fmt.Errorf("failed to ensure fill table: %w", err)
@@ -546,16 +557,20 @@ func (dw *DataWriter) OpenFillLadderSession(ticker string, date time.Time, maxBy
 	markProfileStoreReady(path)
 	tx, err := db.Begin()
 	if err != nil {
+		dw.pool.Unpin(path)
 		return nil, fmt.Errorf("failed to begin fill transaction: %w", err)
 	}
 	stmts, err := prepareFillStatements(tx)
 	if err != nil {
 		tx.Rollback()
+		dw.pool.Unpin(path)
 		return nil, err
 	}
 	s := &FillLadderSession{
 		ticker: ticker,
 		date:   date,
+		pool:   dw.pool,
+		path:   path,
 		db:     db,
 		tx:     tx,
 		stmts:  stmts,
@@ -639,6 +654,7 @@ func (s *FillLadderSession) Commit() (FillWriteResult, error) {
 		return s.res, nil
 	}
 	s.closed = true
+	s.releasePin()
 	s.stmts.close()
 	if err := s.tx.Commit(); err != nil {
 		return s.res, fmt.Errorf("failed to commit filled ladders: %w", err)
@@ -647,14 +663,30 @@ func (s *FillLadderSession) Commit() (FillWriteResult, error) {
 }
 
 // Close discards the session, rolling back any chunks not committed. It is safe
-// to call after Commit.
+// to call after Commit, and it always releases the connection pin even if an
+// earlier checkpoint already marked the session closed.
 func (s *FillLadderSession) Close() {
-	if s == nil || s.closed {
+	if s == nil {
+		return
+	}
+	s.releasePin()
+	if s.closed {
 		return
 	}
 	s.closed = true
 	s.stmts.close()
 	_ = s.tx.Rollback()
+}
+
+// releasePin drops the pool pin the session took in OpenFillLadderSession, so
+// the idle reaper can close the handle again. Idempotent: it clears pool after
+// the first call, so Commit and a later Close do not double-unpin.
+func (s *FillLadderSession) releasePin() {
+	if s.pool == nil {
+		return
+	}
+	s.pool.Unpin(s.path)
+	s.pool = nil
 }
 
 // fillChainWriter stores one chunk at a time as a delta chain, exactly as the
