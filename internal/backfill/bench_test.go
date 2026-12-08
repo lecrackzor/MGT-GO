@@ -164,24 +164,40 @@ func BenchmarkEODPass(b *testing.B) {
 	}
 	date := eodFixtureDate()
 	tickers := benchmarkTickers()
+	// When one archive is served for every ticker, hold it once. With a
+	// per-ticker archive directory it is read from disk per request and never
+	// held, so the benchmark measures the pass's memory instead of the
+	// harness's: 16 copies of an 85 MB archive would be 1.4 GB of pure test
+	// fixture sitting in the heap the whole run.
 	totalBytes := int64(0)
-	archiveFor := map[string][]byte{}
-	for _, ticker := range tickers {
-		data := passArchive(b, ticker)
-		archiveFor[ticker] = data
-		totalBytes += int64(len(data))
+	archiveDir := os.Getenv("MGT_EOD_ARCHIVE_DIR")
+	shared := []byte(nil)
+	if archiveDir == "" {
+		shared = eodArchiveFixture(b)
+		totalBytes = int64(len(shared)) * int64(len(tickers))
+	} else {
+		for _, ticker := range tickers {
+			info, err := os.Stat(filepath.Join(archiveDir, ticker+".zip"))
+			if err != nil {
+				b.Fatalf("stat archive for %s: %v", ticker, err)
+			}
+			totalBytes += info.Size()
+		}
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ticker := tickerFromEODPath(r.URL.Path)
-		data, ok := archiveFor[ticker]
-		if !ok {
+		if ticker == "" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Disposition", `attachment; filename="NDX_2026-12-04.zip"`)
 		w.Header().Set("Content-Type", "application/zip")
-		_, _ = w.Write(data)
+		if archiveDir == "" {
+			_, _ = w.Write(shared)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(archiveDir, ticker+".zip"))
 	}))
 	b.Cleanup(srv.Close)
 
@@ -226,19 +242,6 @@ func benchmarkTickers() []string {
 		"SPX", "NDX", "SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN",
 		"META", "GOOGL", "TSLA", "AMD", "AVGO", "IWM", "DIA", "RUT",
 	}
-}
-
-// passArchive returns one ticker's saved archive for the pass benchmark.
-func passArchive(b *testing.B, ticker string) []byte {
-	b.Helper()
-	if dir := os.Getenv("MGT_EOD_ARCHIVE_DIR"); dir != "" {
-		data, err := os.ReadFile(filepath.Join(dir, ticker+".zip"))
-		if err != nil {
-			b.Fatalf("read archive for %s: %v", ticker, err)
-		}
-		return data
-	}
-	return eodArchiveFixture(b)
 }
 
 // tickerFromEODPath reads the ticker out of /hist/eod/{ticker}.

@@ -24,9 +24,22 @@ import (
 // endpoint, chain, gzip payload). They were captured before the ladder build was
 // moved below the coverage/cadence checks; the test exists to prove the
 // reordering changed only when the payload is computed, not what is kept.
+//
+// wantFillDigest was re-captured when recovery became write-through: ladders are
+// now flushed in per-endpoint chunks of ProfileFillChunkRows, so their chain ids
+// (derived from each batch's timestamps) and keyframe positions differ from the
+// one full-day batch. The ladders themselves are identical, row for row and
+// strike for strike; TestFlushedFillsEqualBufferedFills proves that equivalence
+// directly, so this digest still pins the content while allowing the encoding
+// to change with the chunk size.
+//
+// The fill digest is taken over the decompressed payload and its decompressed
+// length. It used to hash the stored gzip blob, whose framing compress/flate
+// does not keep byte-stable across Go releases, so the constant moved between
+// the CI's pinned Go and a newer local toolchain for no content reason.
 const (
 	wantChartDigest = "a4034ba9145022eca26dcc5c055265fdbf22082a4f159dfd6040e8d3113571b0"
-	wantFillDigest  = "4d793d43278b46ae6f72a8d758cf681b1c98024374fe485f6c7871ff635e5063"
+	wantFillDigest  = "08ce70039989cf55ac45b92762fb28385e67890554b0c83898c1d8273e4b15a8"
 	wantChartRows   = 1200
 	wantFillRows    = 201
 )
@@ -169,7 +182,10 @@ func digestChartRows(t *testing.T, path string) (string, int) {
 	return hex.EncodeToString(h.Sum(nil)), count
 }
 
-// digestFillRows hashes every fill row in write order, payload bytes included.
+// digestFillRows hashes every fill row in write order. The stored payload is
+// gzip-framed, and compress/flate is not byte-stable across Go versions, so the
+// digest is taken over the decompressed JSON and its decompressed length: the
+// content the golden pins, not the encoder's framing.
 func digestFillRows(t *testing.T, path string) (string, int) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
@@ -193,13 +209,26 @@ func digestFillRows(t *testing.T, path string) (string, int) {
 		if err := rows.Scan(&ts, &endpoint, &chain, &payload); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintf(h, "%v|%s|%d|%d:", ts, endpoint, chain, len(payload))
-		h.Write(payload)
-		h.Write([]byte{'\n'})
+		h.Write(fillRowDigestInput(t, ts, endpoint, chain, payload))
 		count++
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), count
+}
+
+// fillRowDigestInput is the bytes one fill row contributes to the golden digest:
+// its identity fields, the decompressed JSON length, and the decompressed JSON.
+// It is the production path, shared with the compression-invariance test so that
+// test cannot drift from what the golden actually hashes.
+func fillRowDigestInput(t *testing.T, ts float64, endpoint string, chain int64, payload []byte) []byte {
+	t.Helper()
+	jsonBytes, err := database.DecompressFillPayload(payload)
+	if err != nil {
+		t.Fatalf("decompress fill payload (%v %s): %v", ts, endpoint, err)
+	}
+	buf := []byte(fmt.Sprintf("%v|%s|%d|%d:", ts, endpoint, chain, len(jsonBytes)))
+	buf = append(buf, jsonBytes...)
+	return append(buf, '\n')
 }

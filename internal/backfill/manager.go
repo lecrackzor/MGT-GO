@@ -1045,15 +1045,22 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return recoveryResult{err: ctx.Err()}
 	}
 
+	// report is the ticker's running tally. Ladders are written as the archive
+	// is parsed, so every write below updates it as it happens: a panic or a
+	// cancel still reports — and the ledger still records — what reached disk.
+	report := &Report{}
+
 	// fail records that this ticker-day was attempted and did not settle, then
 	// returns the error. The day stays retryable: the note only adds evidence.
 	// A pass cancellation is not this ticker's failure, so it is left alone and
-	// stays a drop in the worker's report instead of a false attempt.
+	// stays a drop in the worker's report instead of a false attempt. Ladders
+	// already flushed before the failure stay on disk; the retry rewrites them
+	// as ON CONFLICT DO NOTHING, so the partial write is idempotent.
 	fail := func(err error) recoveryResult {
 		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			store.attempt(dateStr, ticker, err.Error())
 		}
-		return recoveryResult{requests: 1, err: err}
+		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
 	}
 
 	open, closeAt := sessionBounds(date)
@@ -1062,9 +1069,68 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 
 	scalars := make(map[float64]map[string]interface{})
 	scalarRanks := make(map[float64]map[string]int)
+	// fills is a per-endpoint ring, not the whole day. Each endpoint holds at
+	// most database.ProfileFillChunkRows ladders; the moment a ring is full its
+	// chunk is staged for the next transaction and the ring reset. Buffering
+	// every recovered ladder until the archive finished is what made a 12-worker
+	// pass peak near 24 GB RSS: ~66k ladders per ticker, each carrying a gzip
+	// blob, times 12 tickers in flight.
 	fills := make(map[string][]database.LadderFill)
 	live := make(map[string][]float64)
 	lastFill := make(map[string]float64)
+
+	// One fill session per ticker-day holds a single transaction open for the
+	// whole parse: the rings are flushed into it as they fill, so the day still
+	// commits once — the same commit cost as the old single full-day batch —
+	// while only one chunk is ever resident. It is opened lazily, after the
+	// archive date has been checked, so a wrong-session download never touches
+	// this day's file.
+	var session *database.FillLadderSession
+	var sessionErr error
+	// A session abandoned before Commit (a cancel, a panic, a write error) is
+	// rolled back by Close, so a half-written day never becomes visible.
+	defer func() {
+		if session != nil {
+			session.Close()
+		}
+	}()
+	var ladderBytes int64
+	capHit := false
+
+	// flushFills hands one endpoint's buffered chunk to the session.
+	flushFills := func(endpoint string) error {
+		chunk := fills[endpoint]
+		if len(chunk) == 0 || capHit {
+			return nil
+		}
+		if session == nil {
+			if sessionErr != nil {
+				return sessionErr
+			}
+			session, sessionErr = m.writer.OpenFillLadderSession(ticker, date, settings.EODMaxLadderMB, 0)
+			if sessionErr != nil {
+				return sessionErr
+			}
+		}
+		res, err := session.WriteChunk(chunk)
+		if err != nil {
+			return err
+		}
+		// The session's result is cumulative; report the running total.
+		report.Ladders = res.Written
+		report.LadderBytes = res.Bytes
+		ladderBytes = res.Bytes
+		if res.CapHit && !capHit {
+			capHit = true
+			report.LadderCapHit++
+			m.log("backfill", "ladder cap hit for %s on %s: kept %d ladders (%d KB), the rest of this day's ladders were dropped",
+				ticker, dateStr, report.Ladders, ladderBytes/1024)
+		}
+		// The ring has been handed to the writer, which encodes it into the open
+		// transaction; allocate a fresh one (at most 41 entries) for the next.
+		fills[endpoint] = nil
+		return nil
+	}
 
 	visit := func(endpoint string, sample api.HistorySample) error {
 		if sample.Timestamp < open || sample.Timestamp > closeAt {
@@ -1099,6 +1165,11 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			Endpoint:  endpoint,
 			Payload:   payload,
 		})
+		if len(fills[endpoint]) >= database.ProfileFillChunkRows {
+			if err := flushFills(endpoint); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -1121,7 +1192,35 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return visit(endpoint, sample)
 	}
 
-	archiveDate, err := m.client.ReadEODArchive(ctx, ticker, dateStr, visitWithHook)
+	// Reject an archive for the wrong session before a single ladder is written.
+	// With ladders written through as they are decoded, the date check can no
+	// longer wait until the parse finishes: by then a moved-past or unpublished
+	// archive would already have added another day's rows to this one's file.
+	rejectDate := func(served string) error {
+		if served == "" {
+			return fmt.Errorf("archive date unknown for %s", dateStr)
+		}
+		if served == dateStr {
+			return nil
+		}
+		want, wantErr := time.Parse("2006-01-02", dateStr)
+		got, gotErr := time.Parse("2006-01-02", served)
+		if wantErr != nil || gotErr != nil {
+			return nil
+		}
+		switch {
+		case got.Before(want):
+			// The server has not published this session yet. Retry later.
+			return fmt.Errorf("archive still serves %s", served)
+		case got.After(want):
+			// The window closed. This day cannot be recovered without a Quant
+			// key, so record it once instead of burning requests.
+			store.set(dateStr, ticker, record{Source: "eod", ArchiveDate: served, At: time.Now(), Skipped: true, Reason: "archive moved past this session"})
+		}
+		return fmt.Errorf("archive is for %s", served)
+	}
+
+	_, err := m.client.ReadEODArchiveObserved(ctx, ticker, dateStr, rejectDate, visitWithHook)
 	if err != nil {
 		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient,
 		// so the day is not settled and the next scheduled pass retries. The
@@ -1129,38 +1228,38 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		// untried while it waits for that retry.
 		return fail(err)
 	}
-	// Without a date from Content-Disposition the pass cannot prove the archive
-	// is for the session it asked for. Treat that as an error and do not settle,
-	// rather than accepting whatever rows came back as this day's.
-	if archiveDate == "" {
-		return fail(fmt.Errorf("archive date unknown for %s", dateStr))
-	}
-	if archiveDate != dateStr {
-		want, wantErr := time.Parse("2006-01-02", dateStr)
-		got, gotErr := time.Parse("2006-01-02", archiveDate)
-		switch {
-		case wantErr == nil && gotErr == nil && got.Before(want):
-			// The server has not published this session yet. Retry later.
-			return fail(fmt.Errorf("archive still serves %s", archiveDate))
-		case wantErr == nil && gotErr == nil && got.After(want):
-			// The window closed. This day cannot be recovered without a Quant
-			// key, so record it once instead of burning requests.
-			store.set(dateStr, ticker, record{Source: "eod", ArchiveDate: archiveDate, At: time.Now(), Skipped: true, Reason: "archive moved past this session"})
-			return recoveryResult{requests: 1, err: fmt.Errorf("archive is for %s", archiveDate)}
-		}
-	}
 
-	report := &Report{}
-	var flat []database.LadderFill
+	// Flush whatever each endpoint still holds. Endpoints are visited in sorted
+	// order so the last, partial chunk of a day lands in a deterministic order.
 	endpoints := make([]string, 0, len(fills))
 	for endpoint := range fills {
 		endpoints = append(endpoints, endpoint)
 	}
 	sort.Strings(endpoints)
 	for _, endpoint := range endpoints {
-		flat = append(flat, fills[endpoint]...)
+		if err := flushFills(endpoint); err != nil {
+			if ctx.Err() == nil {
+				store.attempt(dateStr, ticker, err.Error())
+			}
+			return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+		}
 	}
-	if err := m.writeRecovered(ticker, date, settings, scalars, flat, report, database.RowSourceEOD); err != nil {
+	// Commit the fill session: every chunk flushed during the parse becomes
+	// visible at once, exactly as the old single full-day batch did.
+	if session != nil {
+		res, err := session.Commit()
+		report.Ladders = res.Written
+		report.LadderBytes = res.Bytes
+		if err != nil {
+			if ctx.Err() == nil {
+				store.attempt(dateStr, ticker, err.Error())
+			}
+			return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+		}
+	}
+	// The scalars map is small (one row per second, ~20 fields) and is written
+	// once here; only the ladders needed streaming.
+	if err := m.writeRecovered(ticker, date, settings, scalars, nil, report, database.RowSourceEOD); err != nil {
 		if ctx.Err() == nil {
 			store.attempt(dateStr, ticker, err.Error())
 		}
