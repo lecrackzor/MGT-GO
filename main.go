@@ -188,6 +188,15 @@ func main() {
 			return
 		}
 
+		if r.URL.Path == "/api/ledger-incomplete" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"incomplete": appInstance.BackfillIncomplete(),
+			})
+			return
+		}
+
 		if r.URL.Path == "/api/market-hours-local" {
 			// Get market hours in local timezone
 			openTime, closeTime := appInstance.GetMarketHoursLocal()

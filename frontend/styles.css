@@ -68,7 +68,9 @@ header h1 {
 }
 .header-chip.ok { color: #7cd690; border-color: #2e5a38; }
 .header-chip.pending { color: #ffd67c; border-color: #6b5320; }
+.header-chip.warn { color: #ffd67c; border-color: #6b5320; }
 .header-chip.err { color: #f48a8a; border-color: #6b2e2e; }
+#incomplete-chip { cursor: pointer; }
 
 main {
     flex: 1;

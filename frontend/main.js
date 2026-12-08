@@ -5,6 +5,7 @@ import {
     computeNetGamma
 } from './js/shared/series.js';
 import { describeHealth } from './js/shared/health.js';
+import { updateIncompleteBadge } from './js/shared/incomplete_badge.js';
 import { cellView } from './js/shared/table_cell.js';
 
 // Import App bindings and Events - the import map will route @wailsio/runtime to our shim
@@ -285,6 +286,11 @@ function initializeSettingsImmediate() {
     if (backfillChip) {
         backfillChip.style.cursor = 'pointer';
         backfillChip.addEventListener('click', openLog);
+    }
+    const incompleteChip = document.getElementById('incomplete-chip');
+    if (incompleteChip) {
+        incompleteChip.style.cursor = 'pointer';
+        incompleteChip.addEventListener('click', openLog);
     }
 
     // Settings open in their own window now.
@@ -1062,6 +1068,10 @@ async function updateHeaderStatus() {
             }
         }
     } catch (e) {}
+    // The backfill chip shows the current/last pass; this badge shows the
+    // retained days that are not complete, so a capped day from yesterday stays
+    // visible after today's pass runs.
+    await updateIncompleteBadge(document.getElementById('incomplete-chip'));
 }
 
 let headerStatusInterval = null;
