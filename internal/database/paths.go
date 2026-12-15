@@ -171,6 +171,11 @@ func EnsureDBDir(dataDir, ticker string, date time.Time, debugPrint func(string,
 // ProfileDBPath is the sibling file that holds one gzipped ladder per endpoint.
 // The chart file and this file can be copied separately.
 func ProfileDBPath(chartPath string) string {
+	if strings.TrimSpace(chartPath) == "" {
+		// An invalid ticker produced an empty chart path; deriving
+		// ".profiles.db" would create a file in the process working directory.
+		return ""
+	}
 	ext := filepath.Ext(chartPath)
 	base := strings.TrimSuffix(chartPath, ext)
 	return base + ".profiles.db"

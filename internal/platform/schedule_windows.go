@@ -115,9 +115,24 @@ func writeAutoStartTask(exe string, triggers []ScheduledTrigger) (string, error)
   </Actions>
 </Task>
 `, strings.Join(blocks, "\n"), xmlText(exe), xmlText(filepath.Dir(exe)))
-	path := filepath.Join(os.TempDir(), "market-terminal-autostart.xml")
 	encoded := utf16LEBOM(body)
-	if err := os.WriteFile(path, encoded, 0600); err != nil {
+	f, err := os.CreateTemp("", "market-terminal-autostart-*.xml")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := f.Write(encoded); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
 		return "", err
 	}
 	return path, nil
@@ -263,9 +278,24 @@ func writeArchiveTask(exe string, triggers []ScheduledTrigger) (string, error) {
   </Actions>
 </Task>
 `, strings.Join(blocks, "\n"), xmlText(exe), xmlText(filepath.Dir(exe)))
-	path := filepath.Join(os.TempDir(), "market-terminal-archive-task.xml")
 	encoded := utf16LEBOM(body)
-	if err := os.WriteFile(path, encoded, 0600); err != nil {
+	f, err := os.CreateTemp("", "market-terminal-archive-task-*.xml")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := f.Write(encoded); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
 		return "", err
 	}
 	return path, nil

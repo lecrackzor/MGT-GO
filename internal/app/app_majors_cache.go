@@ -81,8 +81,16 @@ func (a *App) warmHistoricalMajors(key, ticker string, date time.Time) {
 	a.majorsMu.Unlock()
 
 	// Track the warmer with the app lifecycle so shutdown waits for it before
-	// closing the writer/loader, and bind it to the shutdown context.
-	a.bgWG.Add(1)
+	// closing the writer/loader. addBackground serializes Add with the Wait in
+	// ServiceShutdown, so a chart request arriving mid-shutdown cannot race it.
+	if !a.addBackground() {
+		a.majorsMu.Lock()
+		if a.majorsCache[key] == entry {
+			entry.warming = false
+		}
+		a.majorsMu.Unlock()
+		return
+	}
 	go func(entry *majorsEntry) {
 		defer a.bgWG.Done()
 		defer func() {

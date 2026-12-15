@@ -148,12 +148,15 @@ func (c *Client) FetchIntradayHistoryStream(ctx context.Context, ticker, pkg, ca
 		return fmt.Errorf("history request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	// Arm the idle watchdog before the status check: an error response body
+	// that stalls must be bounded like a successful stream.
+	wd := newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel)
+	defer wd.stop()
+	resp.Body = wd
 	if err := historyStatusError(resp, pkg+"/"+category); err != nil {
 		return err
 	}
 
-	wd := newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel)
-	defer wd.stop()
 	if err := parseHistoryStream(ctx, wd, visit); err != nil {
 		return fmt.Errorf("history %s/%s: %w", pkg, category, err)
 	}

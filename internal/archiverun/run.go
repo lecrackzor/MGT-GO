@@ -96,10 +96,14 @@ func Run() {
 	// writer/client/spool cleanup instead of dying mid-transaction.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// incomplete records that this run ended with work left so the scheduler
+	// can retry; a silent exit 0 made a failed recovery look successful.
+	incomplete := false
 	for {
 		now := time.Now().In(location)
 		if !now.Before(deadline) {
-			utils.Logf("[archive-run] reached the %s ET cutoff; exiting", deadline.Format("15:04"))
+			utils.Logf("[archive-run] reached the %s ET cutoff before a pass could run; exiting", deadline.Format("15:04"))
+			incomplete = true
 			break
 		}
 		report := manager.RunEOD(ctx, date)
@@ -129,6 +133,7 @@ func Run() {
 				utils.Logf("[archive-run] reached the %s ET cutoff with %d ticker(s) not recovered or deferred; exiting",
 					deadline.Format("15:04"), pending)
 			}
+			incomplete = pending > 0 || report.Failed > 0
 			break
 		}
 
@@ -159,14 +164,19 @@ func Run() {
 
 	// Close the reader pool before the writer so its final TRUNCATE checkpoint
 	// is not blocked by a read-only handle still holding a WAL read mark.
-	// A failed close is not cosmetic: rows can remain stranded in the WAL, so
-	// the scheduled task must see a non-zero exit instead of a silent success.
+	// Attempt both closes even if the first fails: a failed reader close must
+	// not skip the writer's WAL checkpoint. A close failure or unfinished work
+	// exits non-zero so the scheduler retries.
+	closeFailed := false
 	if err := loader.Close(); err != nil {
 		utils.Logf("[archive-run] ERROR: closing reader pool: %v", err)
-		os.Exit(1)
+		closeFailed = true
 	}
 	if err := writer.Close(); err != nil {
 		utils.Logf("[archive-run] ERROR: closing writer: %v", err)
+		closeFailed = true
+	}
+	if incomplete || closeFailed {
 		os.Exit(1)
 	}
 }

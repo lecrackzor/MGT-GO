@@ -62,3 +62,25 @@ func TestLoadSettingsNoFileUsesDefaultsAndNinjaEnv(t *testing.T) {
 		t.Fatalf("MaxSampleAgeSeconds = %d, want %d", settings.MaxSampleAgeSeconds, DefaultMaxSampleAgeSeconds)
 	}
 }
+
+// R19-5: an unknown key would be interpolated into API URLs and can produce an
+// empty data path; load and save must drop it.
+func TestLoadSettingsDropsInvalidTickerConfigs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	body := "ticker_configs:\n  BAD TICKER:\n    collection_enabled: true\n  SPX:\n    collection_enabled: true\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sm := NewSettingsManager(path)
+	settings, err := sm.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := settings.TickerConfigs["BAD TICKER"]; ok {
+		t.Fatal("invalid ticker key survived load")
+	}
+	if _, ok := settings.TickerConfigs["SPX"]; !ok {
+		t.Fatal("valid ticker key was dropped")
+	}
+}

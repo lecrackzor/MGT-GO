@@ -365,6 +365,17 @@ rows were deleted or rewritten by hand).
     sub-second timestamps. Deferred: per-field cross-process ledger merge,
     consistent online backup/swap guard, Windows trim path roots, and a
     multi-entry prior cache.
+  - Command Code broad R19: majors warmers register through `addBackground` so
+    a chart request during shutdown cannot race the Add/Wait handoff; scheduled
+    task XML is written through O_EXCL temp files and synced; App-level settings
+    saves are serialized; invalid ticker config keys are dropped on load/save
+    and `ProfileDBPath` rejects an empty chart path; the long-request transport
+    bounds response-header waits and the history watchdog covers status-error
+    bodies; duplicate-config migration is atomic and refuses symlinks;
+    `archive-run` attempts both pool closes and exits non-zero when tickers
+    remain or a close fails. Deferred: task/unit definition refresh on
+    scheduled-only upgrades, an aggregate spool budget, and compressed/JSON
+    expansion limits.
 
 ## Verification
 
@@ -412,6 +423,10 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass; the archive pass settled 59/59,
   `mgt-audit` reported zero warnings, the verifier 59/59 and no nonempty WAL
   remained.
+- R19 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
 
 ## Remaining audit notes
 

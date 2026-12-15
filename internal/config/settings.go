@@ -191,7 +191,14 @@ func (sm *SettingsManager) detectAndMigrateDuplicateConfig() {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			continue
 		}
-		if err := os.WriteFile(canonicalAbs, data, 0600); err != nil {
+		// Refuse to write through a pre-created symlink, and use the atomic
+		// writer: a crash mid-copy must not leave a truncated canonical config
+		// that the next start treats as already migrated.
+		if info, err := os.Lstat(canonicalAbs); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			log.Printf("Config: refusing to migrate over symlink at %s", canonicalAbs)
+			continue
+		}
+		if err := writeFileAtomic(canonicalAbs, data, 0600); err != nil {
 			continue
 		}
 		log.Printf("Config: migrated config from duplicate at %s to canonical %s. You can remove the duplicate.", alt, canonicalAbs)
@@ -238,6 +245,14 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 	settings := *getDefaultSettings()
 	if err := yaml.Unmarshal(data, &settings); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+	// A manual edit or migrated config can name an unknown symbol. It would be
+	// interpolated into authenticated API paths and can produce an empty data
+	// path, so drop any key that is not a valid ticker.
+	for ticker := range settings.TickerConfigs {
+		if !ValidTicker(ticker) {
+			delete(settings.TickerConfigs, ticker)
+		}
 	}
 	var raw map[string]interface{}
 	if yaml.Unmarshal(data, &raw) == nil {
@@ -373,6 +388,12 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 
 	// Create a copy for saving
 	saveSettings := *settings
+	// Never persist a ticker key that cannot be used in a data path or API URL.
+	for ticker := range saveSettings.TickerConfigs {
+		if !ValidTicker(ticker) {
+			delete(saveSettings.TickerConfigs, ticker)
+		}
+	}
 	saveSettings.EODBackfillTime = normalizeArchiveTaskTime(saveSettings.EODBackfillTime)
 	saveSettings.ArchiveTaskTime = normalizeArchiveTaskTime(saveSettings.ArchiveTaskTime)
 

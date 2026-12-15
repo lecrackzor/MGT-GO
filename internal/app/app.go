@@ -47,6 +47,9 @@ type App struct {
 	collectionTickers  []string // all collection-enabled tickers, incl. archive-only
 	shuttingDown       bool
 	shutdownLock       sync.RWMutex
+	// settingsMu serializes full-settings mutations so two windows cannot
+	// interleave a read-modify-write and lose each other's fields.
+	settingsMu         sync.Mutex
 	debugPrint         func(string, string)
 	chartWindows       map[string]*application.WebviewWindow // Track open chart windows
 	chartWindowDates   map[string]string                     // Date shown by each chart window
@@ -858,6 +861,8 @@ func (a *App) SaveTickerOrder(order []string) error {
 // SaveSettings saves settings
 // Note: API key is preserved from existing settings (not overwritten by frontend)
 func (a *App) SaveSettings(settings *config.Settings) error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	a.debugPrint(fmt.Sprintf("SaveSettings called - saving to: %s", a.settingsManager.GetConfigPath()), "app")
 
 	// Debug: Log incoming ticker configs

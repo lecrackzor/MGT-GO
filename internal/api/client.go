@@ -74,6 +74,11 @@ func NewClient(apiKey string, debugPrint func(string, string)) *Client {
 		MaxIdleConns:        config.HTTPPoolConnections,
 		MaxIdleConnsPerHost: config.HTTPPoolMaxSize,
 		IdleConnTimeout:     90 * time.Second,
+		// Bound the wait for response headers. The long-request client has no
+		// overall timeout, and the idle watchdog only starts once Do returns,
+		// so without this a server that accepts but never answers headers can
+		// hold a history/archive request for the full context deadline.
+		ResponseHeaderTimeout: 60 * time.Second,
 	}
 
 	httpClient := &http.Client{
