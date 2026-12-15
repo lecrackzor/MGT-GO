@@ -756,12 +756,23 @@ func (dl *DataLoader) migrateFile(path string) {
 // ProfileSnapshot is one stored sample. Profiles maps an endpoint name to that
 // endpoint's raw JSON. Chart loads do not use this.
 type ProfileSnapshot struct {
-	Timestamp float64                    `json:"timestamp"`
-	Spot      *float64                   `json:"spot,omitempty"`
-	ZeroGamma *float64                   `json:"zero_gamma,omitempty"`
-	Profiles  map[string]json.RawMessage `json:"profiles"`
-	Legacy    bool                       `json:"legacy,omitempty"`
-	Missing   bool                       `json:"missing,omitempty"`
+	Timestamp float64  `json:"timestamp"`
+	Spot      *float64 `json:"spot,omitempty"`
+	ZeroGamma *float64 `json:"zero_gamma,omitempty"`
+	// Level columns copied from the chart row. A recovered ladder payload
+	// carries strikes but not the major-level scalars, so a standalone profile
+	// of a recovered-only day drew no level marks without these.
+	MajorPosVol     *float64                   `json:"major_pos_vol,omitempty"`
+	MajorNegVol     *float64                   `json:"major_neg_vol,omitempty"`
+	MajorLongGamma  *float64                   `json:"major_long_gamma,omitempty"`
+	MajorShortGamma *float64                   `json:"major_short_gamma,omitempty"`
+	MajorPositive   *float64                   `json:"major_positive,omitempty"`
+	MajorNegative   *float64                   `json:"major_negative,omitempty"`
+	MajorPosOI      *float64                   `json:"major_pos_oi,omitempty"`
+	MajorNegOI      *float64                   `json:"major_neg_oi,omitempty"`
+	Profiles        map[string]json.RawMessage `json:"profiles"`
+	Legacy          bool                       `json:"legacy,omitempty"`
+	Missing         bool                       `json:"missing,omitempty"`
 	// LayerTS is, per endpoint, the timestamp of the row actually served.
 	// LayerSeen is, per endpoint, the newest vendor timestamp recorded in
 	// endpoint_seen (MGT-010), advanced even when the ladder was unchanged. A
@@ -769,6 +780,70 @@ type ProfileSnapshot struct {
 	// merely stopped changing, and the UI greys it.
 	LayerTS   map[string]float64 `json:"layer_ts,omitempty"`
 	LayerSeen map[string]float64 `json:"layer_seen,omitempty"`
+}
+
+// snapshotLevelColumns are the chart scalars a standalone profile can draw as
+// level marks, in a stable select/scan order.
+var snapshotLevelColumns = []string{
+	SpotField,
+	"zero_gamma",
+	"major_pos_vol",
+	"major_neg_vol",
+	"major_long_gamma",
+	"major_short_gamma",
+	"major_positive",
+	"major_negative",
+	"major_pos_oi",
+	"major_neg_oi",
+}
+
+// levelSelectColumns filters the snapshot level columns to those the file has.
+func levelSelectColumns(cols map[string]bool) []string {
+	out := make([]string, 0, len(snapshotLevelColumns))
+	for _, name := range snapshotLevelColumns {
+		if cols[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// setLevel copies one scanned chart column onto the snapshot using the same
+// zero/placeholder rules as the chart read path.
+func (s *ProfileSnapshot) setLevel(field string, v float64) {
+	if field == SpotField {
+		if spotMissing(v) {
+			return
+		}
+	} else {
+		v = levelValue(field, v)
+		if math.IsNaN(v) {
+			return
+		}
+	}
+	value := v
+	switch field {
+	case SpotField:
+		s.Spot = &value
+	case "zero_gamma":
+		s.ZeroGamma = &value
+	case "major_pos_vol":
+		s.MajorPosVol = &value
+	case "major_neg_vol":
+		s.MajorNegVol = &value
+	case "major_long_gamma":
+		s.MajorLongGamma = &value
+	case "major_short_gamma":
+		s.MajorShortGamma = &value
+	case "major_positive":
+		s.MajorPositive = &value
+	case "major_negative":
+		s.MajorNegative = &value
+	case "major_pos_oi":
+		s.MajorPosOI = &value
+	case "major_neg_oi":
+		s.MajorNegOI = &value
+	}
 }
 
 // LoadProfile reads one snapshot. The sibling profile file wins. A namespaced
@@ -831,12 +906,8 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 	}
 
 	selectCols := []string{"timestamp", "profiles_blob"}
-	if cols["spot"] {
-		selectCols = append(selectCols, "spot")
-	}
-	if cols["zero_gamma"] {
-		selectCols = append(selectCols, "zero_gamma")
-	}
+	levelCols := levelSelectColumns(cols)
+	selectCols = append(selectCols, levelCols...)
 	query := "SELECT " + strings.Join(selectCols, ", ") +
 		" FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0" +
 		" AND timestamp >= ? AND timestamp <= ?"
@@ -853,13 +924,10 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 	row := db.QueryRow(query, args...)
 	var ts sql.NullFloat64
 	var blob []byte
-	var spot, zeroGamma sql.NullFloat64
+	levelValues := make([]sql.NullFloat64, len(levelCols))
 	dest := []interface{}{&ts, &blob}
-	if cols["spot"] {
-		dest = append(dest, &spot)
-	}
-	if cols["zero_gamma"] {
-		dest = append(dest, &zeroGamma)
+	for i := range levelValues {
+		dest = append(dest, &levelValues[i])
 	}
 	if err := row.Scan(dest...); err != nil {
 		if err == sql.ErrNoRows {
@@ -893,15 +961,9 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 	if ts.Valid {
 		snap.Timestamp = ts.Float64
 	}
-	if spot.Valid && !spotMissing(spot.Float64) {
-		// A stored pre-open 0 is not a price; leave Spot nil so the pane draws
-		// no level instead of one at 0 (D6).
-		v := spot.Float64
-		snap.Spot = &v
-	}
-	if zeroGamma.Valid {
-		if v := levelValue("zero_gamma", zeroGamma.Float64); !math.IsNaN(v) {
-			snap.ZeroGamma = &v
+	for i, name := range levelCols {
+		if levelValues[i].Valid {
+			snap.setLevel(name, levelValues[i].Float64)
 		}
 	}
 	return snap, nil
@@ -1173,23 +1235,14 @@ func (dl *DataLoader) attachChartLevels(snap *ProfileSnapshot, chartPath string)
 	if err != nil || !cols["timestamp"] {
 		return
 	}
-	selectCols := []string{}
-	if cols["spot"] {
-		selectCols = append(selectCols, "spot")
-	}
-	if cols["zero_gamma"] {
-		selectCols = append(selectCols, "zero_gamma")
-	}
+	selectCols := levelSelectColumns(cols)
 	if len(selectCols) == 0 {
 		return
 	}
-	var spot, zeroGamma sql.NullFloat64
-	dest := []interface{}{}
-	if cols["spot"] {
-		dest = append(dest, &spot)
-	}
-	if cols["zero_gamma"] {
-		dest = append(dest, &zeroGamma)
+	values := make([]sql.NullFloat64, len(selectCols))
+	dest := make([]interface{}, len(values))
+	for i := range values {
+		dest[i] = &values[i]
 	}
 	// The ladder timestamp can land between two one-second scalar rows, so
 	// take the last row at or before it. The ten second window keeps a ladder
@@ -1202,16 +1255,9 @@ func (dl *DataLoader) attachChartLevels(snap *ProfileSnapshot, chartPath string)
 	if err != nil {
 		return
 	}
-	if spot.Valid && !spotMissing(spot.Float64) {
-		// A stored pre-open 0 is not a price; leave Spot nil (D6).
-		v := spot.Float64
-		snap.Spot = &v
-	}
-	if zeroGamma.Valid {
-		// A stored 0 is the vendor placeholder; leave ZeroGamma nil so the
-		// profile pane draws no level instead of a crossing at 0.
-		if v := levelValue("zero_gamma", zeroGamma.Float64); !math.IsNaN(v) {
-			snap.ZeroGamma = &v
+	for i, name := range selectCols {
+		if values[i].Valid {
+			snap.setLevel(name, values[i].Float64)
 		}
 	}
 }

@@ -303,6 +303,11 @@ function levelPrice(data, field) {
         const direct = numberOr(data.zero_gamma, null);
         if (direct != null && direct !== 0) return direct;
     }
+    // A recovered snapshot carries the scalar level columns directly: its
+    // ladder payload has no major-level fields, so without this the marks of a
+    // recovered-only day disappear even though the chart row has them.
+    const direct = numberOr(data[field], null);
+    if (direct != null && direct !== 0) return direct;
     const profiles = data.profiles || {};
     const vol = field === 'major_pos_vol' || field === 'major_neg_vol' || field === 'major_pos_oi' || field === 'major_neg_oi' || field === 'zero_gamma';
     const prefer = vol

@@ -937,35 +937,26 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 			if budget > 0 && requests >= budget {
 				break
 			}
-			samples, err := m.client.FetchIntradayHistory(ctx, ticker, category.Package, category.Category, int64(span.start), int64(span.end))
-			report.Requests++
-			requests++
-			if err != nil {
-				return err
-			}
-			if len(samples) == 0 {
-				continue
-			}
-			for _, sample := range samples {
+			err := m.client.FetchIntradayHistoryStream(ctx, ticker, category.Package, category.Category, int64(span.start), int64(span.end), func(sample api.HistorySample) error {
 				if sample.Timestamp < open || sample.Timestamp > closeAt {
-					continue
+					return nil
 				}
 				rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
 				mergeScalars(scalars, scalarRanks, sample.Timestamp, category.Endpoint, rowScalars, settings.APISubscriptionTiers)
 				if !config.KeepProfileEndpoint(settings, category.Endpoint) {
-					continue
+					return nil
 				}
 				// Same ordering as the archive pass: drop covered and off-cadence
 				// samples before paying for the ladder payload.
 				if covered(live, sample.Timestamp, cadence) {
-					continue
+					return nil
 				}
 				if last, ok := lastFill[category.Endpoint]; ok && sample.Timestamp-last < cadence-0.05 {
-					continue
+					return nil
 				}
 				payload := database.BackfillLadderPayload(rowProfiles)
 				if payload == nil {
-					continue
+					return nil
 				}
 				lastFill[category.Endpoint] = sample.Timestamp
 				fills = append(fills, database.LadderFill{
@@ -973,6 +964,12 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 					Endpoint:  category.Endpoint,
 					Payload:   payload,
 				})
+				return nil
+			})
+			report.Requests++
+			requests++
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -998,6 +995,11 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 // errMajorsRateLimited tells fillToday to stop the current sweep without
 // marking the separate intraday-history route as unauthorized.
 var errMajorsRateLimited = errors.New("majors feed rate limited")
+
+// ErrMajorsNoKey reports that the majors store cannot fetch because no Ninja
+// key is configured. It is not a fill failure: the ticker-day must stay
+// unsettled so a later sweep, after the key is added, still fills it.
+var ErrMajorsNoKey = errors.New("majors fill needs a Ninja API key")
 
 // handleMajorsFillError applies a majors-feed failure without treating it as an
 // intraday-history authorization failure: a majors 429 backs off the sweep, and
@@ -1052,6 +1054,11 @@ func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time
 	}
 	res, err := fill(ctx, ticker, date)
 	if err != nil {
+		if errors.Is(err, ErrMajorsNoKey) {
+			// No key is configured. Leave the day unsettled and silent: the
+			// next sweep after the key is added must still request it.
+			return 0, nil
+		}
 		m.log("backfill", "major levels for %s on %s: %v", ticker, dateStr, err)
 		if store != nil && !m.majorsIsDryRun() {
 			// Not settled: a transient failure must be retried, unlike a

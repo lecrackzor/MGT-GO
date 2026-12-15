@@ -32,6 +32,68 @@ type majorsEntry struct {
 	negativeAt  time.Time
 	retryAt     time.Time
 	flight      chan struct{}
+	warming     bool // a background attach refresh is running
+}
+
+// cachedHistoricalMajors returns the samples already in the cache and whether
+// they may be served without a network call. A stale entry still returns its
+// samples so a chart keeps drawing the last values while the refresh runs.
+func (a *App) cachedHistoricalMajors(key string) ([]api.HistMajor, bool) {
+	a.majorsMu.Lock()
+	defer a.majorsMu.Unlock()
+	entry := a.majorsCache[key]
+	if entry == nil {
+		return nil, false
+	}
+	now := time.Now()
+	if entry.negative && now.Sub(entry.negativeAt) < majorsNegativeTTL {
+		return nil, true
+	}
+	if !entry.retryAt.IsZero() && now.Before(entry.retryAt) {
+		// A recent failure is backing off; do not start another request.
+		return append([]api.HistMajor(nil), entry.samples...), true
+	}
+	samples := append([]api.HistMajor(nil), entry.samples...)
+	if entry.fetched.IsZero() || now.Sub(entry.fetched) >= majorsCacheTTL {
+		return samples, false
+	}
+	return samples, true
+}
+
+// warmHistoricalMajors refreshes the majors cache in the background so a
+// chart HTTP request never waits on the Ninja feed. Only one refresh runs per
+// ticker; a later chart poll reads the stored rows.
+func (a *App) warmHistoricalMajors(key, ticker string, date time.Time) {
+	a.majorsMu.Lock()
+	if a.majorsCache == nil {
+		a.majorsCache = make(map[string]*majorsEntry)
+	}
+	entry := a.majorsCache[key]
+	if entry == nil {
+		entry = &majorsEntry{}
+		a.majorsCache[key] = entry
+	}
+	if entry.warming {
+		a.majorsMu.Unlock()
+		return
+	}
+	entry.warming = true
+	a.majorsMu.Unlock()
+
+	go func() {
+		defer func() {
+			a.majorsMu.Lock()
+			if e := a.majorsCache[key]; e != nil {
+				e.warming = false
+			}
+			a.majorsMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := a.syncMajorLevels(ctx, ticker, date); err != nil {
+			a.debugPrint(fmt.Sprintf("GetChartData: historical majors refresh for %s: %v", ticker, err), "app")
+		}
+	}()
 }
 
 // majorsCacheKey includes a short fingerprint of the API key so changing the

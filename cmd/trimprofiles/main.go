@@ -131,6 +131,8 @@ func main() {
 			} else {
 				fmt.Printf("   swapped %s over source\n", filepath.Base(src))
 			}
+		} else if *apply {
+			fmt.Printf("   not swapped: verification failed\n")
 		}
 	}
 
@@ -140,6 +142,9 @@ func main() {
 	if !*apply {
 		fmt.Printf("dry run: trimmed copies are in %q; nothing was replaced.\n", *outDir)
 		fmt.Println("review the report, then rerun with --apply to swap verified copies over the originals.")
+	}
+	if problems > 0 {
+		os.Exit(1)
 	}
 }
 

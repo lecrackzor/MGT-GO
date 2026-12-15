@@ -120,11 +120,11 @@ func (a *App) storeMajorLevels(ticker string, date time.Time, samples []api.Hist
 // chart's cache, so a live chart of the same ticker does not add a request.
 func (a *App) syncMajorLevels(ctx context.Context, ticker string, date time.Time) (backfill.MajorsResult, error) {
 	if a.apiClient == nil || a.settingsManager == nil {
-		return backfill.MajorsResult{}, nil
+		return backfill.MajorsResult{}, backfill.ErrMajorsNoKey
 	}
 	settings := a.settingsManager.GetSettings()
 	if settings == nil || strings.TrimSpace(settings.NinjaAPIKey) == "" {
-		return backfill.MajorsResult{}, nil
+		return backfill.MajorsResult{}, backfill.ErrMajorsNoKey
 	}
 	start, end := usSessionBounds(date)
 	samples, err := a.historicalMajors(ctx, settings.NinjaAPIKey, ticker, date, start, end)

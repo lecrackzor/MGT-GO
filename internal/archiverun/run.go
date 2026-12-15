@@ -159,8 +159,16 @@ func Run() {
 
 	// Close the reader pool before the writer so its final TRUNCATE checkpoint
 	// is not blocked by a read-only handle still holding a WAL read mark.
-	_ = loader.Close()
-	_ = writer.Close()
+	// A failed close is not cosmetic: rows can remain stranded in the WAL, so
+	// the scheduled task must see a non-zero exit instead of a silent success.
+	if err := loader.Close(); err != nil {
+		utils.Logf("[archive-run] ERROR: closing reader pool: %v", err)
+		os.Exit(1)
+	}
+	if err := writer.Close(); err != nil {
+		utils.Logf("[archive-run] ERROR: closing writer: %v", err)
+		os.Exit(1)
+	}
 }
 
 // archiveDeadline keeps the headless retry window aligned with the configured

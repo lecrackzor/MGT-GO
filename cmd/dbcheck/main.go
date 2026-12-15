@@ -195,7 +195,9 @@ func parseDayFolder(name string, loc *time.Location) (time.Time, bool) {
 }
 
 func openReadOnly(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", database.ImmutableDSN(path))
+	// NewDBConnection refuses a live WAL instead of reading it through
+	// immutable=1 and silently undercounting committed rows.
+	return database.NewDBConnection(path)
 }
 
 func tableExists(db *sql.DB, name string) (bool, error) {

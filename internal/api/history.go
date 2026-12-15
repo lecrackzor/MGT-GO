@@ -93,29 +93,49 @@ type HistorySample struct {
 	Payload   map[string]interface{}
 }
 
-// FetchIntradayHistory streams today's one-second snapshots for one category.
-// POST /hist/{ticker}/{package}/{category}, up to eight hours per request.
+// FetchIntradayHistory returns today's one-second snapshots for one category.
+// It is the slice form of FetchIntradayHistoryStream. A long span with full
+// ladders can be very large, so a caller that processes samples incrementally
+// should use the stream form instead of holding every decoded map.
 func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category string, start, end int64) ([]HistorySample, error) {
+	var samples []HistorySample
+	err := c.FetchIntradayHistoryStream(ctx, ticker, pkg, category, start, end, func(sample HistorySample) error {
+		samples = append(samples, sample)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return samples, nil
+}
+
+// FetchIntradayHistoryStream streams today's one-second snapshots for one
+// category and calls visit for each decoded sample as it arrives.
+// POST /hist/{ticker}/{package}/{category}, up to eight hours per request.
+func (c *Client) FetchIntradayHistoryStream(ctx context.Context, ticker, pkg, category string, start, end int64, visit func(HistorySample) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if visit == nil {
+		return fmt.Errorf("history %s/%s: nil visit", pkg, category)
+	}
 	apiKey := strings.TrimSpace(c.getAPIKey())
 	if apiKey == "" {
-		return nil, &SubscriptionError{Endpoint: pkg + "/" + category, Message: "API key is not configured"}
+		return &SubscriptionError{Endpoint: pkg + "/" + category, Message: "API key is not configured"}
 	}
 	if end <= start {
-		return nil, fmt.Errorf("history range is empty")
+		return fmt.Errorf("history range is empty")
 	}
 	url := fmt.Sprintf("%s/hist/%s/%s/%s", c.getBaseURL(), ticker, pkg, category)
 	body, err := json.Marshal(map[string]int64{"start": start, "end": end})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, historyRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("User-Agent", c.userAgent)
@@ -125,24 +145,19 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 	c.requestCount.Add(1)
 	resp, err := c.longClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("history request failed: %w", err)
+		return fmt.Errorf("history request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if err := historyStatusError(resp, pkg+"/"+category); err != nil {
-		return nil, err
+		return err
 	}
 
-	var samples []HistorySample
 	wd := newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel)
 	defer wd.stop()
-	err = parseHistoryStream(ctx, wd, func(sample HistorySample) error {
-		samples = append(samples, sample)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("history %s/%s: %w", pkg, category, err)
+	if err := parseHistoryStream(ctx, wd, visit); err != nil {
+		return fmt.Errorf("history %s/%s: %w", pkg, category, err)
 	}
-	return samples, nil
+	return nil
 }
 
 // ReadEODArchive downloads the latest archive for one ticker and hands every

@@ -284,6 +284,20 @@ rows were deleted or rewritten by hand).
   - Opus follow-up notes remain: the exit-status-2 root cause (crash output now
     captured), live Windows/fault-injection coverage, and moving the shared
     ledger to SQLite as the longer-term shape.
+  - Command Code broad R15: a ladder update stamped at the current head time is
+    stored (the due gate and the inner cadence check both treated the in-place
+    update as a duplicate); a missing Ninja key returns `ErrMajorsNoKey` and
+    leaves the ticker-day unsettled instead of recording "complete"; config
+    load and migration seed defaults before unmarshal, keep the renamed intraday
+    cap precedence, and a first run applies the Ninja environment key plus the
+    rate/sample defaults; `dbcheck` and the connection pool close no longer
+    ignore live-WAL data or checkpoint errors; recovered-only profile snapshots
+    attach the chart level columns; saved label-follows-crosshair prefs re-apply
+    on load; intraday history has a streaming form used by the fill path (no
+    whole-span decoded buffer); a chart request serves cached majors and warms
+    the cache in the background; `DataWriter` publishes `DataDirectory`
+    atomically to avoid lock re-entry in flush paths; `trimprofiles` exits 1
+    when problems remain and reports a rejected swap.
 
 ## Verification
 
@@ -305,6 +319,11 @@ rows were deleted or rewritten by hand).
   coverage, not missing archive rows.
 - Linux timers remain active: autostart on weekdays at 08:25 CST, headless
   archive at 16:15 CST (17:15 ET), both ET-native.
+- R15 gate (2026-12-15): the same list re-run after the same-timestamp ladder,
+  config-default, WAL-close, profile-level, history-stream and majors-async
+  fixes — pass; the archive pass found 59/59 already settled, `mgt-audit`
+  reported 59 tickers with zero warnings, the verifier reported 59/59 with zero
+  problems, and no nonempty WAL remained.
 
 ## Remaining audit notes
 

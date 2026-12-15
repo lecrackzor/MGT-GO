@@ -31,4 +31,11 @@ func TestMigrateOldSettingsKeepsAPIKey(t *testing.T) {
 	if !strings.Contains(string(raw), "api_key: migrated-secret-key") {
 		t.Fatalf("migrated config lost API key:\n%s", raw)
 	}
+	// Keys the old file never carried must migrate as their defaults, not as
+	// Go zero values that disable logging or 24-hour chart times.
+	for _, want := range []string{"enable_logging: true", "use_24_hour_time: true", "assumed_limit_per_min: 600", "max_sample_age_seconds: 120"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("migrated config is missing default %q:\n%s", want, raw)
+		}
+	}
 }

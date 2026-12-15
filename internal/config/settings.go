@@ -216,10 +216,11 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 		if migrated, err := MigrateOldSettings(oldSettingsPath, sm.configFile); err != nil {
 			return nil, fmt.Errorf("migration failed: %w", err)
 		} else if !migrated {
-			// No old file, return defaults
+			// No old file, return defaults. Apply the same environment keys the
+			// file path applies, or a first run ignores the Ninja key.
 			sm.settings = getDefaultSettings()
-			// Load API key from environment
 			sm.settings.APITKey = os.Getenv(APIKeyEnvVar)
+			sm.settings.NinjaAPIKey = strings.TrimSpace(os.Getenv(NinjaAPIKeyEnvVar))
 			return sm.settings, nil
 		}
 		// Migration succeeded, continue to load new file
@@ -231,8 +232,10 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	// Parse YAML
-	var settings Settings
+	// Parse YAML over the defaults. Unmarshaling into a zero struct would turn
+	// every key a file does not mention into a Go zero value, disabling
+	// defaults such as file logging or 24-hour chart times on an older config.
+	settings := *getDefaultSettings()
 	if err := yaml.Unmarshal(data, &settings); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
@@ -243,12 +246,13 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 		}
 		// This key was renamed from the misleading intraday_fill_max_requests_per_day,
 		// which was never a daily total, and a zero cap means unlimited, so an
-		// existing file needs a value here.
+		// existing file needs a value here. Prefer the new key whenever it is
+		// present; the old key only fills an otherwise-missing value.
+		if _, present := raw["intraday_fill_max_requests_per_category"]; !present {
+			settings.IntradayFillMaxRequestsPerCategory = getIntAny(raw, []string{"intraday_fill_max_requests_per_day"}, settings.IntradayFillMaxRequestsPerCategory)
+		}
 		if settings.IntradayFillMaxRequestsPerCategory <= 0 {
-			settings.IntradayFillMaxRequestsPerCategory = getIntAny(raw, []string{"intraday_fill_max_requests_per_day"}, 8)
-			if settings.IntradayFillMaxRequestsPerCategory <= 0 {
-				settings.IntradayFillMaxRequestsPerCategory = 8
-			}
+			settings.IntradayFillMaxRequestsPerCategory = 8
 		}
 	}
 
@@ -609,8 +613,9 @@ func (sm *SettingsManager) SaveWindowDimensions(width, height int) error {
 		return fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	// Parse existing settings.
-	var existingSettings Settings
+	// Parse existing settings over the defaults, so a file that predates a key
+	// keeps that key's default instead of writing a zero back to disk.
+	existingSettings := *getDefaultSettings()
 	if err := yaml.Unmarshal(existingData, &existingSettings); err != nil {
 		return fmt.Errorf("failed to parse config file: %w", err)
 	}
@@ -695,6 +700,8 @@ func getDefaultSettings() *Settings {
 		EODMaxLadderMB:                     200,
 		DataRetentionDays:                  0,
 		MinFreeGB:                          DefaultMinFreeGB, // free-space floor is opt-in; 0 disables it
+		AssumedLimitPerMin:                 DefaultAssumedLimitPerMin,
+		MaxSampleAgeSeconds:                DefaultMaxSampleAgeSeconds,
 		Classic: map[string]interface{}{
 			"colors": map[string]interface{}{
 				"zero_gamma":                     "fcb103",

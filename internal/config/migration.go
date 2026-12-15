@@ -30,46 +30,67 @@ func MigrateOldSettings(oldSettingsPath string, newConfigPath string) (bool, err
 	// Keep the key in the new settings file. Do not copy it into a side note.
 	apiKey, _ := oldSettings["api_key"].(string)
 
-	// Create new settings struct from old data
+	// Create new settings from the defaults, then overlay the old file. A key
+	// the old file never carried must keep its default instead of migrating as
+	// a Go zero (which disabled logging, 24-hour times and chart colors).
+	defaults := getDefaultSettings()
 	newSettings := &Settings{
 		APITKey:                            apiKey,
-		APISubscriptionTiers:               getStringSlice(oldSettings, "api_subscription_tiers", []string{"classic"}),
-		DataDirectory:                      getString(oldSettings, "data_directory", "Tickers"),
-		EnableDebug:                        getBool(oldSettings, "enable_debug", false),
-		HideConsole:                        getBool(oldSettings, "hide_console", true),
-		ShowDialogWarnings:                 getBool(oldSettings, "show_dialog_warnings", true),
-		CrosshairColor:                     getString(oldSettings, "crosshair_color", "808080"),
-		CrosshairTextSize:                  getInt(oldSettings, "crosshair_text_size", 12),
-		CrosshairTextPlacement:             getString(oldSettings, "crosshair_text_placement", "top_center"),
-		CrosshairBackgroundOpacity:         getInt(oldSettings, "crosshair_background_opacity", 180),
-		CrosshairAxisMarkersEnabled:        getBool(oldSettings, "crosshair_axis_markers_enabled", true),
-		CrosshairAxisMarkerSide:            getString(oldSettings, "crosshair_axis_marker_side", "right"),
-		AlertDisplayTimeoutMs:              getInt(oldSettings, "alert_display_timeout_ms", 60000),
-		PriceColor:                         getString(oldSettings, "price_color", "ffffff"),
-		LegendOpacity:                      getInt(oldSettings, "legend_opacity", 100),
-		LegendFontColor:                    getString(oldSettings, "legend_font_color", "ffffff"),
-		LegendFontSize:                     getInt(oldSettings, "legend_font_size", 12),
-		LegendBackgroundTransparent:        getBool(oldSettings, "legend_background_transparent", true),
-		LegendBackgroundColor:              getString(oldSettings, "legend_background_color", "000000"),
-		PriceAxisLocation:                  getString(oldSettings, "price_axis_location", "left"),
+		NinjaAPIKey:                        getString(oldSettings, "ninja_api_key", ""),
+		APISubscriptionTiers:               getStringSlice(oldSettings, "api_subscription_tiers", defaults.APISubscriptionTiers),
+		CollectAllEndpoints:                getBool(oldSettings, "collect_all_endpoints", defaults.CollectAllEndpoints),
+		DataDirectory:                      getString(oldSettings, "data_directory", defaults.DataDirectory),
+		EnableDebug:                        getBool(oldSettings, "enable_debug", defaults.EnableDebug),
+		EnableLogging:                      getBool(oldSettings, "enable_logging", defaults.EnableLogging),
+		HideConsole:                        getBool(oldSettings, "hide_console", defaults.HideConsole),
+		UseMarketTime:                      getBool(oldSettings, "use_market_time", defaults.UseMarketTime),
+		Use24HourTime:                      getBool(oldSettings, "use_24_hour_time", defaults.Use24HourTime),
+		CloseAfterMarketClose:              getBool(oldSettings, "close_after_market_close", defaults.CloseAfterMarketClose),
+		StartBeforeMarketOpen:              getBool(oldSettings, "start_before_market_open", defaults.StartBeforeMarketOpen),
+		HiddenPlots:                        getStringSlice(oldSettings, "hidden_plots", defaults.HiddenPlots),
+		ShowDialogWarnings:                 getBool(oldSettings, "show_dialog_warnings", defaults.ShowDialogWarnings),
+		CrosshairColor:                     getString(oldSettings, "crosshair_color", defaults.CrosshairColor),
+		CrosshairTextSize:                  getInt(oldSettings, "crosshair_text_size", defaults.CrosshairTextSize),
+		CrosshairTextPlacement:             getString(oldSettings, "crosshair_text_placement", defaults.CrosshairTextPlacement),
+		CrosshairBackgroundOpacity:         getInt(oldSettings, "crosshair_background_opacity", defaults.CrosshairBackgroundOpacity),
+		CrosshairAxisMarkersEnabled:        getBool(oldSettings, "crosshair_axis_markers_enabled", defaults.CrosshairAxisMarkersEnabled),
+		CrosshairAxisMarkerSide:            getString(oldSettings, "crosshair_axis_marker_side", defaults.CrosshairAxisMarkerSide),
+		AlertDisplayTimeoutMs:              getInt(oldSettings, "alert_display_timeout_ms", defaults.AlertDisplayTimeoutMs),
+		PriceColor:                         getString(oldSettings, "price_color", defaults.PriceColor),
+		LegendOpacity:                      getInt(oldSettings, "legend_opacity", defaults.LegendOpacity),
+		LegendFontColor:                    getString(oldSettings, "legend_font_color", defaults.LegendFontColor),
+		LegendFontSize:                     getInt(oldSettings, "legend_font_size", defaults.LegendFontSize),
+		LegendBackgroundTransparent:        getBool(oldSettings, "legend_background_transparent", defaults.LegendBackgroundTransparent),
+		LegendBackgroundColor:              getString(oldSettings, "legend_background_color", defaults.LegendBackgroundColor),
+		PriceAxisLocation:                  getString(oldSettings, "price_axis_location", defaults.PriceAxisLocation),
 		Alerts:                             getInterfaceSlice(oldSettings, "alerts"),
-		ProfileSettings:                    getMap(oldSettings, "profile_settings"),
-		ProfileSampleSeconds:               getInt(oldSettings, "profile_sample_seconds", 5),
-		EODBackfillEnabled:                 getBool(oldSettings, "eod_backfill_enabled", true),
-		EODBackfillTime:                    getString(oldSettings, "eod_backfill_time", "17:15"),
-		IntradayBackfillEnabled:            getBool(oldSettings, "intraday_backfill_enabled", true),
-		IntradayBackfillIntervalMinutes:    getInt(oldSettings, "intraday_backfill_interval_minutes", 30),
-		IntradayFillMaxRequestsPerCategory: getIntAny(oldSettings, []string{"intraday_fill_max_requests_per_category", "intraday_fill_max_requests_per_day"}, 8),
-		IntradayFillMinGapSeconds:          getInt(oldSettings, "intraday_fill_min_gap_seconds", 45),
-		ArchiveTaskEnabled:                 getBool(oldSettings, "archive_task_enabled", false),
-		ArchiveTaskTime:                    getString(oldSettings, "archive_task_time", "17:15"),
-		EODMaxLadderMB:                     getInt(oldSettings, "eod_max_ladder_mb", 200),
-		DataRetentionDays:                  getInt(oldSettings, "data_retention_days", 0),
-		Classic:                            getMap(oldSettings, "classic"),
-		State:                              getMap(oldSettings, "state"),
-		Orderflow:                          getMap(oldSettings, "orderflow"),
+		ProfileSettings:                    getMapOr(oldSettings, "profile_settings", defaults.ProfileSettings),
+		ProfileSampleSeconds:               getInt(oldSettings, "profile_sample_seconds", defaults.ProfileSampleSeconds),
+		EODBackfillEnabled:                 getBool(oldSettings, "eod_backfill_enabled", defaults.EODBackfillEnabled),
+		EODBackfillTime:                    getString(oldSettings, "eod_backfill_time", defaults.EODBackfillTime),
+		IntradayBackfillEnabled:            getBool(oldSettings, "intraday_backfill_enabled", defaults.IntradayBackfillEnabled),
+		IntradayBackfillIntervalMinutes:    getInt(oldSettings, "intraday_backfill_interval_minutes", defaults.IntradayBackfillIntervalMinutes),
+		IntradayFillMaxRequestsPerCategory: getIntAny(oldSettings, []string{"intraday_fill_max_requests_per_category", "intraday_fill_max_requests_per_day"}, defaults.IntradayFillMaxRequestsPerCategory),
+		IntradayFillMinGapSeconds:          getInt(oldSettings, "intraday_fill_min_gap_seconds", defaults.IntradayFillMinGapSeconds),
+		ArchiveTaskEnabled:                 getBool(oldSettings, "archive_task_enabled", defaults.ArchiveTaskEnabled),
+		ArchiveTaskTime:                    getString(oldSettings, "archive_task_time", defaults.ArchiveTaskTime),
+		EODMaxLadderMB:                     getInt(oldSettings, "eod_max_ladder_mb", defaults.EODMaxLadderMB),
+		DataRetentionDays:                  getInt(oldSettings, "data_retention_days", defaults.DataRetentionDays),
+		MinFreeGB:                          getInt(oldSettings, "min_free_gb", defaults.MinFreeGB),
+		AssumedLimitPerMin:                 getInt(oldSettings, "assumed_limit_per_min", defaults.AssumedLimitPerMin),
+		MaxSampleAgeSeconds:                getInt(oldSettings, "max_sample_age_seconds", defaults.MaxSampleAgeSeconds),
+		Classic:                            getMapOr(oldSettings, "classic", defaults.Classic),
+		State:                              getMapOr(oldSettings, "state", defaults.State),
+		Orderflow:                          getMapOr(oldSettings, "orderflow", defaults.Orderflow),
 		Charts:                             getInterfaceSlice(oldSettings, "charts"),
 		Tickers:                            getInterfaceSlice(oldSettings, "tickers"),
+		TickerOrder:                        getStringSlice(oldSettings, "ticker_order", defaults.TickerOrder),
+		ChartColors:                        getStringMap(oldSettings, "chart_colors", defaults.ChartColors),
+		ChartColorsOff:                     getStringSlice(oldSettings, "chart_colors_off", defaults.ChartColorsOff),
+		ChartZoomFilterPercent:             getFloat64(oldSettings, "chart_zoom_filter_percent", defaults.ChartZoomFilterPercent),
+		AutoFollowBufferPx:                 getFloat64(oldSettings, "auto_follow_buffer_px", defaults.AutoFollowBufferPx),
+		WindowWidth:                        getInt(oldSettings, "window_width", defaults.WindowWidth),
+		WindowHeight:                       getInt(oldSettings, "window_height", defaults.WindowHeight),
 	}
 
 	// Migrate ticker_configs if present
@@ -195,6 +216,36 @@ func getMap(m map[string]interface{}, key string) map[string]interface{} {
 		}
 	}
 	return make(map[string]interface{})
+}
+
+// getMapOr keeps the caller's default map when the key is absent, so a
+// defaults-seeded migration does not replace a populated default with {}.
+func getMapOr(m map[string]interface{}, key string, fallback map[string]interface{}) map[string]interface{} {
+	if val, ok := m[key]; ok {
+		if mm, ok := val.(map[string]interface{}); ok {
+			return mm
+		}
+	}
+	return fallback
+}
+
+// getStringMap reads a string-valued map from old JSON settings.
+func getStringMap(m map[string]interface{}, key string, fallback map[string]string) map[string]string {
+	val, ok := m[key]
+	if !ok {
+		return fallback
+	}
+	raw, ok := val.(map[string]interface{})
+	if !ok {
+		return fallback
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
 }
 
 func getIntPtr(m map[string]interface{}, key string) *int {

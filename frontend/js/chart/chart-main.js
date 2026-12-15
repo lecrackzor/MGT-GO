@@ -333,6 +333,17 @@ function captureWindow() {
             
             chart.priceScale('right').applyOptions({ visible: true, ticksVisible: false, autoScale: false });
             chart.priceScale('left').applyOptions({ visible: false, autoScale: false });
+
+            // priceScaleLabelsSource is fixed at chart creation, so a preference
+            // loaded (or changed in another tab) afterward must be re-applied
+            // or the saved choice is ignored until the context menu is toggled.
+            function applyPriceScaleLabelsSource() {
+                try {
+                    chart.applyOptions({
+                        priceScaleLabelsSource: currentChartPrefs.priceLabelsFollowCrosshair ? 'crosshair' : 'lastVisible'
+                    });
+                } catch (e) {}
+            }
             (function ensureSegmentPrimitiveOnPane() {
                 if (segmentPrimitive) return;
                 try {
@@ -1197,6 +1208,7 @@ function captureWindow() {
                 currentChartDateStr = dateStr;
                 currentChartPrefs = loadChartPrefs(ticker, dateStr);
                 syncInfoBoxCollapsed();
+                applyPriceScaleLabelsSource();
                 if (live && typeof live.applyChartProfilePrefs === 'function') live.applyChartProfilePrefs();
                 if (!chartLiveResolved) {
                     chartIsLive = await resolveChartIsLive(dateStr);
@@ -2325,6 +2337,7 @@ function captureWindow() {
                     currentChartPrefs = loadChartPrefs(ticker, currentChartDateStr || dateFromURL || '');
                     infoBoxStateKey = '';
                     syncInfoBoxCollapsed();
+                    applyPriceScaleLabelsSource();
                     if (live && typeof live.applyChartProfilePrefs === 'function') live.applyChartProfilePrefs();
                 }
                 if (event.key === prefsKey) paintLevelHistory();

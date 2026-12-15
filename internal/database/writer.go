@@ -22,6 +22,7 @@ import (
 type DataWriter struct {
 	pool             *ConnectionPool
 	mu               sync.RWMutex
+	dataDir          atomic.Value               // string; read without dw.mu from flush paths
 	pendingWrites    map[string][]*PendingWrite // ticker -> []PendingWrite
 	firstPendingTime map[string]time.Time       // When first pending write was added (for flush timing)
 	lastFlushTime    map[string]time.Time       // When last flush occurred
@@ -264,6 +265,18 @@ func (dw *DataWriter) SetSettings(settings *config.Settings) {
 	dw.mu.Lock()
 	dw.settings = settings
 	dw.mu.Unlock()
+	dw.publishDataDir(settings)
+}
+
+// publishDataDir mirrors the one settings field the flush path reads without
+// dw.mu. getDBPath runs from flush code that must not take dw.mu (Close and
+// the flush worker already do), so the value is published atomically instead.
+func (dw *DataWriter) publishDataDir(settings *config.Settings) {
+	dir := ""
+	if settings != nil {
+		dir = settings.DataDirectory
+	}
+	dw.dataDir.Store(dir)
 }
 
 func (dw *DataWriter) currentSettings() *config.Settings {
@@ -319,6 +332,7 @@ func NewDataWriter(settings *config.Settings, debugPrint func(string, string)) *
 		profileHeads:     make(map[string]profileHead),
 		stopChan:         make(chan struct{}),
 	}
+	dw.publishDataDir(settings)
 
 	// Start background flusher
 	dw.startBackgroundFlusher()
@@ -932,7 +946,12 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			list := samples[endpoint]
 			key := profileHeadKey(path, endpoint)
 			head, ok := dw.cachedProfileHead(key)
-			if !ok || head.at <= 0 || list[len(list)-1].ts-head.at >= sampleSeconds-profileSampleSlack {
+			newest := list[len(list)-1].ts
+			// A sample at the head timestamp is an in-place ladder update and
+			// must pass this gate: the inner cadence check would skip its zero
+			// difference and drop the update.
+			sameTS := ok && head.at > 0 && newest == head.at
+			if !ok || head.at <= 0 || sameTS || newest-head.at >= sampleSeconds-profileSampleSlack {
 				due = true
 				break
 			}
@@ -1054,7 +1073,8 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 				// instant unreadable.
 				continue
 			}
-			if head.at > 0 && sample.ts == head.at {
+			sameTS := head.at > 0 && sample.ts == head.at
+			if sameTS {
 				// Updating the head timestamp in place must emit a full ladder,
 				// not a delta overwriting the existing keyframe row.
 				head.body = nil
@@ -1062,9 +1082,12 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			}
 
 			// The last sample of a forced flush is always stored so a day never
-			// ends on a skipped cadence tick.
+			// ends on a skipped cadence tick. An in-place update of the head is
+			// also stored immediately: the cadence check below sees a zero
+			// difference and would otherwise drop the updated ladder while
+			// leaving the cached head already mutated.
 			if !force || i != len(list)-1 {
-				if head.at > 0 && sample.ts-head.at < sampleSeconds-profileSampleSlack {
+				if !sameTS && head.at > 0 && sample.ts-head.at < sampleSeconds-profileSampleSlack {
 					continue
 				}
 			}
@@ -1476,10 +1499,7 @@ func (dw *DataWriter) forgetSchema(path string) {
 }
 
 func (dw *DataWriter) getDBPath(ticker string, date time.Time) string {
-	dataDir := ""
-	if dw.settings != nil {
-		dataDir = dw.settings.DataDirectory
-	}
+	dataDir, _ := dw.dataDir.Load().(string)
 	return EnsureDBDir(dataDir, ticker, date, dw.debugPrint, "writer")
 }
 

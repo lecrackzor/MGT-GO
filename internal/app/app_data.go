@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -174,19 +173,29 @@ func (a *App) attachHistoricalMajors(ticker string, date time.Time, result map[s
 	if !ok || len(times) == 0 {
 		return
 	}
-	start, end := usSessionBounds(date)
-	samples, err := a.historicalMajors(context.Background(), settings.NinjaAPIKey, ticker, date, start, end)
-	if err != nil {
-		a.debugPrint(fmt.Sprintf("GetChartData: historical majors for %s: %v", ticker, err), "app")
-		return
+	// Never hold the chart request on a Ninja round trip. Attach what the cache
+	// already has and refresh it in the background; the next poll (or the
+	// stored rows) carries the new levels.
+	key := majorsCacheKey(settings.NinjaAPIKey, ticker, date)
+	samples, fresh := a.cachedHistoricalMajors(key)
+	if len(samples) > 0 {
+		a.applyHistoricalMajors(ticker, date, result, times, samples)
 	}
+	if !fresh {
+		a.warmHistoricalMajors(key, ticker, date)
+	}
+}
+
+// applyHistoricalMajors merges cached samples into one chart response and
+// keeps them in the day's file.
+func (a *App) applyHistoricalMajors(ticker string, date time.Time, result map[string]interface{}, times database.ChartSeries, samples []api.HistMajor) {
 	if len(samples) == 0 {
 		return
 	}
 	call, put := alignHistoricalMajors(times, samples)
 	result["major_call_gamma"] = mergeMajorLevels(seriesOf(result["major_call_gamma"], len(times)), call)
 	result["major_put_gamma"] = mergeMajorLevels(seriesOf(result["major_put_gamma"], len(times)), put)
-	// Store what the feed just gave us. A chart is the only way some days are
+	// Store what the feed gave us. A chart is the only way some days are
 	// ever drawn, and the feed forgets a session, so this is the one chance to
 	// keep the levels for that day.
 	if stored, err := a.storeMajorLevels(ticker, date, samples); err != nil {

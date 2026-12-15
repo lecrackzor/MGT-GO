@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -508,7 +509,7 @@ func (p *ConnectionPool) Close() error {
 }
 
 // closeConnections does the one-time shutdown behind Close.
-func (p *ConnectionPool) closeConnections() error {
+func (p *ConnectionPool) closeConnections() (errs error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
@@ -532,22 +533,28 @@ func (p *ConnectionPool) closeConnections() error {
 				// last checkpoint, so the next session starts with a good plan.
 				_, _ = conn.ExecContext(ctx, "PRAGMA optimize")
 				if err := CheckpointWALContext(ctx, conn); err != nil {
-					// Shutdown continues, but the failure is visible and the WAL
-					// remains for the next process/checkpoint.
-					log.Printf("[database] shutdown WAL checkpoint failed: %v", err)
+					// The caller must see the failure: rows can still be stranded
+					// in the WAL and invisible to immutable audit tools.
+					errs = errors.Join(errs, fmt.Errorf("shutdown WAL checkpoint %s: %w", pc.filepath, err))
 				}
-				conn.Close()
+				if err := conn.Close(); err != nil {
+					errs = errors.Join(errs, fmt.Errorf("close shutdown connection %s: %w", pc.filepath, err))
+				}
+			} else {
+				errs = errors.Join(errs, fmt.Errorf("open shutdown connection %s: %w", pc.filepath, err))
 			}
 			cancel()
 		}
 		// Close the database connection
-		pc.db.Close()
+		if err := pc.db.Close(); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("close %s: %w", pc.filepath, err))
+		}
 	}
 
 	// Clear connections map
 	p.connections = make(map[string]*pooledConnection)
 
-	return nil
+	return errs
 }
 
 // Discard closes and forgets the connection for a file so the next checkout opens a new one.
