@@ -476,6 +476,13 @@ rows were deleted or rewritten by hand).
     same-timestamp majors-cache refresh and flight results, full task/unit
     definition refresh, platform command timeouts, trim/migration online
     guards, and log-file O_NOFOLLOW.
+  - Command Code platform/UI R30: the main window ignores partial ticker-order
+    broadcasts so its settings cache is not replaced by a two-field object;
+    level-history endpoints with present-but-empty columns clear their last
+    value/time and plotted series. Deferred: zip/gzip/JSON and spool budgets,
+    platform command timeouts, task/unit definition refresh, binding/chart poll
+    timeouts, profile time labels, standalone full reload, and periodic
+    market-hours refresh.
 
 ## Verification
 
@@ -567,6 +574,9 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
+- R30 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass (frontend-only change; archive data
+  untouched).
 
 ## Remaining audit notes
 

@@ -1539,6 +1539,20 @@ function captureWindow() {
                 
                 let datasetsAdded = 0;
                 const batchPromises = [];
+                // Clear the last value/time and plotted series for a level-history
+                // endpoint that has no valid points in this update; otherwise the
+                // crosshair keeps showing the stale level.
+                const clearStaleLevelEndpoint = function (endpoint) {
+                    if (!LEVEL_HISTORY_ENDPOINTS[endpoint]) return;
+                    delete lastValueByEndpoint[endpoint];
+                    const entry = lwSeriesList.find((e) => e.endpoint === endpoint);
+                    if (entry) entry.lastTime = null;
+                    if (canUpdateInPlace) {
+                        const stale = lwSeriesByEndpoint[endpoint];
+                        if (stale) { try { stale.setData([]); } catch (e) {} }
+                    }
+                    if (segmentPrimitive) segmentPrimitive.clearScatter(endpoint);
+                };
                 for (const endpoint of endpoints) {
                     if (myUpdateId !== chartUpdateId) return;
                     if (optimizedData[endpoint] && Array.isArray(optimizedData[endpoint]) && optimizedData[endpoint].length > 0) {
@@ -1582,6 +1596,7 @@ function captureWindow() {
                         
                         if (dataPoints.length === 0) {
                             await logToBackend('warn', `[Chart] No valid data points for ${endpoint} after filtering`);
+                            clearStaleLevelEndpoint(endpoint);
                             continue;
                         }
                         
@@ -1599,7 +1614,7 @@ function captureWindow() {
                             const lwData = dataPoints
                                 .filter((p) => p != null && (typeof p.x !== 'number' || !isNaN(p.x)) && typeof p.y === 'number' && !isNaN(p.y) && isFinite(p.y))
                                 .map((p) => ({ time: dateToLWTime(p.x), value: Number(p.y) }));
-                            if (lwData.length === 0) continue;
+                            if (lwData.length === 0) { clearStaleLevelEndpoint(endpoint); continue; }
                             let series = canUpdateInPlace ? lwSeriesByEndpoint[endpoint] : null;
                             if (!series) {
                                 await logToBackend('info', `[Chart] Adding series ${endpoint} with ${lwData.length} data points`);
@@ -1671,9 +1686,9 @@ function captureWindow() {
                             datasetsAdded++;
                         } else {
                             const segmentArrays = splitSegmentsToLwArrays(dataPoints, dateToLWTime);
-                            if (segmentArrays.length === 0) continue;
+                            if (segmentArrays.length === 0) { clearStaleLevelEndpoint(endpoint); continue; }
                             const segmentPairs = segmentArrays.flatMap(function (seg) { return seg; });
-                            if (segmentPairs.length < 2) continue;
+                            if (segmentPairs.length < 2) { clearStaleLevelEndpoint(endpoint); continue; }
                             let series = canUpdateInPlace ? lwSeriesByEndpoint[endpoint] : null;
                             if (!series) {
                                 await logToBackend('info', `[Chart] Adding ${endpoint} horizontal-segments series (${segmentArrays.length} segments)`);

@@ -595,6 +595,9 @@ window.addEventListener('DOMContentLoaded', async () => {
         const settingsChannel = new BroadcastChannel('market-terminal-settings');
         settingsChannel.onmessage = (event) => {
             if (!event.data || event.data.type !== 'settings-updated') return;
+            // A partial (ticker-order only) message lacks the full settings;
+            // saving it would replace the cache with a tiny object.
+            if (event.data.settings && event.data.settings.partial === true) return;
             if (event.data.settings) saveSettingsToCache(event.data.settings);
             // Settings changed in another window (the settings window). Refresh
             // the ticker table so enablement/order changes show up right away.
