@@ -345,4 +345,6 @@ lives in `docs/AUDIT_LOOP_STATE.json`; worker prompts carry round markers
 2026-12-21. When the OpenCode quota was exhausted on 2026-12-15 the three
 roles were replaced with Command Code DeepSeek 4.1 Flash workers
 (`standalone-37` recovery, `standalone-38` platform/UI, `standalone-36` broad);
-the old OpenCode sessions remain idle for history. Changes remain uncommitted.
+the old OpenCode sessions remain idle for history. The audit changes are
+committed locally (`74e3385`); only the loop state file and the machine-local
+launcher remain untracked.
