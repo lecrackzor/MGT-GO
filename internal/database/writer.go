@@ -820,6 +820,7 @@ func (dw *DataWriter) writeChartRows(ticker string, date time.Time, writes []*Pe
 		dw.pool.Discard(dbPath)
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
+	defer dw.pool.Release(dbPath)
 
 	// Ensure schema exists
 	scalarFields := make([]string, 0)
@@ -1007,6 +1008,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 		dw.forgetProfileHeads(path)
 		return fmt.Errorf("failed to open profile database: %w", err)
 	}
+	defer dw.pool.Release(path)
 	if err := ensureProfileTable(db); err != nil {
 		dw.pool.Discard(path)
 		dw.forgetProfileHeads(path)

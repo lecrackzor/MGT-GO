@@ -30,11 +30,11 @@ func TestMigrateLegacyChartRejectsMixedFlatBlob(t *testing.T) {
 	db.Close()
 
 	rep, err := MigrateLegacyChart(path)
-	if err == nil {
-		t.Fatalf("MigrateLegacyChart accepted a mixed flat blob: %+v", rep)
+	if err != nil {
+		t.Fatalf("MigrateLegacyChart returned error for skipped mixed blob: %v", err)
 	}
-	if !strings.Contains(err.Error(), "flat legacy") {
-		t.Fatalf("error = %v, want flat legacy refusal", err)
+	if !strings.Contains(rep.Skipped, "flat legacy") {
+		t.Fatalf("Skipped = %q, want flat legacy refusal", rep.Skipped)
 	}
 	if _, err := os.Stat(ProfileDBPath(path)); !os.IsNotExist(err) {
 		t.Fatalf("migration installed a profile file despite refusing: %v", err)

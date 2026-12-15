@@ -116,23 +116,43 @@ func main() {
 // holds copies from an earlier run; walking it would re-compress those copies
 // into out/out and count them twice.
 func insideOutDir(outDir, path string) bool {
-	outAbs, _ := filepath.Abs(outDir)
-	if outAbs != "" {
-		if resolved, err := filepath.EvalSymlinks(outAbs); err == nil {
-			outAbs = resolved
-		}
-	}
-	if outAbs == "" {
+	outAbs, err := filepath.Abs(outDir)
+	if err != nil || outAbs == "" {
 		return false
 	}
+	outAbs = resolveLongestExisting(outAbs)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return false
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
-	}
+	abs = resolveLongestExisting(abs)
 	return abs == outAbs || strings.HasPrefix(abs, outAbs+string(os.PathSeparator))
+}
+
+// resolveLongestExisting resolves symlinks in the longest existing ancestor
+// and re-appends the not-yet-created tail, so a destination that does not
+// exist yet still compares against the resolved output root.
+func resolveLongestExisting(path string) string {
+	current := path
+	var tail string
+	for {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			if tail == "" {
+				return resolved
+			}
+			return filepath.Join(resolved, tail)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return path
+		}
+		if tail == "" {
+			tail = filepath.Base(current)
+		} else {
+			tail = filepath.Join(filepath.Base(current), tail)
+		}
+		current = parent
+	}
 }
 
 // collectProfileFiles walks each root directory for *.profiles.db files. A

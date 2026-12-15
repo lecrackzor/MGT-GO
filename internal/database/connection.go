@@ -161,7 +161,8 @@ type pooledConnection struct {
 	// handle across an idle timeout. cleanupIdleConnections skips a pinned
 	// entry: the holder never re-enters GetConnection, so lastUsed cannot be
 	// refreshed and the reaper would otherwise close a handle still being used.
-	pins int
+	pins  int
+	loans int
 	// discardPending records that an error path asked to discard this handle
 	// while it was pinned. Closing it immediately would make the holder's next
 	// chunk fail through no fault of its own, so the close happens on the last
@@ -193,6 +194,41 @@ func NewConnectionPool(maxSize int, idleTimeout, cleanupInterval time.Duration) 
 // The pool lock is not held across Ping or open. One slow file must not
 // block every other file. The lock is taken again only to publish the handle.
 func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB, error) {
+	db, err := p.getConnection(filepath, readOnly)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	pc, ok := p.connections[filepath]
+	if !ok || pc.db != db {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("connection for %s vanished before lease", filepath)
+	}
+	pc.loans++
+	p.mu.Unlock()
+	return db, nil
+}
+
+// Release ends one borrow started by GetConnection. A discarded handle is
+// closed only when no borrower or session pin still uses it.
+func (p *ConnectionPool) Release(filepath string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pc, ok := p.connections[filepath]
+	if !ok {
+		return
+	}
+	if pc.loans > 0 {
+		pc.loans--
+	}
+	pc.lastUsed = time.Now()
+	if pc.loans == 0 && pc.pins == 0 && pc.discardPending {
+		pc.db.Close()
+		delete(p.connections, filepath)
+	}
+}
+
+func (p *ConnectionPool) getConnection(filepath string, readOnly bool) (*sql.DB, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -201,7 +237,7 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 	if pc, exists := p.connections[filepath]; exists {
 		if pc.discardPending {
 			// Never hand out a handle whose transaction may be open/broken.
-			if pc.pins > 0 {
+			if pc.pins > 0 || pc.loans > 0 {
 				p.mu.Unlock()
 				return nil, fmt.Errorf("connection for %s is being discarded", filepath)
 			}
@@ -453,7 +489,7 @@ func (p *ConnectionPool) cleanupIdleConnections() {
 
 	now := time.Now()
 	for filepath, pc := range p.connections {
-		if pc.pins > 0 {
+		if pc.pins > 0 || pc.loans > 0 {
 			continue
 		}
 		if now.Sub(pc.lastUsed) > p.idleTimeout {
@@ -488,7 +524,7 @@ func (p *ConnectionPool) Unpin(path string) {
 	if pc, ok := p.connections[path]; ok && pc.pins > 0 {
 		pc.pins--
 		pc.lastUsed = time.Now()
-		if pc.pins == 0 && pc.discardPending {
+		if pc.pins == 0 && pc.loans == 0 && pc.discardPending {
 			// A failed COMMIT may have left a transaction open on this handle;
 			// close it now that no holder is using it.
 			pc.db.Close()
@@ -613,10 +649,9 @@ func (p *ConnectionPool) Discard(filepath string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if pc, ok := p.connections[filepath]; ok {
-		if pc.pins > 0 {
-			// A live FillLadderSession still owns this handle. Closing it from
-			// an error path would make its next chunk fail through no fault of
-			// its own; remember the request and close on the last Unpin.
+		if pc.pins > 0 || pc.loans > 0 {
+			// A live session pinned the handle, or another caller is mid-query.
+			// Close it on the last Release/Unpin instead of invalidating it now.
 			pc.discardPending = true
 			return
 		}

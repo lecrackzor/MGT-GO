@@ -281,23 +281,60 @@ func openAndInspect(chartPath string) (*MigrateReport, *sql.DB, error) {
 		return rep, db, nil
 	}
 
-	// Detect the flat (pre-namespaced) format before touching anything.
-	var firstBlob []byte
-	if err := db.QueryRow(`SELECT profiles_blob FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0 ORDER BY timestamp LIMIT 1`).Scan(&firstBlob); err != nil {
-		db.Close()
-		return rep, nil, fmt.Errorf("sample blob: %w", err)
-	}
-	firstEndpoints, err := legacyBlobEndpoints(firstBlob)
+	// Validate every blob before reporting migratable; a later flat or corrupt
+	// row must be rejected in the dry run too, not only under --apply.
+	allRows, err := db.Query(`SELECT timestamp, profiles_blob FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0 ORDER BY timestamp`)
 	if err != nil {
+		db.Close()
+		return rep, nil, fmt.Errorf("scan blobs: %w", err)
+	}
+	for allRows.Next() {
+		var ts float64
+		var blob []byte
+		if err := allRows.Scan(&ts, &blob); err != nil {
+			allRows.Close()
+			db.Close()
+			return rep, nil, fmt.Errorf("sample blob: %w", err)
+		}
+		flat, err := validateLegacyBlob(ts, blob)
+		if err != nil {
+			allRows.Close()
+			db.Close()
+			return rep, nil, err
+		}
+		if flat {
+			allRows.Close()
+			rep.Skipped = "flat legacy format (no per-endpoint names)"
+			return rep, db, nil
+		}
+	}
+	if err := allRows.Err(); err != nil {
+		allRows.Close()
 		db.Close()
 		return rep, nil, err
 	}
-	if profilesAreLegacy(firstEndpoints) {
-		rep.Skipped = "flat legacy format (no per-endpoint names)"
-		return rep, db, nil
-	}
+	allRows.Close()
 
 	return rep, db, nil
+}
+
+func validateLegacyBlob(ts float64, blob []byte) (bool, error) {
+	endpoints, err := legacyBlobEndpoints(blob)
+	if err != nil {
+		return false, err
+	}
+	if profilesAreLegacy(endpoints) {
+		return true, nil
+	}
+	for name, raw := range endpoints {
+		if !endpointNameOK(name) {
+			return false, fmt.Errorf("profiles_blob at %v has invalid endpoint %q; refusing to drop the column", ts, name)
+		}
+		if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
+			return false, fmt.Errorf("profiles_blob at %v endpoint %q is not a ladder object; refusing to drop the column", ts, name)
+		}
+	}
+	return false, nil
 }
 
 // migrateBlobsToProfileFile streams every blob row into the endpoint_profile
@@ -342,20 +379,18 @@ func migrateBlobsToProfileFile(db *sql.DB, profilePath string) error {
 		if err := rows.Scan(&ts, &blob); err != nil {
 			return err
 		}
+		flat, err := validateLegacyBlob(ts, blob)
+		if err != nil {
+			return err
+		}
+		if flat {
+			return fmt.Errorf("profiles_blob at %v is flat legacy format; refusing to drop the column", ts)
+		}
 		endpoints, err := legacyBlobEndpoints(blob)
 		if err != nil {
 			return err
 		}
-		if profilesAreLegacy(endpoints) {
-			return fmt.Errorf("profiles_blob at %v is flat legacy format; refusing to drop the column", ts)
-		}
 		for name, raw := range endpoints {
-			if !endpointNameOK(name) {
-				return fmt.Errorf("profiles_blob at %v has invalid endpoint %q; refusing to drop the column", ts, name)
-			}
-			if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-				return fmt.Errorf("profiles_blob at %v endpoint %q is not a ladder object; refusing to drop the column", ts, name)
-			}
 			// Compress the endpoint value verbatim; json.Marshal would compact
 			// whitespace and make verifyProfileFile reject a valid legacy blob.
 			payload, err := gzipRaw(raw)

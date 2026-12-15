@@ -983,9 +983,12 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	profilePath := database.ProfileDBPath(chartPath)
 	budget := settings.IntradayFillMaxRequestsPerCategory
 	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
+	coverageFailed := false
 	if err != nil {
 		// A corrupt/unreadable profile DB must not block chart-scalar
-		// recovery; treat coverage as empty (ladder writes are idempotent).
+		// recovery, but assuming no coverage would rewrite ladders already in
+		// the live table and can exhaust the day's cap; disable ladder writes.
+		coverageFailed = true
 		m.log("backfill", "live profile coverage for %s on %s: %v", ticker, date.Format("2006-01-02"), err)
 		liveByEndpoint = map[string][]float64{}
 	}
@@ -1001,7 +1004,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	ladderCap := false
 	// A corrupt/unreadable sibling profile DB disables ladder writes only;
 	// the stream still accumulates chart scalars and writes them below.
-	ladderDisabled := false
+	ladderDisabled := coverageFailed
 	// Read the day's existing fill bytes lazily on the first ladder chunk and
 	// accumulate bytes written. Reading up front abandoned a readable chart
 	// gap when the profile DB was unreadable and no profile endpoint was kept.
@@ -1719,8 +1722,11 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	cadence := database.ProfileSampleSeconds(settings)
 	profilePath := database.ProfileDBPath(database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill"))
 	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
+	coverageFailed := false
 	if err != nil {
-		// A corrupt profile DB must not abandon a recoverable archive day.
+		// A corrupt profile DB must not abandon a recoverable archive day, but
+		// treating coverage as empty could rewrite live ladders; disable them.
+		coverageFailed = true
 		m.log("backfill", "live profile coverage for %s on %s: %v", ticker, date.Format("2006-01-02"), err)
 		liveByEndpoint = map[string][]float64{}
 	}
@@ -1740,7 +1746,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	capHit := false
 	// A corrupt/unreadable profile DB disables ladder writes only, so the
 	// archive still recovers its chart scalars.
-	ladderDisabled := false
+	ladderDisabled := coverageFailed
 	// The cap counts every ladder already on disk for this ticker-day, not just
 	// this ledger's share: an intraday fill followed by an archive retry must
 	// not get a second full EODMaxLadderMB.

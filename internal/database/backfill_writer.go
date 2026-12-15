@@ -117,6 +117,7 @@ func (dw *DataWriter) WriteBackfillScalarsResult(ticker string, date time.Time, 
 		dw.pool.Discard(path)
 		return BackfillWriteResult{}, fmt.Errorf("failed to open database: %w", err)
 	}
+	defer dw.pool.Release(path)
 	// A chunked recovery write can outlive the pool's three-minute idle
 	// timeout; pin the exact handle for the whole write.
 	if err := dw.pinForWrite(path, db); err != nil {

@@ -857,6 +857,10 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 			rep.Error = err.Error()
 			return rep
 		}
+	} else if err := db.QueryRow("SELECT count(*) FROM ticker_data").Scan(&rep.AllValuesNull); err != nil {
+		// A table with only timestamp/src columns has every row all-null.
+		rep.Error = err.Error()
+		return rep
 	}
 
 	if err := db.QueryRow(

@@ -407,14 +407,22 @@ var renameFile = os.Rename
 // pattern matches exactly the files save creates (base + ".*.tmp"), so it never
 // touches the ledger or an unrelated sibling.
 func removeOrphanTemps(path string) {
-	matches, err := filepath.Glob(path + ".*.tmp")
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	// Do not remove a temp file another process is writing right now. A live
-	// save holds it for milliseconds; an orphan is hours old.
+	prefix := filepath.Base(path) + "."
 	cutoff := time.Now().Add(-time.Hour)
-	for _, match := range matches {
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		match := filepath.Join(dir, name)
 		if info, err := os.Stat(match); err == nil && info.ModTime().Before(cutoff) {
 			_ = os.Remove(match)
 		}

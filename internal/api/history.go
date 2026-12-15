@@ -389,18 +389,69 @@ func historyStatusError(resp *http.Response, what string) error {
 // recovery pass must not quietly drop it and call the day complete.
 func payloadHasLadder(payload map[string]interface{}) bool {
 	for _, key := range []string{"strikes", "mini_contracts"} {
-		value, ok := payload[key]
-		if !ok || value == nil {
-			continue
-		}
-		if raw, ok := value.(json.RawMessage); ok {
-			trimmed := bytes.TrimSpace(raw)
-			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) {
-				continue
-			}
+		if nonEmptyLadderValue(payload[key]) {
 			return true
 		}
+	}
+	if raw, ok := payload["profiles"]; ok && nonEmptyLadderObject(raw) {
 		return true
+	}
+	return false
+}
+
+func nonEmptyLadderValue(value interface{}) bool {
+	switch v := value.(type) {
+	case json.RawMessage:
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) == 0 {
+			return false
+		}
+		if bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
+			return false
+		}
+		return true
+	case string:
+		trimmed := strings.TrimSpace(v)
+		return trimmed != "" && trimmed != "[]" && trimmed != "{}" && trimmed != "null"
+	case []interface{}:
+		return len(v) > 0
+	case map[string]interface{}:
+		return len(v) > 0
+	default:
+		return value != nil
+	}
+}
+
+func nonEmptyLadderObject(value interface{}) bool {
+	switch v := value.(type) {
+	case json.RawMessage:
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(v, &obj) != nil {
+			return false
+		}
+		for _, key := range []string{"strikes", "mini_contracts"} {
+			if raw, ok := obj[key]; ok && nonEmptyLadderValue(raw) {
+				return true
+			}
+		}
+		for _, raw := range obj {
+			if nonEmptyLadderObject(raw) {
+				return true
+			}
+		}
+		return false
+	case map[string]interface{}:
+		for _, key := range []string{"strikes", "mini_contracts"} {
+			if nonEmptyLadderValue(v[key]) {
+				return true
+			}
+		}
+		for _, item := range v {
+			if nonEmptyLadderObject(item) {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }

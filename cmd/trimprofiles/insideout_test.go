@@ -26,6 +26,10 @@ func TestInsideOutDirResolvesSymlinkedOut(t *testing.T) {
 	if !insideOutDir(link, copied) {
 		t.Fatal("symlinked --out target inside root was not treated as output")
 	}
+	notYet := filepath.Join(target, "not-created-yet.profiles.db")
+	if !insideOutDir(link, notYet) {
+		t.Fatal("non-existent destination under symlinked --out was not treated as output")
+	}
 	other := filepath.Join(root, "SPX.profiles.db")
 	if insideOutDir(link, other) {
 		t.Fatal("file outside the output directory was treated as output")

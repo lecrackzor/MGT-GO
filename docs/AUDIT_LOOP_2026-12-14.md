@@ -580,6 +580,20 @@ rows were deleted or rewritten by hand).
     refresh/flight snapshots, platform command timeouts, log O_NOFOLLOW,
     migration lock/orphan-backup marker, per-field ledger merge, Windows
     absolute roots, multi-entry prior cache, and intraday transaction batching.
+  - Command Code recovery R38: trimprofiles resolves the longest existing
+    symlink ancestor so non-existent destinations under a symlinked --out are
+    recognized; pooled handles are reference-counted so Discard/idle cleanup
+    does not close a handle while another borrower uses it and loader error
+    paths check the table before discarding; coverage-read failures disable
+    ladder writes instead of assuming empty coverage; mgt-audit counts a
+    timestamp/src-only table as all-null; migration dry-run inspects every blob;
+    orphan-temp cleanup reads the directory instead of globbing the ledger
+    path; and non-zip stream ladder detection handles empty arrays and nested
+    profile objects. Deferred: expansion/spool budgets, online trim/migration
+    guards, CompleteSetup serialization, same-timestamp majors refresh/flight
+    snapshots, platform command timeouts, log O_NOFOLLOW, migration
+    lock/orphan-backup marker, per-field ledger merge, Windows absolute roots,
+    multi-entry prior cache, and intraday transaction batching.
 
 ## Verification
 
@@ -709,6 +723,11 @@ rows were deleted or rewritten by hand).
 - R39 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
   tests and the Windows cross-build pass; binary rebuilt with
   `v1.3.0-177-g4d17d2d-dirty`, the archive pass exited 0 with 59 tickers
+  settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
+  59/59 with zero problems and no nonempty WAL remained.
+- R38 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
+  tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-178-gf3840ea-dirty`, the archive pass exited 0 with 59 tickers
   settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
   59/59 with zero problems and no nonempty WAL remained.
 
