@@ -99,6 +99,7 @@ func Run() {
 	// incomplete records that this run ended with work left so the scheduler
 	// can retry; a silent exit 0 made a failed recovery look successful.
 	incomplete := false
+retryLoop:
 	for {
 		now := time.Now().In(location)
 		if !now.Before(deadline) {
@@ -133,7 +134,7 @@ func Run() {
 				utils.Logf("[archive-run] reached the %s ET cutoff with %d ticker(s) not recovered or deferred; exiting",
 					deadline.Format("15:04"), pending)
 			}
-			incomplete = pending > 0 || report.Failed > 0
+			incomplete = pending > 0 || report.Failed > 0 || report.Busy
 			break
 		}
 
@@ -158,7 +159,8 @@ func Run() {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return
+			incomplete = true
+			break retryLoop
 		}
 	}
 

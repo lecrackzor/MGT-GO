@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -67,6 +68,10 @@ func (c *Client) limiterLine() string {
 	return fn()
 }
 
+// maxSnapshotBody bounds one snapshot response. A proxy error page or a runaway
+// payload must not be read into memory without a limit.
+const maxSnapshotBody = 64 << 20
+
 // NewClient creates a new API client with connection pooling
 func NewClient(apiKey string, debugPrint func(string, string)) *Client {
 	// Create HTTP client with connection pooling
@@ -74,10 +79,11 @@ func NewClient(apiKey string, debugPrint func(string, string)) *Client {
 		MaxIdleConns:        config.HTTPPoolConnections,
 		MaxIdleConnsPerHost: config.HTTPPoolMaxSize,
 		IdleConnTimeout:     90 * time.Second,
-		// Bound the wait for response headers. The long-request client has no
-		// overall timeout, and the idle watchdog only starts once Do returns,
-		// so without this a server that accepts but never answers headers can
-		// hold a history/archive request for the full context deadline.
+		// Bound connect and TLS handshake, not only the header wait: the long
+		// client has no overall timeout, so a stalled TCP/TLS handshake could
+		// otherwise consume the full request context.
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
 
@@ -286,13 +292,10 @@ func (c *Client) FetchEndpoint(ctx context.Context, endpoint, ticker string) (ma
 				RetryAfter: retryAfter,
 			}
 		} else if resp.StatusCode != 200 {
-			// Read error body
-			body, _ := io.ReadAll(resp.Body)
+			// Read a short error body; do not buffer an unbounded proxy page.
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
 			resp.Body.Close()
 			bodyStr := string(body)
-			if len(bodyStr) > 200 {
-				bodyStr = bodyStr[:200]
-			}
 			// A gateway blip is not the account's fault. The docs require
 			// exponential backoff for 5xx, and a retry costs one quota slot.
 			if retryableStatus(resp.StatusCode) && attempt < maxRetries-1 && ctx.Err() == nil {
@@ -315,9 +318,12 @@ func (c *Client) FetchEndpoint(ctx context.Context, endpoint, ticker string) (ma
 			}
 		}
 
-		// Read response body
-		body, err := io.ReadAll(resp.Body)
+		// Read response body with a hard size cap.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBody+1))
 		resp.Body.Close()
+		if err == nil && len(body) > maxSnapshotBody {
+			return nil, fmt.Errorf("%s for %s exceeded %d bytes", endpoint, ticker, maxSnapshotBody)
+		}
 		if err != nil {
 			lastErr = err
 			if attempt < maxRetries-1 && ctx.Err() == nil {

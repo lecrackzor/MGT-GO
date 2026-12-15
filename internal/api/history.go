@@ -207,6 +207,7 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 	}
 	body := newIdleWatchdog(resp.Body, c.archiveIdle(), cancel)
 	defer body.Close()
+	resp.Body = body
 	if err := historyStatusError(resp, "hist/eod"); err != nil {
 		return "", err
 	}

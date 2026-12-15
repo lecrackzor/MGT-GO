@@ -398,6 +398,16 @@ rows were deleted or rewritten by hand).
     span. Deferred: aggregate spool/expansion limits, full task/unit definition
     comparison and refresh, profile time-label settings, and applying runtime
     ticker lists when a post-save reload fails.
+  - Command Code broad R22: snapshot success/error bodies and the majors feed
+    are size-capped and the majors status is checked before reading; the long
+    transport bounds dial and TLS handshakes and the EOD watchdog wraps the
+    status read; `archive-run` exits non-zero for a Busy cutoff or a
+    cancellation; every config write refuses to replace a symlink;
+    `/api/profile-layers` requires the full layer set and answers 400 for a bad
+    body; debug gates read live settings; the chart majors store is registered
+    with the shutdown wait group. Deferred: zip/gzip/JSON expansion limits, an
+    aggregate spool budget, same-timestamp majors-cache refresh and flight
+    results, and scheduled task/unit definition refresh.
 
 ## Verification
 
@@ -454,6 +464,10 @@ rows were deleted or rewritten by hand).
   archive pass settled 59/59 and exited 0, `mgt-audit` reported zero warnings,
   the verifier 59/59 and no nonempty WAL remained.
 - R23 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R22 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

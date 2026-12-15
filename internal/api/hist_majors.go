@@ -51,12 +51,17 @@ func (c *Client) FetchHistoricalMajors(ctx context.Context, ninjaKey, ticker str
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, historyStatusError(resp, "historical majors")
+	}
+	// A majors series is small; cap it rather than buffering an arbitrary body.
+	const maxMajorsBody = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMajorsBody+1))
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, historyStatusError(resp, "historical majors")
+	if len(raw) > maxMajorsBody {
+		return nil, fmt.Errorf("historical majors response exceeded %d bytes", maxMajorsBody)
 	}
 	var rows []map[string]interface{}
 	if err := json.Unmarshal(raw, &rows); err != nil {

@@ -489,6 +489,12 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 // writeFileAtomic writes data to a unique temp file in the destination
 // directory, syncs it, then renames it over path.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	// Never replace a symlink with a regular file: a user-managed config link
+	// would be silently destroyed. The duplicate-migration path has the same
+	// guard; applying it here covers every settings write.
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write through symlinked config %s", path)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err

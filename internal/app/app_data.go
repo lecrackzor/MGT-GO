@@ -203,6 +203,12 @@ func (a *App) applyHistoricalMajors(ticker string, date time.Time, result map[st
 	// Store what the feed gave us. A chart is the only way some days are
 	// ever drawn, and the feed forgets a session, so this is the one chance to
 	// keep the levels for that day.
+	// The write below touches the DB; register it with the shutdown wait group
+	// so a chart poll in flight during ServiceShutdown cannot race the closes.
+	if !a.addBackground() {
+		return
+	}
+	defer a.bgWG.Done()
 	if stored, err := a.storeMajorLevels(ticker, date, samples); err != nil {
 		a.debugPrint(fmt.Sprintf("GetChartData: store historical majors for %s: %v", ticker, err), "error")
 	} else if stored.Filled > 0 {

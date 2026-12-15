@@ -112,7 +112,13 @@ func NewApp() *App {
 	// Only errors and system events are always logged; everything else
 	// (hot-path scheduler/coordinator/writer chatter) requires EnableDebug.
 	debugOn := func(category string) bool {
-		return settings.EnableDebug || category == "error" || category == "system" || category == "backfill"
+		if category == "error" || category == "system" || category == "backfill" {
+			return true
+		}
+		// Read the live settings: a runtime EnableDebug change must not leave
+		// the writer/loader/API gates on the startup value.
+		current := settingsManager.GetSettings()
+		return current != nil && current.EnableDebug
 	}
 	debugPrint := func(msg, category string) {
 		if debugOn(category) {
@@ -780,6 +786,14 @@ func (a *App) CompleteSetup(apiKey string, subscriptionTiers []string, initialTi
 
 // UpdateProfileLayers saves which ladders chart-data mode should collect.
 func (a *App) UpdateProfileLayers(layers map[string]bool) error {
+	if len(layers) == 0 {
+		return fmt.Errorf("profile layers are required")
+	}
+	for _, id := range config.ProfileLayerIDs {
+		if _, ok := layers[id]; !ok {
+			return fmt.Errorf("missing profile layer %q", id)
+		}
+	}
 	return a.mutateSettings(func(current *config.Settings) error {
 		if current.ProfileSettings == nil {
 			current.ProfileSettings = map[string]interface{}{}

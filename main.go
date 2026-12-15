@@ -275,7 +275,7 @@ func main() {
 			}
 			if err := appInstance.UpdateProfileLayers(layers); err != nil {
 				utils.Logf("[HTTP] ERROR: profile layers failed: %v", err)
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
