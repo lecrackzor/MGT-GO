@@ -250,6 +250,9 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 			return archiveDate, fmt.Errorf("archive rewind failed: %w", seekErr)
 		}
 		err = parseHistoryStream(ctx, spooled, func(sample HistorySample) error {
+			if payloadHasLadder(sample.Payload) {
+				return fmt.Errorf("non-zip archive carries ladder fields without endpoint names; refusing to settle without ladders")
+			}
 			return visit("", sample)
 		})
 		if err != nil {
@@ -381,6 +384,18 @@ func historyStatusError(resp *http.Response, what string) error {
 // parseHistoryStream reads either an NDJSON stream or a JSON array of snapshot
 // objects and calls visit for each one. It polls ctx on every sample so a quit
 // stops mid-entry instead of waiting for the current entry to finish.
+// payloadHasLadder reports whether a decoded snapshot carries a profile
+// ladder. A non-zip stream has no endpoint path to assign one to, so the
+// recovery pass must not quietly drop it and call the day complete.
+func payloadHasLadder(payload map[string]interface{}) bool {
+	for _, key := range []string{"strikes", "mini_contracts"} {
+		if value, ok := payload[key]; ok && value != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func parseHistoryStream(ctx context.Context, r io.Reader, visit func(HistorySample) error) error {
 	if ctx == nil {
 		ctx = context.Background()

@@ -1775,15 +1775,18 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		}
 		res, err := session.WriteChunk(chunk)
 		if err != nil {
-			// The transaction is discarded, not the chart rows: close it and
-			// keep parsing scalars. No ladders from this session are committed.
+			// The open transaction is discarded, but any chunk committed by an
+			// earlier checkpoint stays on disk; keep that committed prefix in
+			// the report/ledger and keep parsing scalars.
+			committed := session.CommittedResult()
 			ladderDisabled = true
 			m.log("backfill", "ladder recovery disabled for %s on %s: write chunk: %v", ticker, dateStr, err)
 			session.Close()
 			session = nil
-			report.Ladders = 0
-			report.LadderBytes = 0
-			ladderBytes = 0
+			report.Ladders = committed.Written
+			report.LadderBytes = committed.Bytes
+			report.existingLadders = committed.Existing
+			ladderBytes = committed.Bytes
 			fills[endpoint] = nil
 			return nil
 		}
@@ -1935,11 +1938,16 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		report.LadderBytes = res.Bytes
 		report.existingLadders = res.Existing
 		if err != nil {
-			// A failed ladder commit must not lose the chart scalars: log it
-			// and disable ladders, then keep writing the scalar rows.
+			// A failed ladder commit must not lose the chart scalars or the
+			// chunks an earlier checkpoint already committed: keep the
+			// committed prefix in the report, log the failure and continue
+			// writing the scalar rows.
+			committed := session.CommittedResult()
 			m.log("backfill", "ladder recovery disabled for %s on %s: commit: %v", ticker, dateStr, err)
-			report.Ladders = 0
-			report.LadderBytes = 0
+			report.Ladders = committed.Written
+			report.LadderBytes = committed.Bytes
+			report.existingLadders = committed.Existing
+			ladderBytes = committed.Bytes
 		}
 	}
 	// The scalars map is small (one row per second, ~20 fields) and is written
@@ -1947,9 +1955,10 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	if err := m.writeRecovered(ticker, date, settings, scalars, nil, report, database.RowSourceEOD); err != nil {
 		return fail(err)
 	}
-	if report.Scalars > 0 || report.Ladders > 0 {
-		// Rows just written did not exist when an earlier majors fill settled
-		// this day; clear that record so processTickerEOD fills the new bars.
+	if report.Scalars > 0 || report.Ladders > 0 || report.existingScalars > 0 || report.existingLadders > 0 {
+		// Rows just written (or found already on disk by the retry) did not
+		// exist when an earlier majors fill settled this day; clear that record
+		// so processTickerEOD fills the new bars.
 		store.forgetMajorsState(dateStr, ticker)
 	}
 	// A settled day is never retried. If the pass recovered nothing — every

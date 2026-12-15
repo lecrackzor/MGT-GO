@@ -88,10 +88,22 @@ func main() {
 // the feed for the session, and write the matches. It mirrors the app's own
 // fill so the dry run reports exactly what --apply would do.
 func harvest(ctx context.Context, apply bool, client *api.Client, writer *database.DataWriter, loader *database.DataLoader, settings *config.Settings, ticker string, date time.Time) (backfill.MajorsResult, error) {
-	pending, err := loader.LoadBarsMissingMajorLevels(ticker, date)
+	callMissing, putMissing, err := loader.LoadMissingMajorSides(ticker, date)
 	if err != nil {
 		return backfill.MajorsResult{}, fmt.Errorf("read chart rows: %w", err)
 	}
+	pendingSet := make(map[float64]bool, len(callMissing)+len(putMissing))
+	for ts := range callMissing {
+		pendingSet[ts] = true
+	}
+	for ts := range putMissing {
+		pendingSet[ts] = true
+	}
+	pending := make([]float64, 0, len(pendingSet))
+	for ts := range pendingSet {
+		pending = append(pending, ts)
+	}
+	sort.Float64s(pending)
 	if len(pending) == 0 {
 		fmt.Printf("  %-8s %s nothing to fill\n", ticker, date.Format("2006-01-02"))
 		return backfill.MajorsResult{}, nil
@@ -108,7 +120,7 @@ func harvest(ctx context.Context, apply bool, client *api.Client, writer *databa
 			ticker, date.Format("2006-01-02"), len(pending))
 		return result, nil
 	}
-	levels := alignToRows(pending, samples)
+	levels := alignToRowsWithMask(pending, samples, callMissing, putMissing)
 	if len(levels) == 0 {
 		result.Pending = len(pending)
 		fmt.Printf("  %-8s %s feed has %d sample(s) but none cover the %d empty row(s)\n",
@@ -132,11 +144,11 @@ func harvest(ctx context.Context, apply bool, client *api.Client, writer *databa
 		return result, fmt.Errorf("write: %w", err)
 	}
 	result.Filled = written
-	if left, errLeft := loader.LoadBarsMissingMajorLevels(ticker, date); errLeft == nil {
-		result.Pending = len(left)
-	} else {
-		result.Pending = len(pending) - written
+	left, errLeft := loader.LoadBarsMissingMajorLevels(ticker, date)
+	if errLeft != nil {
+		return result, fmt.Errorf("read pending: %w", errLeft)
 	}
+	result.Pending = len(left)
 	fmt.Printf("  %-8s %s wrote %d timestamp(s), %d left empty\n",
 		ticker, date.Format("2006-01-02"), written, result.Pending)
 	return result, nil
@@ -145,6 +157,10 @@ func harvest(ctx context.Context, apply bool, client *api.Client, writer *databa
 // alignToRows matches the app's rule: use the latest sample at or before the
 // timestamp, and only when that sample is no more than 300 s old.
 func alignToRows(timestamps database.ChartSeries, samples []api.HistMajor) []database.MajorLevel {
+	return alignToRowsWithMask(timestamps, samples, nil, nil)
+}
+
+func alignToRowsWithMask(timestamps database.ChartSeries, samples []api.HistMajor, callMissing, putMissing map[float64]bool) []database.MajorLevel {
 	if len(timestamps) == 0 || len(samples) == 0 {
 		return nil
 	}
@@ -160,20 +176,17 @@ func alignToRows(timestamps database.ChartSeries, samples []api.HistMajor) []dat
 		if sample.Timestamp > row || row-sample.Timestamp > 300 {
 			continue
 		}
-		call, put := sample.Call, sample.Put
-		if !liveValue(call) && !liveValue(put) {
+		wantCall := callMissing == nil || callMissing[ts]
+		wantPut := putMissing == nil || putMissing[ts]
+		call, put := database.MajorLevelMissing, database.MajorLevelMissing
+		if wantCall && liveValue(sample.Call) {
+			call = sample.Call
+		}
+		if wantPut && liveValue(sample.Put) {
+			put = sample.Put
+		}
+		if math.IsNaN(call) && math.IsNaN(put) {
 			continue
-		}
-		// A side the feed had no value for is the NaN sentinel, not 0. Writing 0
-		// would store a fabricated level the fill can never replace (it only
-		// touches NULL columns), and a level 0 is the vendor's placeholder in
-		// any case (LevelFields). FillMajorLevels turns the sentinel into NULL
-		// so a later sample can fill it (D7), the same as app_majors_store.go.
-		if !liveValue(call) {
-			call = database.MajorLevelMissing
-		}
-		if !liveValue(put) {
-			put = database.MajorLevelMissing
 		}
 		out = append(out, database.MajorLevel{Timestamp: ts, Call: call, Put: put})
 	}
@@ -187,10 +200,8 @@ func liveValue(v float64) bool {
 // sessionBounds returns the US session open and close for a day in Unix
 // seconds, so a request never spans two sessions.
 func sessionBounds(day time.Time) (int64, int64) {
-	et := utils.GetMarketTimezone()
-	start := time.Date(day.Year(), day.Month(), day.Day(), 9, 30, 0, 0, et)
-	end := time.Date(day.Year(), day.Month(), day.Day(), 16, 0, 0, 0, et)
-	return start.Unix(), end.Unix()
+	open, closeAt := utils.MarketOpenCloseTimes(day)
+	return open.Unix(), closeAt.Unix()
 }
 
 // selectTickers returns settings whose ticker map holds only the requested

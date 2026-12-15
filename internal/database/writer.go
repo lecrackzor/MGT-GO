@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -1164,27 +1166,30 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 	return nil
 }
 
-// profileHeadsMaxEntries bounds the per-date head cache so a long-lived
-// session does not retain one full uncompressed ladder per endpoint per day
-// forever. Entries for older date folders are evicted; the current file's
-// heads are kept, and an evicted head is simply reread from its file.
+// profileHeadsMaxEntries is the point where a long-lived session drops heads
+// belonging to rolled-off date folders. All heads for the live date folder
+// (every live ticker's endpoints) are kept, so raising the live ticker count
+// does not thrash the head cache; an evicted old head is simply reread.
 const profileHeadsMaxEntries = 128
 
-// pruneProfileHeadsLocked drops cached heads for rolled-off files once the
-// cache exceeds its bound. Callers hold profileMu.
+// pruneProfileHeadsLocked evicts heads for old date directories once the cache
+// exceeds its bound. Heads for the current date directory (all active tickers)
+// stay. Callers hold profileMu.
 func (dw *DataWriter) pruneProfileHeadsLocked(currentPath string) {
 	if len(dw.profileHeads) <= profileHeadsMaxEntries {
 		return
 	}
-	prefix := currentPath + "\x00"
+	liveDir := filepath.Dir(currentPath)
+	livePrefix := liveDir + string(os.PathSeparator)
 	for key := range dw.profileHeads {
-		if strings.HasPrefix(key, prefix) {
+		path := key
+		if idx := strings.IndexByte(key, 0); idx >= 0 {
+			path = key[:idx]
+		}
+		if path == liveDir || strings.HasPrefix(path, livePrefix) {
 			continue
 		}
 		delete(dw.profileHeads, key)
-		if len(dw.profileHeads) <= profileHeadsMaxEntries {
-			break
-		}
 	}
 }
 

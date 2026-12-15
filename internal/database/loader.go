@@ -138,6 +138,13 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 		// has pruned the day.
 		"major_call_gamma",
 		"major_put_gamma",
+		"sum_gex_vol",
+		"sum_gex_oi",
+		"zgr",
+		"ocvr",
+		"net_dex",
+		"agg_dex",
+		"gexoflow",
 	}
 
 	// Check which columns actually exist in the table.
@@ -307,12 +314,20 @@ func countOutOfSession(db *sql.DB, openAt, closeAt float64) (int, error) {
 // gamma column is still empty, oldest first. The fill pass writes only these
 // bars, so re-running it after an intraday recovery picks up the rows that
 // recovery created and leaves every bar it already filled alone.
-func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) (ChartSeries, error) {
-	empty := ChartSeries{}
+type missingMajorRow struct {
+	ts   float64
+	call bool
+	put  bool
+}
+
+// missingMajorRows returns every in-session row and which major columns are
+// still empty. A day whose table lacks either column treats that side as
+// missing for every row; the fill pass creates the column and fills it.
+func (dl *DataLoader) missingMajorRows(ticker string, date time.Time) ([]missingMajorRow, error) {
 	dbPath := dl.getDBPath(ticker, date)
 	if _, err := os.Stat(dbPath); err != nil {
 		if os.IsNotExist(err) {
-			return empty, nil
+			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to check file existence: %w", err)
 	}
@@ -326,52 +341,83 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 		dl.pool.Discard(dbPath)
 		return nil, fmt.Errorf("failed to read columns: %w", err)
 	}
-
-	// A day recovered from the archive is written without these two columns:
-	// the recovery path only creates columns the archive actually carries.
-	// Absent means every row is missing a level, so the fill adds the columns
-	// and populates them.
-	// Rows outside this date's session belong to another session and can never
-	// be filled from it; counting them keeps Pending > 0 forever. Use the same
-	// exact window the majors feed request uses, not the chart's skew window.
+	callExpr, putExpr := "NULL", "NULL"
+	hasCall, hasPut := columns["major_call_gamma"], columns["major_put_gamma"]
+	if hasCall {
+		callExpr = "major_call_gamma"
+	}
+	if hasPut {
+		putExpr = "major_put_gamma"
+	}
 	openTime, closeTime := utils.MarketOpenCloseTimes(date)
 	openAt, closeAt := float64(openTime.Unix()), float64(closeTime.Unix())
-	clause := "1=1"
-	// Both columns are LevelFields: a stored 0 is the vendor placeholder and
-	// reads as a gap. Treat NULL or 0 as missing so a legacy fabricated zero
-	// can still be repaired from the feed (the fill only writes non-zero feed
-	// values or leaves the side NULL).
-	switch {
-	case !columns["major_call_gamma"] && !columns["major_put_gamma"]:
-		clause = "1=1"
-	case columns["major_call_gamma"] && columns["major_put_gamma"]:
-		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0 OR major_put_gamma IS NULL OR major_put_gamma = 0)"
-	case columns["major_call_gamma"]:
-		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0)"
-	default:
-		clause = "(major_put_gamma IS NULL OR major_put_gamma = 0)"
-	}
-	rows, err := db.Query("SELECT timestamp FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? AND ("+clause+") ORDER BY timestamp ASC", openAt, closeAt)
+	query := fmt.Sprintf("SELECT timestamp, %s, %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC", callExpr, putExpr)
+	rows, err := db.Query(query, openAt, closeAt)
 	if err != nil {
 		dl.pool.Discard(dbPath)
 		return nil, fmt.Errorf("failed to query empty major levels: %w", err)
 	}
 	defer rows.Close()
-
-	out := make(ChartSeries, 0, 256)
+	var out []missingMajorRow
 	for rows.Next() {
-		var ts sql.NullFloat64
-		if err := rows.Scan(&ts); err != nil {
+		var ts, call, put sql.NullFloat64
+		if err := rows.Scan(&ts, &call, &put); err != nil {
 			return nil, fmt.Errorf("failed to scan timestamp: %w", err)
 		}
-		if ts.Valid {
-			out = append(out, ts.Float64)
+		if !ts.Valid {
+			continue
 		}
+		row := missingMajorRow{ts: ts.Float64, call: true, put: true}
+		if hasCall {
+			row.call = !call.Valid || call.Float64 == 0
+		}
+		if hasPut {
+			row.put = !put.Valid || put.Float64 == 0
+		}
+		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("failed to read empty major level timestamps: %w", err)
 	}
 	return out, nil
+}
+
+// LoadBarsMissingMajorLevels returns the timestamps whose major call or put
+// gamma column is still empty, oldest first. The fill pass writes only these
+// bars, so re-running it after an intraday recovery picks up the rows that
+// recovery created and leaves every bar it already filled alone.
+func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) (ChartSeries, error) {
+	rows, err := dl.missingMajorRows(ticker, date)
+	if err != nil {
+		return nil, err
+	}
+	out := make(ChartSeries, 0, len(rows))
+	for _, row := range rows {
+		if row.call || row.put {
+			out = append(out, row.ts)
+		}
+	}
+	return out, nil
+}
+
+// LoadMissingMajorSides reports which sides of each timestamp still need a
+// level, so a dry run can count only rows the write guard will touch.
+func (dl *DataLoader) LoadMissingMajorSides(ticker string, date time.Time) (map[float64]bool, map[float64]bool, error) {
+	rows, err := dl.missingMajorRows(ticker, date)
+	if err != nil {
+		return nil, nil, err
+	}
+	callMissing := make(map[float64]bool)
+	putMissing := make(map[float64]bool)
+	for _, row := range rows {
+		if row.call {
+			callMissing[row.ts] = true
+		}
+		if row.put {
+			putMissing[row.ts] = true
+		}
+	}
+	return callMissing, putMissing, nil
 }
 
 // LoadTickerData loads only the columns needed for main window ticker table display

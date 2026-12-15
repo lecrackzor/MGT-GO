@@ -56,10 +56,20 @@ func ImmutableDSN(path string) string {
 // WAL-mode file needs a writable -shm sidecar when opened mode=ro, so use
 // immutable only when there are no live WAL frames to read.
 func ReadOnlyExistingDSN(path string) string {
-	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
-		return ReadOnlyDSN(path)
+	resolved := resolveDBPath(path)
+	if info, err := os.Stat(resolved + "-wal"); err == nil && info.Size() > 0 {
+		return ReadOnlyDSN(resolved)
 	}
-	return ImmutableDSN(path)
+	return ImmutableDSN(resolved)
+}
+
+// resolveDBPath follows symlinks before sidecar checks. SQLite creates -wal
+// and -shm beside the target file, not beside a symlink pointing at it.
+func resolveDBPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
 }
 
 // SQLiteURI returns an absolute percent-encoded SQLite file URI. Every open
@@ -100,15 +110,16 @@ func NewDBConnection(path string) (*sql.DB, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("open read-only %s: %w", path, err)
 	}
-	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
+	resolved := resolveDBPath(path)
+	if info, err := os.Stat(resolved + "-wal"); err == nil && info.Size() > 0 {
 		return nil, fmt.Errorf("open read-only %s: live WAL sidecar (%d bytes); checkpoint it or audit a copy", path, info.Size())
 	}
 	// A hot rollback journal means a crashed writer left uncommitted changes
 	// that only SQLite's recovery can undo; immutable=1 would read them raw.
-	if info, err := os.Stat(path + "-journal"); err == nil && info.Size() > 0 {
+	if info, err := os.Stat(resolved + "-journal"); err == nil && info.Size() > 0 {
 		return nil, fmt.Errorf("open read-only %s: hot rollback journal (%d bytes); let SQLite recover it or audit a copy", path, info.Size())
 	}
-	db, err := sql.Open("sqlite", ImmutableDSN(path))
+	db, err := sql.Open("sqlite", ImmutableDSN(resolved))
 	if err != nil {
 		return nil, err
 	}

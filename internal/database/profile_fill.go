@@ -624,8 +624,9 @@ type FillLadderSession struct {
 	// committedWritten and committedBytes are res as of the last commit.
 	// The gap to res is the open transaction that Close would roll back; a
 	// failure report must use the committed snapshot, not the uncommitted tail.
-	committedWritten int
-	committedBytes   int64
+	committedWritten  int
+	committedBytes    int64
+	committedExisting int
 }
 
 // OpenFillLadderSession prepares a write-through session for one ticker-day.
@@ -753,6 +754,7 @@ func (s *FillLadderSession) checkpoint() error {
 	}
 	s.committedWritten = s.res.Written
 	s.committedBytes = s.res.Bytes
+	s.committedExisting = s.res.Existing
 	tx, err := s.db.Begin()
 	if err != nil {
 		s.closed = true
@@ -804,6 +806,7 @@ func (s *FillLadderSession) Commit() (FillWriteResult, error) {
 	s.releasePin()
 	s.committedWritten = s.res.Written
 	s.committedBytes = s.res.Bytes
+	s.committedExisting = s.res.Existing
 	return s.res, nil
 }
 
@@ -814,7 +817,7 @@ func (s *FillLadderSession) CommittedResult() FillWriteResult {
 	if s == nil {
 		return FillWriteResult{}
 	}
-	return FillWriteResult{Written: s.committedWritten, Bytes: s.committedBytes, CapHit: s.capHit}
+	return FillWriteResult{Written: s.committedWritten, Existing: s.committedExisting, Bytes: s.committedBytes, CapHit: s.capHit}
 }
 
 // Close discards the session, rolling back any chunks not committed. It is safe

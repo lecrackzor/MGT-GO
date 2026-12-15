@@ -13,6 +13,8 @@ import (
 // copy instead. With no live WAL, immutable=1 is safe and cheapest.
 func openReadOnlyForTool(path string) (*sql.DB, func(), error) {
 	cleanup := func() {}
+	resolved := resolveDBPath(path)
+	path = resolved
 	// A hot rollback journal is the DELETE-mode counterpart of a live WAL: the
 	// main file does not contain the last transaction and immutable=1 will not
 	// roll it back. Refuse rather than audit a torn state.

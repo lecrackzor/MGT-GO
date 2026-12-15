@@ -1,0 +1,33 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// A symlinked --out directory whose target lies inside the walked root must
+// still be skipped so prior copies are not trimmed as inputs.
+func TestInsideOutDirResolvesSymlinkedOut(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	target := filepath.Join(root, "out")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "out-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	copied := filepath.Join(target, "SPX.profiles.db")
+	if err := os.WriteFile(copied, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !insideOutDir(link, copied) {
+		t.Fatal("symlinked --out target inside root was not treated as output")
+	}
+	other := filepath.Join(root, "SPX.profiles.db")
+	if insideOutDir(link, other) {
+		t.Fatal("file outside the output directory was treated as output")
+	}
+}

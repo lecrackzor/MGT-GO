@@ -546,6 +546,17 @@ rows were deleted or rewritten by hand).
     log `O_NOFOLLOW`, migration lock/orphan-backup marker, per-field ledger
     merge, Windows absolute roots, multi-entry prior cache, and intraday
     transaction batching.
+  - Command Code recovery R36: a table with only one major-level column now
+    treats its absent side as missing for every row; sidecar checks and
+    read-only DSNs resolve symlinked database paths; LoadChartData returns the
+    auxiliary columns it advertises; mixed flat/namespaced legacy blobs abort
+    migration before the column drop; majors-backfill returns pending-read
+    errors, masks dry-run alignment to missing sides and uses early-close
+    session times; EOD ladder failures keep checkpointed committed-prefix
+    counts; crash-settlement clears stale majors-complete records; trimprofiles
+    --apply stages copies beside the source and resolves symlinked --out; a
+    non-zip archive carrying ladders now fails instead of dropping them; and
+    the profile-head cache evicts only rolled-off date folders.
 
 ## Verification
 
@@ -662,6 +673,11 @@ rows were deleted or rewritten by hand).
   binary rebuilt with `v1.3.0-174-gc78d227-dirty`, the archive pass exited 0
   with 59 tickers settled, `mgt-audit` reported 59 tickers with zero warnings,
   the verifier 59/59 with 0 problems and no nonempty WAL remained.
+- R36 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
+  tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-175-gddeeef3-dirty`, the archive pass exited 0 with 59 tickers
+  settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
+  59/59 with zero problems and no nonempty WAL remained.
 
 ## Remaining audit notes
 

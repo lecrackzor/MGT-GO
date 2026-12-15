@@ -1,6 +1,7 @@
 package database
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -345,9 +346,15 @@ func migrateBlobsToProfileFile(db *sql.DB, profilePath string) error {
 		if err != nil {
 			return err
 		}
+		if profilesAreLegacy(endpoints) {
+			return fmt.Errorf("profiles_blob at %v is flat legacy format; refusing to drop the column", ts)
+		}
 		for name, raw := range endpoints {
 			if !endpointNameOK(name) {
 				return fmt.Errorf("profiles_blob at %v has invalid endpoint %q; refusing to drop the column", ts, name)
+			}
+			if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
+				return fmt.Errorf("profiles_blob at %v endpoint %q is not a ladder object; refusing to drop the column", ts, name)
 			}
 			// Compress the endpoint value verbatim; json.Marshal would compact
 			// whitespace and make verifyProfileFile reject a valid legacy blob.

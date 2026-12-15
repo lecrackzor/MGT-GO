@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,12 +117,20 @@ func main() {
 // into out/out and count them twice.
 func insideOutDir(outDir, path string) bool {
 	outAbs, _ := filepath.Abs(outDir)
+	if outAbs != "" {
+		if resolved, err := filepath.EvalSymlinks(outAbs); err == nil {
+			outAbs = resolved
+		}
+	}
 	if outAbs == "" {
 		return false
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
 	}
 	return abs == outAbs || strings.HasPrefix(abs, outAbs+string(os.PathSeparator))
 }
@@ -207,14 +216,53 @@ func applySwap(src, dst string) error {
 	if err := removeEmptySidecars(dst); err != nil {
 		return err
 	}
+	// Stage the verified copy beside src so the final rename stays on src's
+	// volume even when --out is on another drive/mount.
+	staged, err := os.CreateTemp(filepath.Dir(src), filepath.Base(src)+".trim-*")
+	if err != nil {
+		return err
+	}
+	stagedPath := staged.Name()
+	cleanup := func() {
+		_ = staged.Close()
+		_ = os.Remove(stagedPath)
+	}
+	in, err := os.Open(dst)
+	if err != nil {
+		cleanup()
+		return err
+	}
+	_, copyErr := io.Copy(staged, in)
+	closeErr := in.Close()
+	if copyErr != nil {
+		cleanup()
+		return copyErr
+	}
+	if closeErr != nil {
+		cleanup()
+		return closeErr
+	}
+	if info, statErr := os.Stat(dst); statErr == nil {
+		_ = os.Chmod(stagedPath, info.Mode().Perm())
+	}
+	if err := staged.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := staged.Close(); err != nil {
+		_ = os.Remove(stagedPath)
+		return err
+	}
 	if err := os.Rename(src, backup); err != nil {
+		_ = os.Remove(stagedPath)
 		return err
 	}
-	if err := os.Rename(dst, src); err != nil {
-		// Put the source back; no sidecars were moved, so this is the original.
+	if err := os.Rename(stagedPath, src); err != nil {
 		_ = os.Rename(backup, src)
+		_ = os.Remove(stagedPath)
 		return err
 	}
+	_ = os.Remove(dst)
 	return nil
 }
 
