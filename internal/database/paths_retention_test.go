@@ -3,6 +3,7 @@ package database
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,11 +65,16 @@ func TestSanitizeFieldNameAvoidsKeywordsAndEmpty(t *testing.T) {
 	}
 }
 
-// R18-16: Windows paths are case-insensitive, so a differently-cased root
-// prefix must still match the folders it created.
+// R18-16/R26-14: Windows paths are case-insensitive; Unix paths are exact, so
+// a differently-cased sibling belongs to a different root.
 func TestHasPrefixFold(t *testing.T) {
-	if !hasPrefixFold("Tickers 12.15.2026", "tickers ") {
-		t.Fatal("case-insensitive prefix did not match")
+	got := hasPrefixFold("Tickers 12.15.2026", "tickers ")
+	want := runtime.GOOS == "windows"
+	if got != want {
+		t.Fatalf("case-folded prefix match = %v, want %v on %s", got, want, runtime.GOOS)
+	}
+	if !hasPrefixFold("Tickers 12.15.2026", "Tickers ") {
+		t.Fatal("exact prefix did not match")
 	}
 	if hasPrefixFold("Tickers-backup", "Tickers ") {
 		t.Fatal("short non-matching name matched")

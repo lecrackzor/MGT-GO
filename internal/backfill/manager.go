@@ -983,18 +983,39 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	// encoding and flushing ladders; otherwise every later chunk pays the
 	// encode/transaction cost and logs a fresh cap hit.
 	ladderCap := false
-
-	flushRecoveredFills := func() error {
-		if len(fills) == 0 || ladderCap {
-			fills = nil
+	// Read the day's existing fill bytes once and accumulate the bytes this
+	// call writes. Re-running FillLadderBytes per chunk opened a fresh SQLite
+	// connection and scanned both growing tables for every 41 ladders.
+	spentBytes, err := m.writer.FillLadderBytes(ticker, date)
+	if err != nil {
+		return err
+	}
+	writeLadders := func(ladders []database.LadderFill) error {
+		if len(ladders) == 0 || ladderCap {
 			return nil
 		}
-		beforeCap := report.LadderCapHit
-		if err := m.writeRecovered(ticker, date, settings, nil, fills, report, database.RowSourceIntraday); err != nil {
+		res, err := m.writer.WriteFillLadderChunks(ticker, date, [][]database.LadderFill{ladders}, settings.EODMaxLadderMB, spentBytes)
+		if err != nil {
 			return err
 		}
-		if report.LadderCapHit > beforeCap {
+		report.Ladders += res.Written
+		report.LadderBytes += res.Bytes
+		spentBytes += res.Bytes
+		if res.CapHit {
 			ladderCap = true
+			report.LadderCapHit++
+			m.log("backfill", "ladder cap hit for %s on %s: kept %d ladders (%d KB), the rest of this day's ladders were dropped",
+				ticker, date.Format("2006-01-02"), res.Written, res.Bytes/1024)
+		}
+		return nil
+	}
+
+	flushRecoveredFills := func() error {
+		if len(fills) == 0 {
+			return nil
+		}
+		if err := writeLadders(fills); err != nil {
+			return err
 		}
 		fills = nil
 		return nil
@@ -1040,12 +1061,8 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 				// Bound the buffer the same way the archive path does; a long
 				// full-session gap must not accumulate every ladder in memory.
 				if len(fills) >= database.ProfileFillChunkRows {
-					beforeCap := report.LadderCapHit
-					if err := m.writeRecovered(ticker, date, settings, nil, fills, report, database.RowSourceIntraday); err != nil {
+					if err := writeLadders(fills); err != nil {
 						return err
-					}
-					if report.LadderCapHit > beforeCap {
-						ladderCap = true
 					}
 					fills = nil
 				}

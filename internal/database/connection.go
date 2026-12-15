@@ -188,33 +188,43 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 		return nil, fmt.Errorf("database pool is closed")
 	}
 	if pc, exists := p.connections[filepath]; exists {
-		// A connection used in the last 30 seconds is reused without a ping.
-		// Discard removes it when a query fails, and the next checkout opens a new one.
-		if time.Since(pc.lastUsed) < 30*time.Second {
+		if pc.discardPending {
+			// Never hand out a handle whose transaction may be open/broken.
+			if pc.pins > 0 {
+				p.mu.Unlock()
+				return nil, fmt.Errorf("connection for %s is being discarded", filepath)
+			}
+			delete(p.connections, filepath)
+			p.mu.Unlock()
+			pc.db.Close()
+		} else if time.Since(pc.lastUsed) < 30*time.Second {
+			// A connection used in the last 30 seconds is reused without a ping.
+			// Discard removes it when a query fails, and the next checkout opens a new one.
 			pc.lastUsed = time.Now()
 			db := pc.db
 			p.mu.Unlock()
 			return db, nil
-		}
-		db := pc.db
-		p.mu.Unlock()
-
-		if err := db.Ping(); err == nil {
-			p.mu.Lock()
-			if cur, ok := p.connections[filepath]; ok && cur.db == db {
-				cur.lastUsed = time.Now()
-				p.mu.Unlock()
-				return db, nil
-			}
-			p.mu.Unlock()
 		} else {
-			p.mu.Lock()
-			if cur, ok := p.connections[filepath]; ok && cur.db == db {
-				delete(p.connections, filepath)
+			db := pc.db
+			p.mu.Unlock()
+
+			if err := db.Ping(); err == nil {
+				p.mu.Lock()
+				if cur, ok := p.connections[filepath]; ok && cur.db == db && !cur.discardPending {
+					cur.lastUsed = time.Now()
+					p.mu.Unlock()
+					return db, nil
+				}
 				p.mu.Unlock()
-				db.Close()
 			} else {
-				p.mu.Unlock()
+				p.mu.Lock()
+				if cur, ok := p.connections[filepath]; ok && cur.db == db {
+					delete(p.connections, filepath)
+					p.mu.Unlock()
+					db.Close()
+				} else {
+					p.mu.Unlock()
+				}
 			}
 		}
 	} else {
@@ -235,7 +245,7 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 	// A concurrent opener may have published the handle while this caller
 	// waited for the gate; reuse it instead of opening a second one.
 	p.mu.Lock()
-	if cur, ok := p.connections[filepath]; ok {
+	if cur, ok := p.connections[filepath]; ok && !cur.discardPending {
 		cur.lastUsed = time.Now()
 		db := cur.db
 		p.mu.Unlock()

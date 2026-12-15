@@ -84,9 +84,20 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 	}
 	defer cleanup()
 
-	endpoints, err := listProfileEndpoints(read, nil)
+	// A recovered-only day has only fill tables; listProfileEndpoints would
+	// return fill endpoints that trimEndpoint cannot read from
+	// endpoint_profile, failing the whole file. Trim the live table only when
+	// it exists and still copy the fill tables below.
+	liveExists, err := tableExists(read, "endpoint_profile")
 	if err != nil {
-		return nil, fmt.Errorf("list endpoints: %w", err)
+		return nil, fmt.Errorf("check endpoint_profile table: %w", err)
+	}
+	var endpoints []string
+	if liveExists {
+		endpoints, err = listProfileEndpoints(read, nil)
+		if err != nil {
+			return nil, fmt.Errorf("list endpoints: %w", err)
+		}
 	}
 
 	if dir := filepath.Dir(dst); dir != "" {
@@ -112,17 +123,19 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 	out.SetMaxOpenConns(1)
 	defer out.Close()
 
-	if _, err := out.Exec(`
-		CREATE TABLE endpoint_profile (
-			timestamp REAL,
-			endpoint TEXT,
-			payload BLOB,
-			PRIMARY KEY (timestamp, endpoint)
-		) WITHOUT ROWID`); err != nil {
-		return nil, fmt.Errorf("create dest table: %w", err)
-	}
-	if _, err := out.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_ep_ts ON endpoint_profile(endpoint, timestamp)`); err != nil {
-		return nil, fmt.Errorf("create dest index: %w", err)
+	if liveExists {
+		if _, err := out.Exec(`
+			CREATE TABLE endpoint_profile (
+				timestamp REAL,
+				endpoint TEXT,
+				payload BLOB,
+				PRIMARY KEY (timestamp, endpoint)
+			) WITHOUT ROWID`); err != nil {
+			return nil, fmt.Errorf("create dest table: %w", err)
+		}
+		if _, err := out.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_ep_ts ON endpoint_profile(endpoint, timestamp)`); err != nil {
+			return nil, fmt.Errorf("create dest index: %w", err)
+		}
 	}
 
 	report := &TrimReport{Source: src, Dest: dst, SourceBytes: srcInfo.Size()}

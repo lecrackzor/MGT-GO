@@ -333,11 +333,11 @@ func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared in
 		if err := rows.Scan(&ts, &spot); err != nil {
 			return 0, 0, 0, 0, err
 		}
-		if spot == 0 {
+		if spot <= 0 {
 			continue
 		}
 		c, ok := cash[ts]
-		if !ok || c == 0 {
+		if !ok || c <= 0 {
 			continue
 		}
 		d := spot - c
@@ -415,7 +415,7 @@ func buildSummary(days []DayReport) Summary {
 		// A basis that jumped is a warning too: it means the futures contract
 		// probably rolled and the derived series needs a second look.
 		for _, b := range day.Basis {
-			if b.PossibleRoll {
+			if b.PossibleRoll || strings.HasPrefix(b.Note, "skipped:") {
 				dayWarn = true
 			}
 		}

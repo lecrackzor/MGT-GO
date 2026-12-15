@@ -46,6 +46,7 @@ func main() {
 		info, err := os.Stat(root)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", root, err)
+			walkProblems++
 			continue
 		}
 		if !info.IsDir() {
@@ -75,6 +76,9 @@ func main() {
 
 	if len(files) == 0 {
 		fmt.Println("no *.profiles.db files found")
+		if walkProblems > 0 {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -85,10 +89,12 @@ func main() {
 		dst := filepath.Join(*outDir, src)
 		if !insideOut(dst) {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s: skipped (destination escapes --out)\n", i+1, len(files), src)
+			problems++
 			continue
 		}
 		if database.SamePath(src, dst) {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s: skipped (destination is the source)\n", i+1, len(files), src)
+			problems++
 			continue
 		}
 		report, err := database.TrimProfileFile(src, dst, *cadence)

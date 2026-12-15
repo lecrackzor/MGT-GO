@@ -67,9 +67,12 @@ func PruneOldDays(dataDir string, keepDays int, now time.Time) ([]string, error)
 
 	location := utils.GetMarketTimezone()
 	nowET := now.In(location)
-	// Normalize to ET midnight: carrying the clock time into the cutoff pruned
-	// the boundary day once the clock passed its folder timestamp.
-	today := time.Date(nowET.Year(), nowET.Month(), nowET.Day(), 0, 0, 0, 0, location)
+	// Use the market session date (08:30 ET rollover, weekend/holiday rollback),
+	// then normalize to ET midnight before subtracting keepDays. The raw
+	// calendar date shifted the cutoff forward before the rollover and on
+	// weekends, which could delete the current session's folder.
+	marketDate := utils.GetMarketDateForDate(nowET)
+	today := time.Date(marketDate.Year(), marketDate.Month(), marketDate.Day(), 0, 0, 0, 0, location)
 	cutoff := today.AddDate(0, 0, -keepDays)
 
 	var removed []string

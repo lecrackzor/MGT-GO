@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -96,11 +97,14 @@ func hasDayFolders(root string) bool {
 	return false
 }
 
-// hasPrefixFold compares a day-folder prefix case-insensitively. Windows paths
-// are case-insensitive, so a differently-cased configured root must still match
-// the folders it created.
+// hasPrefixFold compares a day-folder prefix case-insensitively on Windows,
+// where paths are case-insensitive. On Unix it is exact: folding there let a
+// differently-cased sibling directory match another root and be pruned.
 func hasPrefixFold(name, prefix string) bool {
-	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+	if runtime.GOOS == "windows" {
+		return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+	}
+	return strings.HasPrefix(name, prefix)
 }
 
 // IsDayFolderName reports whether name ends in the " MM.DD.YYYY" day suffix,

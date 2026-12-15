@@ -440,6 +440,16 @@ rows were deleted or rewritten by hand).
     expansion and spool budgets, same-timestamp majors-cache refresh and flight
     results, task/unit definition refresh, platform command timeouts, and
     standalone full reload/profile time labels.
+  - Command Code recovery/database R26: fill-session commit/checkpoint discards
+    are requested before releasing the pool pin; retention uses the market date
+    normalized to midnight; a pool checkout never hands out a discard-pending
+    handle; trim handles fill-only profile files; intraday chunk writes read
+    spent bytes once and accumulate; `trimprofiles` counts root/unsafe skips
+    and exits on walk-only failures; prefix matching is exact on Unix and
+    folded on Windows; the basis audit warns on skipped joins and ignores
+    non-positive spots. Deferred: trim online swap guard, migration lock and
+    orphan marker, per-field ledger merge, Windows trim roots, multi-entry
+    prior cache, and expansion/spool limits.
 
 ## Verification
 
@@ -512,6 +522,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R25 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R26 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

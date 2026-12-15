@@ -737,8 +737,10 @@ func (s *FillLadderSession) checkpoint() error {
 	s.stmts.close()
 	if err := s.tx.Commit(); err != nil {
 		s.closed = true
-		s.releasePin()
+		// Request the discard before releasing the pin: releasePin clears the
+		// pool pointer, and the discard is applied when the last pin drops.
 		s.pool.Discard(s.path)
+		s.releasePin()
 		return fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
 	s.committedWritten = s.res.Written
@@ -780,12 +782,14 @@ func (s *FillLadderSession) Commit() (FillWriteResult, error) {
 	// Keep the pool pin until the transaction has committed; releasing it
 	// first lets the idle reaper close the handle in the commit window.
 	err := s.tx.Commit()
-	s.releasePin()
 	if err != nil {
-		// The connection may still hold the open transaction; discard it.
+		// The connection may still hold the open transaction; request the
+		// discard before releasePin clears the pool pointer.
 		s.pool.Discard(s.path)
+		s.releasePin()
 		return s.res, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
+	s.releasePin()
 	s.committedWritten = s.res.Written
 	s.committedBytes = s.res.Bytes
 	return s.res, nil
