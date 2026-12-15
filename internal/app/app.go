@@ -952,17 +952,22 @@ func (a *App) saveSettingsLocked(settings *config.Settings) error {
 	reloadedSettings, err := a.settingsManager.LoadSettings()
 	if err != nil {
 		a.debugPrint(fmt.Sprintf("WARNING: Failed to reload settings after save: %v", err), "error")
-		// Use the normalized values the save path would have applied instead of
-		// the raw caller object (a zero intraday cap would disable the budget).
-		saved := *settings
-		if saved.IntradayFillMaxRequestsPerCategory <= 0 {
-			saved.IntradayFillMaxRequestsPerCategory = 8
+		// SaveSettingsWithOptions already published the normalized snapshot;
+		// reuse it instead of rebuilding from the raw caller object, which would
+		// bypass clock, tier, limit and ticker-key normalization.
+		if published := a.settingsManager.GetSettings(); published != nil {
+			reloadedSettings = published
+		} else {
+			saved := *settings
+			if saved.IntradayFillMaxRequestsPerCategory <= 0 {
+				saved.IntradayFillMaxRequestsPerCategory = 8
+			}
+			if saved.EODMaxLadderMB <= 0 {
+				saved.EODMaxLadderMB = config.DefaultEODMaxLadderMB
+			}
+			saved.NinjaAPIKey = strings.TrimSpace(saved.NinjaAPIKey)
+			reloadedSettings = &saved
 		}
-		if saved.EODMaxLadderMB <= 0 {
-			saved.EODMaxLadderMB = config.DefaultEODMaxLadderMB
-		}
-		saved.NinjaAPIKey = strings.TrimSpace(saved.NinjaAPIKey)
-		reloadedSettings = &saved
 	}
 	// Preserve API key in reloaded settings when it wasn't written to file (normal save)
 	if reloadedSettings.APITKey == "" && settings.APITKey != "" {

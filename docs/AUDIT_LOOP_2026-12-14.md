@@ -483,6 +483,13 @@ rows were deleted or rewritten by hand).
     platform command timeouts, task/unit definition refresh, binding/chart poll
     timeouts, profile time labels, standalone full reload, and periodic
     market-hours refresh.
+  - Command Code platform/UI R33: a failed post-save reload reuses the
+    normalized snapshot published by the save instead of the raw caller object;
+    an all-null or absent column clears its last value/time and rendered series
+    for every endpoint, not only level-history. Deferred: expansion/spool
+    budgets, platform command timeouts, task/unit definition refresh,
+    binding/chart poll timeouts, profile time labels, standalone full reload,
+    and market-hours refresh.
 
 ## Verification
 
@@ -577,6 +584,9 @@ rows were deleted or rewritten by hand).
 - R30 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass (frontend-only change; archive data
   untouched).
+- R33 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass (frontend/app settings path only;
+  archive data untouched).
 
 ## Remaining audit notes
 
