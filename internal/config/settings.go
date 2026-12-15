@@ -398,16 +398,19 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 	saveSettings.ArchiveTaskTime = normalizeArchiveTaskTime(saveSettings.ArchiveTaskTime)
 
 	existingKey, existingNinja := "", ""
-	if existingData, err := os.ReadFile(sm.configFile); err == nil {
+	existingData, readErr := os.ReadFile(sm.configFile)
+	if readErr == nil {
 		var existingSettings Settings
-		if err := yaml.Unmarshal(existingData, &existingSettings); err == nil {
-			existingKey = existingSettings.APITKey
-			existingNinja = strings.TrimSpace(existingSettings.NinjaAPIKey)
-		} else {
-			log.Printf("SaveSettingsWithOptions: Failed to parse existing file: %v", err)
+		if err := yaml.Unmarshal(existingData, &existingSettings); err != nil {
+			// Refuse to overwrite an existing file we cannot parse: a routine
+			// save would replace it with a keyless, partially zero config.
+			return fmt.Errorf("existing config could not be parsed; refusing to overwrite: %w", err)
 		}
-	} else if !os.IsNotExist(err) {
-		log.Printf("SaveSettingsWithOptions: Could not read existing file: %v", err)
+		existingKey = existingSettings.APITKey
+		existingNinja = strings.TrimSpace(existingSettings.NinjaAPIKey)
+	} else if !os.IsNotExist(readErr) {
+		// A transient read error is not "no existing key"; do not overwrite.
+		return fmt.Errorf("existing config could not be read; refusing to overwrite: %w", readErr)
 	}
 	if !saveAPIKey {
 		// For normal saves, preserve the API key already on disk (or leave it

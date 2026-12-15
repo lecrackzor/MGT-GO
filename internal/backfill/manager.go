@@ -1642,6 +1642,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			if report.Scalars > 0 || ladders > 0 || bytes > 0 {
 				store.progress(dateStr, ticker, report.Scalars, ladders, bytes)
 			}
+			if report.LadderCapHit > 0 {
+				store.markCapped(dateStr, ticker)
+			}
 			err := fmt.Errorf("panic recovering %s: %v", ticker, r)
 			if ctx.Err() == nil {
 				store.attempt(dateStr, ticker, err.Error())
@@ -1677,6 +1680,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		}
 		if report.Scalars > 0 || ladders > 0 || bytes > 0 {
 			store.progress(dateStr, ticker, report.Scalars, ladders, bytes)
+		}
+		if report.LadderCapHit > 0 {
+			store.markCapped(dateStr, ticker)
 		}
 		if ctx.Err() == nil {
 			store.attempt(dateStr, ticker, err.Error())
@@ -1914,6 +1920,8 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 				Scalars:     baseScalars,
 				Ladders:     baseLadders,
 				LadderBytes: baseBytes,
+				Capped:      report.LadderCapHit > 0 || (hasPrev && prev.Capped),
+				Attempts:    prev.Attempts,
 				At:          time.Now(),
 			})
 			return recoveryResult{requests: 1}
@@ -1943,7 +1951,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		// per batch, keep adding another cap's worth until the archive rolls off.
 		// So it stays settled, but the record carries the truncation so a capped
 		// day is not mistaken for a complete one.
-		Capped:   report.LadderCapHit > 0,
+		Capped:   report.LadderCapHit > 0 || (hasPrev && prev.Capped),
 		Attempts: attempts,
 		At:       time.Now(),
 	})

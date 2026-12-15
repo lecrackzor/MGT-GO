@@ -267,6 +267,15 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 		if file.FileInfo().IsDir() {
 			continue
 		}
+		// Refuse an entry belonging to another ticker: its rows would be
+		// merged into the requested ticker's day.
+		rawParts := strings.Split(strings.ReplaceAll(file.Name, "\\", "/"), "/")
+		if len(rawParts) >= 4 {
+			entryTicker := strings.ToLower(strings.TrimSpace(rawParts[len(rawParts)-4]))
+			if entryTicker != "" && !strings.EqualFold(entryTicker, ticker) {
+				continue
+			}
+		}
 		pkg, category, ok := archivePathParts(file.Name)
 		if !ok {
 			continue

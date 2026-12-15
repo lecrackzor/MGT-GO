@@ -466,6 +466,16 @@ rows were deleted or rewritten by hand).
     swap guard, migration lock and orphan marker, per-field ledger merge,
     multi-entry cache, expansion/spool limits, Windows trim roots, and intraday
     transaction batching inside the watchdog window.
+  - Command Code broad R28: a routine save refuses to overwrite a corrupt or
+    unreadable config; archive entries naming another ticker are rejected; a
+    failed post-save reload uses normalized caps instead of the raw object;
+    capped archive state persists through progress and no-op settlement;
+    mutating profile routes require JSON and same-origin; frontend log messages
+    strip control characters and bound level/length; log and crash directories
+    reject symlinks. Deferred: zip/gzip/JSON expansion and spool budgets,
+    same-timestamp majors-cache refresh and flight results, full task/unit
+    definition refresh, platform command timeouts, trim/migration online
+    guards, and log-file O_NOFOLLOW.
 
 ## Verification
 
@@ -550,6 +560,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R29 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R28 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

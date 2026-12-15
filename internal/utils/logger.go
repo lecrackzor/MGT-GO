@@ -66,6 +66,10 @@ func GetLogger() *Logger {
 
 // NewLogger creates a new logger instance with per-run log file
 func NewLogger(logDir string) (*Logger, error) {
+	// Refuse a symlinked logs directory; MkdirAll would follow it elsewhere.
+	if info, err := os.Lstat(logDir); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
+		return nil, fmt.Errorf("log directory %s is not a real directory", logDir)
+	}
 	// Create logs directory if it doesn't exist
 	if err := os.MkdirAll(logDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)

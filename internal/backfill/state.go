@@ -352,6 +352,19 @@ func (s *stateStore) progress(date, ticker string, scalars, ladders int, ladderB
 	s.save()
 }
 
+func (s *stateStore) markCapped(date, ticker string) {
+	s.mu.Lock()
+	if byTicker, ok := s.data.Dates[date]; ok {
+		if rec, ok := byTicker[ticker]; ok && !rec.settled() {
+			rec.Capped = true
+			byTicker[ticker] = rec
+			s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
+		}
+	}
+	s.mu.Unlock()
+	s.save()
+}
+
 func majorsKey(date, ticker string) string {
 	return date + "|" + ticker
 }

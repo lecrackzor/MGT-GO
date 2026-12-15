@@ -65,6 +65,28 @@ func TestLoadSettingsNoFileUsesDefaultsAndNinjaEnv(t *testing.T) {
 
 // R19-5: an unknown key would be interpolated into API URLs and can produce an
 // empty data path; load and save must drop it.
+// R28-8: a routine save over a corrupt existing config must refuse instead of
+// overwriting it with a keyless copy.
+func TestSaveRefusesToOverwriteCorruptConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	broken := "api_key: [unterminated\n"
+	if err := os.WriteFile(path, []byte(broken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sm := NewSettingsManager(path)
+	if err := sm.SaveSettingsWithOptions(getDefaultSettings(), false); err == nil {
+		t.Fatal("save succeeded over a corrupt config")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != broken {
+		t.Fatalf("corrupt config was overwritten: %q", raw)
+	}
+}
+
 func TestLoadSettingsDropsInvalidTickerConfigs(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")

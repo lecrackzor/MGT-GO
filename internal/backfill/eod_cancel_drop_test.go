@@ -32,7 +32,12 @@ func TestCancelledPassReportsUnsettledTickersAndRecoversLater(t *testing.T) {
 	et := utils.GetMarketTimezone()
 	date := time.Date(2026, 11, 17, 0, 0, 0, 0, et)
 	open, _ := utils.MarketOpenCloseTimes(date)
-	archive := buildArchive(t, "SPX", "classic", "gex_zero", date, open.Unix())
+	// Each requested ticker gets an archive whose entries name that ticker;
+	// archives for another ticker are rejected by the parser.
+	archives := map[string][]byte{}
+	for _, ticker := range []string{"SPX", "AAPL", "QQQ", "IWM"} {
+		archives[ticker] = buildArchive(t, ticker, "classic", "gex_zero", date, open.Unix())
+	}
 
 	// The first ticker's request succeeds; from the second on the server holds
 	// it just long enough for the test to cancel the pass, so the remaining
@@ -53,7 +58,12 @@ func TestCancelledPassReportsUnsettledTickersAndRecoversLater(t *testing.T) {
 		}
 		w.Header().Set("Content-Disposition", `attachment; filename="SPX_2026-11-17.zip"`)
 		w.Header().Set("Content-Type", "application/zip")
-		w.Write(archive)
+		body := archives[strings.TrimPrefix(r.URL.Path, "/hist/eod/")]
+		if body == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(body)
 	}))
 	defer server.Close()
 
@@ -120,7 +130,12 @@ func TestCancelledPassReportsUnsettledTickersAndRecoversLater(t *testing.T) {
 	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", `attachment; filename="SPX_2026-11-17.zip"`)
 		w.Header().Set("Content-Type", "application/zip")
-		w.Write(archive)
+		body := archives[strings.TrimPrefix(r.URL.Path, "/hist/eod/")]
+		if body == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(body)
 	}))
 	defer server2.Close()
 	client.SetBaseURL(server2.URL)

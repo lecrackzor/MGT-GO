@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -68,8 +69,27 @@ func versionRequested(args []string) bool {
 // installCrashOutput writes unrecovered panics/fatal errors to a log file. The
 // scheduled-start unit's exit-status-2 crash left no stack in journald; stderr
 // goes nowhere for a desktop service, so capture it explicitly.
+func requireJSONSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			http.Error(w, "cross-origin request refused", http.StatusForbidden)
+			return false
+		}
+	}
+	return true
+}
+
 func installCrashOutput() {
 	dir := "logs"
+	// Refuse a symlinked logs directory; MkdirAll would follow it elsewhere.
+	if info, err := os.Lstat(dir); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
+		return
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return
 	}
@@ -147,7 +167,23 @@ func main() {
 				return
 			}
 			// Always log warnings/errors; info/debug chatter only when EnableDebug is set
-			level := strings.ToLower(logData.Level)
+			level := strings.ToLower(strings.TrimSpace(logData.Level))
+			switch level {
+			case "info", "warn", "warning", "error", "debug":
+			default:
+				level = "info"
+			}
+			// Strip CR/LF and control characters so a message cannot forge
+			// extra log lines, and bound its size.
+			message := strings.Map(func(r rune) rune {
+				if r == '\n' || r == '\r' || r < 0x20 || r == 0x7f {
+					return ' '
+				}
+				return r
+			}, logData.Message)
+			if len(message) > 2048 {
+				message = message[:2048]
+			}
 			logIt := level == "warn" || level == "warning" || level == "error"
 			if !logIt {
 				if appInstance.DebugEnabled() {
@@ -156,9 +192,9 @@ func main() {
 			}
 			if logIt {
 				// Log to terminal (stdout) - uppercase format for visibility
-				log.Println(fmt.Sprintf("[FRONTEND-%s] %s", strings.ToUpper(logData.Level), logData.Message))
+				log.Println(fmt.Sprintf("[FRONTEND-%s] %s", strings.ToUpper(level), message))
 				// Log to file via utils.Logf - writes to both console and log file
-				utils.Logf("[frontend-%s] %s", level, logData.Message)
+				utils.Logf("[frontend-%s] %s", level, message)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
@@ -271,6 +307,9 @@ func main() {
 		}
 
 		if r.URL.Path == "/api/profile-layers" && r.Method == http.MethodPost {
+			if !requireJSONSameOrigin(w, r) {
+				return
+			}
 			var layers map[string]bool
 			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
 			if err := decoder.Decode(&layers); err != nil {
@@ -292,6 +331,9 @@ func main() {
 		}
 
 		if r.URL.Path == "/api/profile-layout" && r.Method == http.MethodPost {
+			if !requireJSONSameOrigin(w, r) {
+				return
+			}
 			var body map[string]interface{}
 			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
 			if err := decoder.Decode(&body); err != nil {
@@ -309,6 +351,9 @@ func main() {
 		}
 
 		if r.URL.Path == "/api/profile-priors" && r.Method == http.MethodPost {
+			if !requireJSONSameOrigin(w, r) {
+				return
+			}
 			var body struct {
 				ShowPriors *bool `json:"show_priors"`
 			}
