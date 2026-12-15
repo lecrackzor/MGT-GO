@@ -38,6 +38,10 @@ func Run() {
 		if err := utils.InitLogger("./logs"); err == nil {
 			utils.Logf("[archive-run] File logger initialized")
 		}
+	} else {
+		// Console-only logger so Logf does not lazily create ./logs when file
+		// logging is disabled.
+		utils.InitConsoleLogger()
 	}
 	if !settings.EODBackfillEnabled {
 		utils.Logf("[archive-run] EOD backfill is disabled; nothing to do")

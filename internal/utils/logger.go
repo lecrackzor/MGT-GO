@@ -47,6 +47,17 @@ func InitLogger(logDir string) error {
 	return err
 }
 
+// InitConsoleLogger installs a console-only logger when file logging is
+// disabled by settings, so the first Logf does not lazily create ./logs.
+func InitConsoleLogger() {
+	globalLoggerOnce.Do(func() {
+		globalLogger = consoleLogger()
+	})
+	if globalLogger == nil {
+		globalLogger = consoleLogger()
+	}
+}
+
 // GetLogger returns the global logger instance
 func GetLogger() *Logger {
 	if globalLogger == nil {

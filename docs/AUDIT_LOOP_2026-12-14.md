@@ -502,6 +502,19 @@ rows were deleted or rewritten by hand).
     budgets, platform command timeouts, task definition refresh, binding/chart
     poll timeouts, profile time labels, standalone full reload, market-hours
     refresh, and trim/migration online guards.
+  - Command Code broad R34: a retry after rows were committed but a crash lost
+    the ledger now settles using the rows the archive rewrite found already on
+    disk (writer `Existing` counts) instead of recording "recovered no rows" and
+    re-downloading forever; `EnableLogging=false` installs a console-only global
+    logger and skips crash-output file creation, so `./logs` is never created;
+    `/api/*` routes (including `/api/log`) require a loopback Host
+    (`localhost`, `127.0.0.1`, `::1`, `wails.localhost`) and a matching Origin
+    when present, blocking DNS-rebinding and cross-origin reads; the majors
+    warmer marks a fully filled day fresh and prunes on the warm path so chart
+    polls do not respawn a warmer every 1.5 s. Deferred: zip/gzip/JSON expansion
+    and spool budgets, trim/migration online guards, `CompleteSetup`
+    serialization, same-timestamp majors-cache refresh/flight snapshots,
+    platform command timeouts, and log `O_NOFOLLOW`.
 
 ## Verification
 
@@ -603,6 +616,11 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
+- R34 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-172-g3cadba0-dirty`, the archive pass settled 59/59 and exited 0,
+  `mgt-audit` reported 59 tickers with zero warnings, the verifier 59/59 with
+  zero problems and no nonempty WAL remained.
 
 ## Remaining audit notes
 

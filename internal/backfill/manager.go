@@ -200,6 +200,11 @@ type Report struct {
 	Failed    int  `json:"failed,omitempty"`
 	Deferred  int  `json:"deferred,omitempty"`
 	Busy      bool `json:"busy,omitempty"`
+	// existingScalars and existingLadders count rows the archive rewrite found
+	// already on disk (a retry after a crash lost the ledger, whose retry
+	// writes are all no-ops). They are used to settle the day, not reported.
+	existingScalars int
+	existingLadders int
 }
 
 // Manager runs both recovery passes. It never assumes a Quant key: every
@@ -1016,6 +1021,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 			return err
 		}
 		report.Ladders += res.Written
+		report.existingLadders += res.Existing
 		report.LadderBytes += res.Bytes
 		spentBytes += res.Bytes
 		if res.CapHit {
@@ -1762,6 +1768,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		// The session's result is cumulative; report the running total.
 		report.Ladders = res.Written
 		report.LadderBytes = res.Bytes
+		report.existingLadders = res.Existing
 		ladderBytes = res.Bytes
 		if res.CapHit && !capHit {
 			capHit = true
@@ -1902,6 +1909,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		res, err := session.Commit()
 		report.Ladders = res.Written
 		report.LadderBytes = res.Bytes
+		report.existingLadders = res.Existing
 		if err != nil {
 			return fail(err)
 		}
@@ -1921,18 +1929,27 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// is a silent parse failure, not a completed download, so leave the day
 	// open and let the next pass retry instead of recording success.
 	if report.Scalars+report.Ladders == 0 {
-		if inSessionSamples > 0 && (baseScalars > 0 || baseLadders > 0) {
-			// The archive carried in-session rows and the ledger shows earlier
-			// progress from this ticker-day, so the retry is a no-op against
-			// rows already on disk. Settle instead of re-downloading forever.
-			// Without ledger progress, a rejected/empty archive must not be
-			// recorded as complete.
+		if inSessionSamples > 0 && (baseScalars > 0 || baseLadders > 0 || report.existingScalars > 0 || report.existingLadders > 0) {
+			// The archive carried in-session rows and either the ledger shows
+			// earlier progress or the rewrite found those rows already on disk
+			// (a crash after commit but before the ledger settled). Settle
+			// instead of re-downloading forever. Without ledger progress or
+			// existing rows, a rejected/empty archive must not be recorded as
+			// complete.
+			scalars := baseScalars
+			if report.existingScalars > scalars {
+				scalars = report.existingScalars
+			}
+			ladders := baseLadders
+			if report.existingLadders > ladders {
+				ladders = report.existingLadders
+			}
 			store.set(dateStr, ticker, record{
 				Source:      "eod",
 				ArchiveDate: dateStr,
-				Scalars:     baseScalars,
-				Ladders:     baseLadders,
-				LadderBytes: baseBytes,
+				Scalars:     scalars,
+				Ladders:     ladders,
+				LadderBytes: capBase,
 				Capped:      report.LadderCapHit > 0 || (hasPrev && prev.Capped),
 				Attempts:    prev.Attempts,
 				At:          time.Now(),
@@ -1952,12 +1969,20 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	if prev, ok := store.record(dateStr, ticker); ok {
 		attempts = prev.Attempts
 	}
+	totalScalars := baseScalars
+	if report.existingScalars > totalScalars {
+		totalScalars = report.existingScalars
+	}
+	totalLadders := baseLadders
+	if report.existingLadders > totalLadders {
+		totalLadders = report.existingLadders
+	}
 	store.set(dateStr, ticker, record{
 		Source:      "eod",
 		ArchiveDate: dateStr,
-		Scalars:     baseScalars + report.Scalars,
-		Ladders:     baseLadders + report.Ladders,
-		LadderBytes: baseBytes + report.LadderBytes,
+		Scalars:     totalScalars + report.Scalars,
+		Ladders:     totalLadders + report.Ladders,
+		LadderBytes: capBase + report.LadderBytes,
 		// A capped day is recorded as capped, not left open. The per-day byte
 		// cap is a deliberate bound on how much one ticker-day may add; retrying
 		// would download the whole archive again, and because the cap is applied
@@ -1989,6 +2014,7 @@ func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config
 			return fmt.Errorf("ladders: %w", err)
 		}
 		report.Ladders += res.Written
+		report.existingLadders += res.Existing
 		report.LadderBytes += res.Bytes
 		if res.CapHit {
 			report.LadderCapHit += 1
@@ -1998,8 +2024,9 @@ func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config
 	}
 	rows := flattenScalars(scalars)
 	if len(rows) > 0 {
-		written, err := m.writer.WriteBackfillScalars(ticker, date, rows, source)
-		report.Scalars += written
+		res, err := m.writer.WriteBackfillScalarsResult(ticker, date, rows, source)
+		report.Scalars += res.Written
+		report.existingScalars += res.Existing
 		if err != nil {
 			return fmt.Errorf("chart rows: %w", err)
 		}

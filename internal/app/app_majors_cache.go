@@ -100,6 +100,7 @@ func (a *App) warmHistoricalMajors(key, ticker string, date time.Time) {
 			if a.majorsCache[key] == entry {
 				entry.warming = false
 			}
+			a.pruneMajorsCacheLocked()
 			a.majorsMu.Unlock()
 		}()
 		base := a.bgCtx
@@ -110,6 +111,17 @@ func (a *App) warmHistoricalMajors(key, ticker string, date time.Time) {
 		defer cancel()
 		if _, err := a.syncMajorLevels(ctx, ticker, date); err != nil {
 			a.debugPrint(fmt.Sprintf("GetChartData: historical majors refresh for %s: %v", ticker, err), "app")
+		} else {
+			a.majorsMu.Lock()
+			if a.majorsCache[key] == entry && entry.fetched.IsZero() {
+				// A fully filled day returns from syncMajorLevels before the
+				// feed fetch, so no fetched stamp was recorded. Mark the
+				// pending check fresh so the next chart poll reads the cache
+				// instead of spawning another warmer on every 1.5 s poll.
+				entry.lastAttempt = time.Now()
+				entry.fetched = entry.lastAttempt
+			}
+			a.majorsMu.Unlock()
 		}
 	}(entry)
 }

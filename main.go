@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -84,6 +85,32 @@ func requireJSONSameOrigin(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// apiRequestAllowed keeps the local API on loopback. A web page can rebind a
+// DNS name to 127.0.0.1; the browser then sends Host: attacker.example and a
+// matching Origin, so comparing Origin with Host alone accepts it. Requiring a
+// loopback Host (Wails serves the window as localhost on Linux and
+// wails.localhost on Windows) blocks rebinding, and an Origin header must
+// still match the request host.
+func apiRequestAllowed(r *http.Request) bool {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	switch host {
+	case "localhost", "127.0.0.1", "::1", "wails.localhost":
+	default:
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
 func installCrashOutput() {
 	dir := "logs"
 	// Refuse a symlinked logs directory; MkdirAll would follow it elsewhere.
@@ -110,7 +137,6 @@ func main() {
 		fmt.Println(app.Version)
 		return
 	}
-	installCrashOutput()
 	if archiveRunRequested(os.Args[1:]) {
 		archiverun.Run()
 		return
@@ -130,12 +156,16 @@ func main() {
 
 	// Initialize file logger conditionally based on EnableLogging setting
 	if enableLogging {
+		installCrashOutput()
 		if err := utils.InitLogger("./logs"); err != nil {
 			log.Printf("WARNING: Failed to initialize file logger: %v. Continuing with console logging only.", err)
 		} else {
 			utils.Logf("File logger initialized - logs will be written to ./logs/ directory")
 		}
 	} else {
+		// Install a console-only global logger: without it the first Logf
+		// lazily creates ./logs even though file logging is disabled.
+		utils.InitConsoleLogger()
 		log.Printf("File logging disabled by user setting")
 	}
 
@@ -148,6 +178,13 @@ func main() {
 	// Wrap handler to add API routes
 	// IMPORTANT: Don't intercept /wails/* paths - let Wails handle them
 	apiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// API routes expose local settings and data (including /api/log). Refuse
+		// non-loopback Host values (DNS rebinding) and cross-origin callers on
+		// every API route, read routes included.
+		if strings.HasPrefix(r.URL.Path, "/api/") && !apiRequestAllowed(r) {
+			http.Error(w, "cross-origin request refused", http.StatusForbidden)
+			return
+		}
 		// Let Wails handle its own runtime endpoints
 		if strings.HasPrefix(r.URL.Path, "/wails/") {
 			// Pass through to Wails' internal handler

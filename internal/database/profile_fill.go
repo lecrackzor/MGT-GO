@@ -321,7 +321,10 @@ func (dw *DataWriter) FillLadderBytes(ticker string, date time.Time) (int64, err
 // FillWriteResult reports what a ladder fill batch wrote.
 type FillWriteResult struct {
 	Written int
-	Bytes   int64
+	// Existing counts ladders whose endpoint+timestamp was already stored, so
+	// a retry whose writes are all conflicts can still prove the day is on disk.
+	Existing int
+	Bytes    int64
 	// CapHit is true when the per-day byte cap stopped the batch before every
 	// fill was written. The rows already written are kept; the rest are dropped
 	// and the caller is told, so a truncated day is not mistaken for a complete one.
@@ -927,6 +930,10 @@ func (w *fillChainWriter) writeChunk(chunk []LadderFill) error {
 				w.res.Written++
 				w.res.Bytes += int64(len(payload))
 			} else {
+				// ON CONFLICT means this endpoint+timestamp is already stored.
+				// Count it as existing; a retry after a crash before the ledger
+				// settled is then not mistaken for a recovery of nothing.
+				w.res.Existing++
 				// A retry or another chain already owns this instant, so the
 				// stored chain no longer matches head. Reopen it with a full
 				// ladder on the next stored row.

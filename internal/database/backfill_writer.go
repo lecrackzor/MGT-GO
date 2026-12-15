@@ -55,6 +55,13 @@ func BackfillLadderPayload(profiles map[string]interface{}) []byte {
 	return payload
 }
 
+// BackfillWriteResult reports what a recovery scalar write changed and how many
+// rows it found already on disk with every incoming column present.
+type BackfillWriteResult struct {
+	Written  int
+	Existing int
+}
+
 // WriteBackfillScalars inserts only the timestamps a day does not already have.
 // An existing row is never updated: ON CONFLICT DO NOTHING, so live data always
 // wins over recovered data.
@@ -62,8 +69,17 @@ func BackfillLadderPayload(profiles map[string]interface{}) []byte {
 // source is the recovery route the rows came from (RowSourceIntraday or
 // RowSourceEOD) and is stored in each inserted row's src column (MGT-018).
 func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows []BackfillRow, source int) (int, error) {
+	res, err := dw.WriteBackfillScalarsResult(ticker, date, rows, source)
+	return res.Written, err
+}
+
+// WriteBackfillScalarsResult is WriteBackfillScalars plus the count of rows
+// whose timestamp already held every incoming value. Recovery uses Existing to
+// settle a day whose rows were committed just before a crash lost the ledger,
+// when the retry's own writes are all no-ops.
+func (dw *DataWriter) WriteBackfillScalarsResult(ticker string, date time.Time, rows []BackfillRow, source int) (BackfillWriteResult, error) {
 	if len(rows) == 0 {
-		return 0, nil
+		return BackfillWriteResult{}, nil
 	}
 	// Drop placeholder values first, then skip rows that retained no value at
 	// all. Stamping src before the drop turned an all-placeholder sample into a
@@ -93,18 +109,18 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 	}
 	rows = filtered
 	if len(rows) == 0 {
-		return 0, nil
+		return BackfillWriteResult{}, nil
 	}
 	path := dw.getDBPath(ticker, date)
 	db, err := dw.pool.GetConnection(path, false)
 	if err != nil {
 		dw.pool.Discard(path)
-		return 0, fmt.Errorf("failed to open database: %w", err)
+		return BackfillWriteResult{}, fmt.Errorf("failed to open database: %w", err)
 	}
 	// A chunked recovery write can outlive the pool's three-minute idle
 	// timeout; pin the exact handle for the whole write.
 	if err := dw.pinForWrite(path, db); err != nil {
-		return 0, err
+		return BackfillWriteResult{}, err
 	}
 	defer dw.pool.Unpin(path)
 
@@ -119,32 +135,33 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 		}
 	}
 	if err := dw.ensureSchema(db, path, columns); err != nil {
-		return 0, fmt.Errorf("failed to ensure schema: %w", err)
+		return BackfillWriteResult{}, fmt.Errorf("failed to ensure schema: %w", err)
 	}
 
 	// Short transactions so a long recovery pass never holds the file for the
 	// whole download.
 	const chunkSize = 5000
-	inserted := 0
+	inserted, existing := 0, 0
 	for start := 0; start < len(rows); start += chunkSize {
 		end := start + chunkSize
 		if end > len(rows) {
 			end = len(rows)
 		}
-		written, err := dw.insertBackfillChunk(db, rows[start:end])
+		written, present, err := dw.insertBackfillChunk(db, rows[start:end])
 		inserted += written
+		existing += present
 		if err != nil {
 			dw.pool.Discard(path)
-			return inserted, err
+			return BackfillWriteResult{Written: inserted, Existing: existing}, err
 		}
 	}
-	return inserted, nil
+	return BackfillWriteResult{Written: inserted, Existing: existing}, nil
 }
 
-func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, error) {
+func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, int, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return 0, fmt.Errorf("failed to begin transaction: %w", err)
+		return 0, 0, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -162,13 +179,13 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 	}
 	sort.Strings(signatures)
 
-	inserted := 0
+	inserted, existing := 0, 0
 	for _, signature := range signatures {
 		keys := strings.Split(signature, "\x00")
 		insertSQL, cleanKeys := insertMissingSQL(keys)
 		stmt, err := tx.Prepare(insertSQL)
 		if err != nil {
-			return 0, fmt.Errorf("failed to prepare backfill statement: %w", err)
+			return 0, 0, fmt.Errorf("failed to prepare backfill statement: %w", err)
 		}
 		for _, row := range groups[signature] {
 			args := make([]interface{}, 0, len(cleanKeys)+1)
@@ -179,10 +196,16 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 			result, err := stmt.Exec(args...)
 			if err != nil {
 				stmt.Close()
-				return 0, fmt.Errorf("failed to insert recovered row at %v: %w", row.Timestamp, err)
+				return 0, 0, fmt.Errorf("failed to insert recovered row at %v: %w", row.Timestamp, err)
 			}
-			if count, err := result.RowsAffected(); err == nil && count > 0 {
-				inserted++
+			if count, err := result.RowsAffected(); err == nil {
+				if count > 0 {
+					inserted++
+				} else {
+					// ON CONFLICT found the timestamp already present with
+					// nothing missing: the archive row is already on disk.
+					existing++
+				}
 			}
 		}
 		stmt.Close()
@@ -190,9 +213,9 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 	if err := tx.Commit(); err != nil {
 		// The caller discards the pooled handle on this error; a failed COMMIT
 		// can leave the transaction open on it.
-		return 0, fmt.Errorf("failed to commit recovered rows: %w", err)
+		return 0, 0, fmt.Errorf("failed to commit recovered rows: %w", err)
 	}
-	return inserted, nil
+	return inserted, existing, nil
 }
 
 // insertMissingSQL inserts only the named columns and leaves an existing
