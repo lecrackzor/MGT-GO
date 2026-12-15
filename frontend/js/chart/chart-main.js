@@ -1724,6 +1724,9 @@ function captureWindow() {
                                 const stale = lwSeriesByEndpoint[endpoint];
                                 if (stale) { try { stale.setData([]); } catch (e) {} }
                             }
+                            delete lastValueByEndpoint[endpoint];
+                            const staleEntry = lwSeriesList.find((e) => e.endpoint === endpoint);
+                            if (staleEntry) staleEntry.lastTime = null;
                             continue;
                         }
                         const lastValue = previousLastValueByEndpoint[endpoint];

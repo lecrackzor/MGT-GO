@@ -939,6 +939,10 @@ async function saveTickerOrder() {
         if (settings) {
             saveSettingsToCache(settings);
             broadcastSettings(settings);
+        } else {
+            // The order is committed; tell other windows even when the reload
+            // failed, or a later Settings save can restore the old order.
+            broadcastSettings({ TickerOrder: order });
         }
     } catch (error) {
         console.error('[Ticker Order] Error saving order:', error);
@@ -1531,7 +1535,10 @@ async function loadAvailableDates() {
 // Handle date change
 async function onDateChanged(dateStr) {
     selectedDate = dateStr;
-    
+    // Invalidate any in-flight poll: its result belongs to the old date and
+    // must not paint under the new selection. The call below queues a refresh
+    // if the poll is still busy.
+    tickerUpdateGeneration++;
     // Refresh ticker table with new date
     await updateTickerData();
 }

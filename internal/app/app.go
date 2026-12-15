@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -784,14 +785,18 @@ func (a *App) CompleteSetup(apiKey string, subscriptionTiers []string, initialTi
 	return nil
 }
 
+// ErrInvalidProfileLayers marks a client-supplied layer set that is incomplete
+// or empty, so the HTTP layer can answer 400 instead of reporting a save error.
+var ErrInvalidProfileLayers = errors.New("invalid profile layers")
+
 // UpdateProfileLayers saves which ladders chart-data mode should collect.
 func (a *App) UpdateProfileLayers(layers map[string]bool) error {
 	if len(layers) == 0 {
-		return fmt.Errorf("profile layers are required")
+		return fmt.Errorf("%w: profile layers are required", ErrInvalidProfileLayers)
 	}
 	for _, id := range config.ProfileLayerIDs {
 		if _, ok := layers[id]; !ok {
-			return fmt.Errorf("missing profile layer %q", id)
+			return fmt.Errorf("%w: missing profile layer %q", ErrInvalidProfileLayers, id)
 		}
 	}
 	return a.mutateSettings(func(current *config.Settings) error {
@@ -937,101 +942,98 @@ func (a *App) saveSettingsLocked(settings *config.Settings) error {
 
 	a.debugPrint("Settings saved successfully", "app")
 
-	// Reload settings to ensure consistency
+	// Reload settings to ensure consistency. A reload failure does not undo the
+	// save: use the saved snapshot as canonical so runtime components and the
+	// ticker lists do not stay on pre-save values until restart.
 	reloadedSettings, err := a.settingsManager.LoadSettings()
 	if err != nil {
 		a.debugPrint(fmt.Sprintf("WARNING: Failed to reload settings after save: %v", err), "error")
-		// Still apply new API key to runtime so poller uses it even if reload failed
-		if saveAPIKey && settings.APITKey != "" {
-			a.applyRuntimeSettings(settings)
-			a.debugPrint(fmt.Sprintf("SaveSettings: Updated API key after reload failure (length: %d)", len(settings.APITKey)), "app")
+		reloadedSettings = settings
+	}
+	// Preserve API key in reloaded settings when it wasn't written to file (normal save)
+	if reloadedSettings.APITKey == "" && settings.APITKey != "" {
+		reloadedSettings.APITKey = settings.APITKey
+		a.debugPrint(fmt.Sprintf("SaveSettings: Restored API key in reloaded settings (length: %d)", len(reloadedSettings.APITKey)), "app")
+	}
+	a.settingsManager.SetSettings(reloadedSettings)
+	a.applyRuntimeSettings(reloadedSettings)
+	a.debugPrint("SaveSettings: Updated runtime settings", "app")
+
+	// Debug: Log reloaded ticker configs
+	a.debugPrint(fmt.Sprintf("SaveSettings: Reloaded settings has %d ticker configs", len(reloadedSettings.TickerConfigs)), "app")
+	for ticker, config := range reloadedSettings.TickerConfigs {
+		refreshRateStr := "nil"
+		if config.RefreshRateMs != nil {
+			refreshRateStr = fmt.Sprintf("%d", *config.RefreshRateMs)
+		}
+		a.debugPrint(fmt.Sprintf("SaveSettings: Reloaded ticker %s - CollectionEnabled=%v, Display=%v, Priority=%v, RefreshRateMs=%v",
+			ticker, config.CollectionEnabled, config.Display, config.Priority, refreshRateStr), "app")
+	}
+
+	// Update enabled tickers - always check if they changed (not just length).
+	// Live tickers drive the scheduler; the full set detects a newly enabled
+	// archive-only ticker so backfill can start immediately.
+	newEnabledTickers := getLiveTickers(reloadedSettings)
+	newCollectionTickers := getEnabledTickers(reloadedSettings)
+	a.debugPrint(fmt.Sprintf("SaveSettings: live tickers %d: %v", len(newEnabledTickers), newEnabledTickers), "app")
+
+	// Check if tickers actually changed (compare sets, not just length).
+	oldTickersSet := make(map[string]bool, len(a.enabledTickers))
+	for _, ticker := range a.enabledTickers {
+		oldTickersSet[ticker] = true
+	}
+	addedTickers := make([]string, 0)
+	for _, ticker := range newEnabledTickers {
+		if !oldTickersSet[ticker] {
+			addedTickers = append(addedTickers, ticker)
+		}
+	}
+	tickersChanged := len(addedTickers) > 0 || len(newEnabledTickers) != len(a.enabledTickers)
+
+	// Newly enabled for collection (live or archive-only) should kick off a
+	// backfill so a weekend enable recovers the last session right away.
+	addedCollection := make([]string, 0)
+	oldCollectionSet := make(map[string]bool, len(a.collectionTickers))
+	for _, ticker := range a.collectionTickers {
+		oldCollectionSet[ticker] = true
+	}
+	for _, ticker := range newCollectionTickers {
+		if !oldCollectionSet[ticker] {
+			addedCollection = append(addedCollection, ticker)
+		}
+	}
+
+	if tickersChanged {
+		a.debugPrint(fmt.Sprintf("Enabled tickers changed: %v -> %v", a.enabledTickers, newEnabledTickers), "app")
+		a.enabledTickers = newEnabledTickers
+		if a.scheduler != nil {
+			a.scheduler.SetEnabledTickers(newEnabledTickers)
+		}
+		if a.perTickerScheduler != nil {
+			a.perTickerScheduler.UpdateTickers(newEnabledTickers)
+			a.debugPrint(fmt.Sprintf("PerTickerScheduler: Updated to %d enabled tickers", len(newEnabledTickers)), "app")
+		}
+		// Also update the query planner via the coordinator
+		if a.coordinator != nil {
+			a.coordinator.UpdateEnabledTickers(newEnabledTickers)
+			a.debugPrint(fmt.Sprintf("Coordinator: Updated enabled tickers to %d", len(newEnabledTickers)), "app")
 		}
 	} else {
-		// Preserve API key in reloaded settings when it wasn't written to file (normal save)
-		if reloadedSettings.APITKey == "" && settings.APITKey != "" {
-			reloadedSettings.APITKey = settings.APITKey
-			a.debugPrint(fmt.Sprintf("SaveSettings: Restored API key in reloaded settings (length: %d)", len(reloadedSettings.APITKey)), "app")
-		}
-		a.settingsManager.SetSettings(reloadedSettings)
-		a.applyRuntimeSettings(reloadedSettings)
-		a.debugPrint("SaveSettings: Updated runtime settings", "app")
+		a.debugPrint(fmt.Sprintf("Enabled tickers unchanged: %v", newEnabledTickers), "app")
+	}
 
-		// Debug: Log reloaded ticker configs
-		a.debugPrint(fmt.Sprintf("SaveSettings: Reloaded settings has %d ticker configs", len(reloadedSettings.TickerConfigs)), "app")
-		for ticker, config := range reloadedSettings.TickerConfigs {
-			refreshRateStr := "nil"
-			if config.RefreshRateMs != nil {
-				refreshRateStr = fmt.Sprintf("%d", *config.RefreshRateMs)
-			}
-			a.debugPrint(fmt.Sprintf("SaveSettings: Reloaded ticker %s - CollectionEnabled=%v, Display=%v, Priority=%v, RefreshRateMs=%v",
-				ticker, config.CollectionEnabled, config.Display, config.Priority, refreshRateStr), "app")
-		}
-
-		// Update enabled tickers - always check if they changed (not just length).
-		// Live tickers drive the scheduler; the full set detects a newly enabled
-		// archive-only ticker so backfill can start immediately.
-		newEnabledTickers := getLiveTickers(reloadedSettings)
-		newCollectionTickers := getEnabledTickers(reloadedSettings)
-		a.debugPrint(fmt.Sprintf("SaveSettings: live tickers %d: %v", len(newEnabledTickers), newEnabledTickers), "app")
-
-		// Check if tickers actually changed (compare sets, not just length).
-		oldTickersSet := make(map[string]bool, len(a.enabledTickers))
-		for _, ticker := range a.enabledTickers {
-			oldTickersSet[ticker] = true
-		}
-		addedTickers := make([]string, 0)
-		for _, ticker := range newEnabledTickers {
-			if !oldTickersSet[ticker] {
-				addedTickers = append(addedTickers, ticker)
-			}
-		}
-		tickersChanged := len(addedTickers) > 0 || len(newEnabledTickers) != len(a.enabledTickers)
-
-		// Newly enabled for collection (live or archive-only) should kick off a
-		// backfill so a weekend enable recovers the last session right away.
-		addedCollection := make([]string, 0)
-		oldCollectionSet := make(map[string]bool, len(a.collectionTickers))
-		for _, ticker := range a.collectionTickers {
-			oldCollectionSet[ticker] = true
-		}
-		for _, ticker := range newCollectionTickers {
-			if !oldCollectionSet[ticker] {
-				addedCollection = append(addedCollection, ticker)
-			}
-		}
-
-		if tickersChanged {
-			a.debugPrint(fmt.Sprintf("Enabled tickers changed: %v -> %v", a.enabledTickers, newEnabledTickers), "app")
-			a.enabledTickers = newEnabledTickers
-			if a.scheduler != nil {
-				a.scheduler.SetEnabledTickers(newEnabledTickers)
-			}
-			if a.perTickerScheduler != nil {
-				a.perTickerScheduler.UpdateTickers(newEnabledTickers)
-				a.debugPrint(fmt.Sprintf("PerTickerScheduler: Updated to %d enabled tickers", len(newEnabledTickers)), "app")
-			}
-			// Also update the query planner via the coordinator
-			if a.coordinator != nil {
-				a.coordinator.UpdateEnabledTickers(newEnabledTickers)
-				a.debugPrint(fmt.Sprintf("Coordinator: Updated enabled tickers to %d", len(newEnabledTickers)), "app")
-			}
-		} else {
-			a.debugPrint(fmt.Sprintf("Enabled tickers unchanged: %v", newEnabledTickers), "app")
-		}
-
-		// A ticker enabled outside market hours has no collected rows and the
-		// live poll is idle, so attempt archive recovery right away instead of
-		// waiting for the next open or the next start. The ledger makes the
-		// pass idempotent and the manager refuses to run two passes at once.
-		a.collectionTickers = newCollectionTickers
-		if len(addedCollection) > 0 && a.backfillManager != nil {
-			a.debugPrint(fmt.Sprintf("Backfill: %d ticker(s) newly enabled, attempting archive recovery", len(addedCollection)), "backfill")
-			if a.addBackground() {
-				go func() {
-					defer a.bgWG.Done()
-					a.backfillAfterEnable()
-				}()
-			}
+	// A ticker enabled outside market hours has no collected rows and the
+	// live poll is idle, so attempt archive recovery right away instead of
+	// waiting for the next open or the next start. The ledger makes the
+	// pass idempotent and the manager refuses to run two passes at once.
+	a.collectionTickers = newCollectionTickers
+	if len(addedCollection) > 0 && a.backfillManager != nil {
+		a.debugPrint(fmt.Sprintf("Backfill: %d ticker(s) newly enabled, attempting archive recovery", len(addedCollection)), "backfill")
+		if a.addBackground() {
+			go func() {
+				defer a.bgWG.Done()
+				a.backfillAfterEnable()
+			}()
 		}
 	}
 

@@ -126,10 +126,10 @@ func syncUserTimer(t userTimer, enabled bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(servicePath, []byte(t.serviceUnit()), 0o644); err != nil {
+	if err := writeUnitAtomic(servicePath, []byte(t.serviceUnit())); err != nil {
 		return err
 	}
-	if err := os.WriteFile(timerPath, []byte(t.timerUnit()), 0o644); err != nil {
+	if err := writeUnitAtomic(timerPath, []byte(t.timerUnit())); err != nil {
 		return err
 	}
 	if out, err := systemctlUser("daemon-reload"); err != nil {
@@ -140,6 +140,36 @@ func syncUserTimer(t userTimer, enabled bool) error {
 	}
 	if out, err := systemctlUser("restart", t.name+".timer"); err != nil {
 		return fmt.Errorf("start %s: %w (%s)", t.description, err, out)
+	}
+	return nil
+}
+
+// writeUnitAtomic writes one unit file via a synced temp sibling and rename, so
+// a crash between the two writes cannot leave a truncated unit that systemd
+// loads at the next boot.
+func writeUnitAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }

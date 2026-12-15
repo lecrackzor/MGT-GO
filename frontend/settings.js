@@ -204,6 +204,16 @@ function renderTickers(settings) {
 
     syncBulkControls();
 
+    // renderAll rebuilds the rows; reapply the active search term so the table
+    // still matches the search box after Save or Reset.
+    const search = $('ticker-search');
+    if (search && search.value) {
+        const term = search.value.toLowerCase();
+        tbody.querySelectorAll('tr[data-ticker]').forEach((tr) => {
+            tr.style.display = tr.dataset.ticker.toLowerCase().includes(term) ? '' : 'none';
+        });
+    }
+
     // drag reorder
     let dragRow = null;
     let dragMoved = false;
@@ -796,6 +806,12 @@ function wireFooter() {
             console.error('[Settings] Reset saved, but reload failed:', reloadErr);
         }
         if (fresh) { currentSettings = fresh; renderAll(fresh); }
+        else {
+            // The reset was saved; keep the committed snapshot as the clean
+            // state instead of leaving the pre-reset form to overwrite it.
+            currentSettings = settings;
+            renderAll(settings);
+        }
         clearDirty();
         broadcast(settings);
         setSavedFlash();

@@ -420,6 +420,16 @@ rows were deleted or rewritten by hand).
     backup/swap guard, concurrent-migration lock, orphan-backup marker,
     per-field ledger merge, Windows trim roots, multi-entry prior cache, and
     spool/expansion limits.
+  - Command Code platform/UI R24: a failed post-save reload publishes the saved
+    snapshot to runtime components and ticker lists; the date selector
+    invalidates an in-flight ticker poll; a reload failure still broadcasts a
+    committed ticker order and keeps the committed Reset snapshot; cleared
+    level-history series drop their last value/time; systemd unit writes are
+    synced and atomic; profile-layer validation errors are 400 while storage
+    errors stay 500; the ticker search filter survives `renderAll`. Deferred:
+    zip/gzip/JSON expansion and spool budgets, task/unit definition refresh,
+    profile time labels, timeout wrappers for Wails bindings/chart polls, and a
+    standalone full-reload cycle.
 
 ## Verification
 
@@ -484,6 +494,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R21 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R24 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
