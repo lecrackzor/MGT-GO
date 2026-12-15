@@ -204,6 +204,16 @@ export function GetProfile(ticker, dateStr, atStr, endpointsStr) {
  * The API key is omitted. Internal callers use settingsManager.GetSettings.
  * @returns {$CancellablePromise<config$0.Settings | null>}
  */
+/**
+ * DebugEnabled reports the current debug flag without cloning the whole
+ * settings tree. The chart-data route polls often, and RedactedSettings does a
+ * YAML marshal/unmarshal per call.
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function DebugEnabled() {
+    return $Call.ByID(2954989705);
+}
+
 export function GetSettings() {
     return $Call.ByID(3897981034).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType6($result);

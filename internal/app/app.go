@@ -842,6 +842,17 @@ func (a *App) GetSettings() *config.Settings {
 	return config.RedactedSettings(a.settingsManager.GetSettings())
 }
 
+// DebugEnabled reports the current debug flag without cloning the whole
+// settings tree. The chart-data route polls often, and RedactedSettings does a
+// YAML marshal/unmarshal per call.
+func (a *App) DebugEnabled() bool {
+	if a.settingsManager == nil {
+		return false
+	}
+	settings := a.settingsManager.GetSettings()
+	return settings != nil && settings.EnableDebug
+}
+
 // SaveTickerOrder updates only the ticker display order. The main window used
 // to send a full settings snapshot read before the Settings window saved; that
 // stale copy overwrote the other window's fields. This touches one field from

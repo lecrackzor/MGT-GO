@@ -8,6 +8,9 @@ export function installCrosshair(live) {
     // since the previous rendered sample, tracked per endpoint.
     let infoBoxPinned = false;
     const previousInfoValues = new Map();
+    // A date rollover or an empty reset starts a new delta baseline; keeping
+    // the old map showed a bogus delta against the previous session.
+    live.resetCrosshairDelta = function () { previousInfoValues.clear(); };
 
     function infoDeltaFor(endpoint, val) {
         if (typeof val !== 'number' || !isFinite(val)) return '';

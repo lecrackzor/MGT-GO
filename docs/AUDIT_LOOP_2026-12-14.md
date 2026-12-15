@@ -376,6 +376,17 @@ rows were deleted or rewritten by hand).
     remain or a close fails. Deferred: task/unit definition refresh on
     scheduled-only upgrades, an aggregate spool budget, and compressed/JSON
     expansion limits.
+  - Command Code platform/UI R20: the main ticker and header polls are
+    single-flight so a slow batch cannot be superseded by every tick; a running
+    Windows archive task is not replaced at startup; recovered level columns
+    feed the Information panel; profile and clock fetches carry abort timeouts
+    under their single-flight locks; a post-save reload failure is reported as
+    saved and a load failure disables Save/Reset; crosshair deltas reset on a
+    date change or empty response; a filtered-empty chart clears its cache;
+    chart-data debug uses a lightweight flag (new `DebugEnabled` binding); the
+    archive checkbox keeps its preference while EOD recovery is off. Deferred:
+    full task/unit definition comparison and refresh, profile time-label
+    settings, and the R19 compression/spool limits.
 
 ## Verification
 
@@ -427,6 +438,10 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
+- R20 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass (including the new binding); the
+  archive pass settled 59/59 and exited 0, `mgt-audit` reported zero warnings,
+  the verifier 59/59 and no nonempty WAL remained.
 
 ## Remaining audit notes
 

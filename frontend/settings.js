@@ -358,8 +358,10 @@ function syncArchiveTaskAvailability() {
     const eod = $('eod-backfill-enabled');
     const box = $('archive-task-enabled');
     if (!eod || !box) return;
+    // Keep the saved preference; the backend already refuses to install the
+    // task while EOD recovery is off. Clearing it here lost the preference on a
+    // temporary uncheck/recheck.
     box.disabled = !eod.checked;
-    if (!eod.checked) box.checked = false;
 }
 
 // Show the on-disk size of the day folders, matching a directory listing.
@@ -466,7 +468,7 @@ function collect(settings) {
     settings.IntradayBackfillIntervalMinutes = (!isNaN(intervalMin) && intervalMin >= 1) ? intervalMin : 30;
     const minGap = parseInt($('intraday-fill-min-gap').value, 10);
     settings.IntradayFillMinGapSeconds = (!isNaN(minGap) && minGap >= 1) ? minGap : 45;
-    settings.ArchiveTaskEnabled = $('eod-backfill-enabled').checked && $('archive-task-enabled').checked;
+    settings.ArchiveTaskEnabled = $('archive-task-enabled').checked;
     settings.ArchiveTaskTime = archiveClockOrDefault($('archive-task-time').value, '17:15');
 
     // tickers
@@ -561,7 +563,14 @@ async function save() {
 
         // Save through the backend, then re-read the canonical (redacted) settings.
         await App.SaveSettings(settings);
-        const fresh = await App.GetSettings();
+        // A reload failure after a successful save must not be reported as a
+        // failed save; the write already committed, so close the window.
+        let fresh = null;
+        try {
+            fresh = await App.GetSettings();
+        } catch (reloadErr) {
+            console.error('[Settings] Saved, but reload failed:', reloadErr);
+        }
         if (fresh) {
             currentSettings = fresh;
             renderAll(fresh);
@@ -664,6 +673,16 @@ async function init() {
         renderAll(currentSettings);
     } catch (e) {
         console.error('[Settings] Failed to load:', e);
+        // Save and Reset would otherwise write a form built from defaults over
+        // the real config; disable them until the window is reopened.
+        const saveBtn = $('save');
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = 'Load failed';
+        }
+        const resetBtn = $('reset-defaults');
+        if (resetBtn) resetBtn.disabled = true;
+        alert('Settings could not be loaded. Reopen the window to retry.');
     }
 }
 

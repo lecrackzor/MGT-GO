@@ -1219,6 +1219,7 @@ function captureWindow() {
                     lastValueByEndpoint = {};
                     lastSpotValue = null;
                     lastSpotChange = null;
+                    if (live && typeof live.resetCrosshairDelta === 'function') live.resetCrosshairDelta();
                     const chg = document.querySelector('#spot-readout .spot-chg');
                     if (chg) chg.textContent = '';
                     refreshMarketHoursLocal();
@@ -1495,6 +1496,10 @@ function captureWindow() {
                     } catch (e) {}
                     updateHeaderDate();
                     resetEmptyChartOverlays();
+                    // Same cleanup as the fully empty response: the next
+                    // incremental no-rows branch must not claim data exists.
+                    chartDataCache = null;
+                    lastChartTimestamp = null;
                     statusEl.textContent = 'No data in session';
                     statusEl.className = '';
                     return;
@@ -2017,6 +2022,7 @@ function captureWindow() {
                 }
                 lastSpotValue = null;
                 lastSpotChange = null;
+                if (live && typeof live.resetCrosshairDelta === 'function') live.resetCrosshairDelta();
             }
 
             async function pollRequestCount() {

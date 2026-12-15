@@ -1017,8 +1017,14 @@ async function updateFeedHealth() {
     chip.title = d.title;
 }
 
+let headerStatusBusy = false;
+
 // Update the header's API request counter and backfill chip.
 async function updateHeaderStatus() {
+    // Serialize the polls: out-of-order responses used to overwrite newer chips.
+    if (headerStatusBusy) return;
+    headerStatusBusy = true;
+    try {
     try {
         const res = await fetch('/api/request-count', { cache: 'no-store' });
         if (res.ok) {
@@ -1082,6 +1088,9 @@ async function updateHeaderStatus() {
     // retained days that are not complete, so a capped day from yesterday stays
     // visible after today's pass runs.
     await updateIncompleteBadge(document.getElementById('incomplete-chip'));
+    } finally {
+        headerStatusBusy = false;
+    }
 }
 
 let headerStatusInterval = null;
@@ -1145,8 +1154,14 @@ function startPeriodicUpdates() {
 const loggedNoData = new Set();
 
 let tickerUpdateGeneration = 0;
+let tickerUpdateBusy = false;
 
 async function updateTickerData() {
+    // One poll in flight: a batch slower than the 1 s timer used to be
+    // superseded by every next tick, so the table never updated.
+    if (tickerUpdateBusy) return;
+    tickerUpdateBusy = true;
+    try {
     const generation = ++tickerUpdateGeneration;
     try {
         const tickers = await getEnabledTickersCached();
@@ -1214,6 +1229,9 @@ async function updateTickerData() {
         });
     } catch (error) {
         console.error('Error updating ticker data:', error);
+    }
+    } finally {
+        tickerUpdateBusy = false;
     }
 }
 

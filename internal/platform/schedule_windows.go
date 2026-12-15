@@ -203,6 +203,18 @@ func scheduledTaskExists(name string) bool {
 	return hiddenCommand("schtasks", "/Query", "/TN", name).Run() == nil
 }
 
+// scheduledTaskRunning reports whether the named task is currently executing.
+// Replacing a running task stops it, so a startup refresh must not recreate the
+// archive task while its pass is retrying.
+func scheduledTaskRunning(name string) bool {
+	out, err := hiddenCommand("schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	text := strings.ToLower(string(out))
+	return strings.Contains(text, "status:") && strings.Contains(text, "running")
+}
+
 const archiveTaskName = "Market Terminal Gexbot Archive"
 
 // SyncArchive registers or removes the headless archive task. It starts the
@@ -211,6 +223,11 @@ const archiveTaskName = "Market Terminal Gexbot Archive"
 func SyncArchive(enabled bool, timeStr string) error {
 	if !enabled {
 		return deleteScheduledTask(archiveTaskName, "archive")
+	}
+	if scheduledTaskExists(archiveTaskName) && scheduledTaskRunning(archiveTaskName) {
+		// The pass is active (it retries through 19:00); replacing the task
+		// would stop it. Refresh on the next startup when it is idle.
+		return nil
 	}
 	exe, err := os.Executable()
 	if err != nil {

@@ -146,7 +146,7 @@ func main() {
 			level := strings.ToLower(logData.Level)
 			logIt := level == "warn" || level == "warning" || level == "error"
 			if !logIt {
-				if s := appInstance.GetSettings(); s != nil && s.EnableDebug {
+				if appInstance.DebugEnabled() {
 					logIt = true
 				}
 			}
@@ -359,10 +359,7 @@ func main() {
 		if strings.HasPrefix(r.URL.Path, "/api/chart-data/") {
 			// Per-request logging only when debugging - chart windows poll this
 			// endpoint every 1.5s and the log lines add up fast
-			httpDebug := false
-			if s := appInstance.GetSettings(); s != nil {
-				httpDebug = s.EnableDebug
-			}
+			httpDebug := appInstance.DebugEnabled()
 
 			// Parse path: /api/chart-data/{ticker}/{date}
 			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/chart-data/"), "/")

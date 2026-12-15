@@ -93,6 +93,16 @@ function gateLayerBox(box) {
 const hoverState = { hits: [], space: '' };
 const PREF_KEY = 'profile-view';
 
+// Bound a fetch that drives a single-flight lock: one hung request otherwise
+// wedges profile updates or the replay clock until reload.
+async function fetchWithTimeout(url, options, timeoutMs) {
+    const opts = Object.assign({}, options || {});
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        opts.signal = AbortSignal.timeout(timeoutMs || 15000);
+    }
+    return fetch(url, opts);
+}
+
 // View choices belong to the chart window (one window per ticker), not to the
 // market date currently shown in it. Older builds also appended the date.
 export function chartPrefsKey(ticker) {
@@ -1177,7 +1187,7 @@ export function installProfile(live) {
         query.push('endpoints=' + encodeURIComponent(names.join(',')));
         url += '?' + query.join('&');
         try {
-            const res = await fetch(url);
+            const res = await fetchWithTimeout(url, {}, 15000);
             if (!res.ok) throw new Error('profile ' + res.status);
             const data = await res.json();
             if (mine !== requestId) return;
@@ -2735,6 +2745,15 @@ function priceField(payload, key) {
     return n;
 }
 
+// Recovered snapshots carry level columns at the top level; the ladder payload
+// may have no major-level fields. The canvas already prefers those columns, and
+// the Information panel must show the same values.
+function snapshotLevel(data, payload, field) {
+    const direct = data && data[field] != null ? Number(data[field]) : null;
+    if (direct != null && Number.isFinite(direct) && direct !== 0) return direct;
+    return priceField(payload, field);
+}
+
 function snapshotSpot(data) {
     if (!data) return null;
     const direct = numberOr(data.spot, null);
@@ -2858,13 +2877,13 @@ function renderMetrics(column, data, dte, layerOn, dateStr) {
         const zeroRaw = data ? numberOr(data.zero_gamma, priceField(payload, 'zero_gamma')) : null;
         const zero = zeroRaw === 0 ? null : zeroRaw;
         section.appendChild(metricRow('zero gamma', zero == null ? null : formatLevel(zero), ZERO_MARK, 'price level where GEX by strike is neutral. gamma flip'));
-        section.appendChild(metricRow('major call gamma', priceField(payload, 'major_pos_vol') == null ? null : formatLevel(priceField(payload, 'major_pos_vol')), '#2BE05C', 'peak call gamma by volume. call wall'));
-        section.appendChild(metricRow('major put gamma', priceField(payload, 'major_neg_vol') == null ? null : formatLevel(priceField(payload, 'major_neg_vol')), neg, 'peak put gamma by volume. put wall'));
+        section.appendChild(metricRow('major call gamma', snapshotLevel(data, payload, 'major_pos_vol') == null ? null : formatLevel(snapshotLevel(data, payload, 'major_pos_vol')), '#2BE05C', 'peak call gamma by volume. call wall'));
+        section.appendChild(metricRow('major put gamma', snapshotLevel(data, payload, 'major_neg_vol') == null ? null : formatLevel(snapshotLevel(data, payload, 'major_neg_vol')), neg, 'peak put gamma by volume. put wall'));
         const net = field(payload, 'sum_gex_vol');
         section.appendChild(metricRow('net gex', net == null ? null : formatNet(net), net != null && net < 0 ? neg : '#2BE05C', 'sum of all call and put GEX'));
         const oi = metricSection('open interest', 'Open interest is the morning print. It is calculated once near the open and stays fixed while volume keeps ticking.');
-        oi.appendChild(metricRow('major call gamma', priceField(payload, 'major_pos_oi') == null ? null : formatLevel(priceField(payload, 'major_pos_oi')), '#00942A', 'peak call gamma by OI. call wall'));
-        oi.appendChild(metricRow('major put gamma', priceField(payload, 'major_neg_oi') == null ? null : formatLevel(priceField(payload, 'major_neg_oi')), '#940D0D', 'peak put gamma by OI. put wall'));
+        oi.appendChild(metricRow('major call gamma', snapshotLevel(data, payload, 'major_pos_oi') == null ? null : formatLevel(snapshotLevel(data, payload, 'major_pos_oi')), '#00942A', 'peak call gamma by OI. call wall'));
+        oi.appendChild(metricRow('major put gamma', snapshotLevel(data, payload, 'major_neg_oi') == null ? null : formatLevel(snapshotLevel(data, payload, 'major_neg_oi')), '#940D0D', 'peak put gamma by OI. put wall'));
         const oiNet = field(payload, 'sum_gex_oi');
         oi.appendChild(metricRow('net gex', oiNet == null ? null : formatNet(oiNet), oiNet != null && oiNet < 0 ? '#940D0D' : '#00942A', 'sum of all call and put GEX'));
         const change = metricSection('max change');
@@ -2876,8 +2895,8 @@ function renderMetrics(column, data, dte, layerOn, dateStr) {
         const payload = profiles[endpointFor(spec, dte)] || null;
         const neg = '#FF0000';
         const section = metricSection('state');
-        section.appendChild(metricRow('major call gamma', priceField(payload, 'major_pos_vol') == null ? null : formatLevel(priceField(payload, 'major_pos_vol')), '#2BE05C', 'peak call gamma by volume. call wall'));
-        section.appendChild(metricRow('major put gamma', priceField(payload, 'major_neg_vol') == null ? null : formatLevel(priceField(payload, 'major_neg_vol')), neg, 'peak put gamma by volume. put wall'));
+        section.appendChild(metricRow('major call gamma', snapshotLevel(data, payload, 'major_pos_vol') == null ? null : formatLevel(snapshotLevel(data, payload, 'major_pos_vol')), '#2BE05C', 'peak call gamma by volume. call wall'));
+        section.appendChild(metricRow('major put gamma', snapshotLevel(data, payload, 'major_neg_vol') == null ? null : formatLevel(snapshotLevel(data, payload, 'major_neg_vol')), neg, 'peak put gamma by volume. put wall'));
         const net = field(payload, 'sum_gex_vol');
         section.appendChild(metricRow('net gex', net == null ? null : formatNet(net), net != null && net < 0 ? neg : '#2BE05C', 'sum of all call and put GEX'));
         const change = metricSection('max change');
@@ -2893,10 +2912,10 @@ function renderMetrics(column, data, dte, layerOn, dateStr) {
         const longSide = spec.id === 'gamma';
         const longLabel = longSide ? 'major long gamma' : 'major positive ' + spec.label.toLowerCase();
         const shortLabel = longSide ? 'major short gamma' : 'major negative ' + spec.label.toLowerCase();
-        const longPrice = priceField(payload, longSide ? 'major_long_gamma' : 'major_positive');
-        const shortPrice = priceField(payload, longSide ? 'major_short_gamma' : 'major_negative');
-        const longShown = longPrice != null ? longPrice : priceField(payload, 'major_long_gamma');
-        const shortShown = shortPrice != null ? shortPrice : priceField(payload, 'major_short_gamma');
+        const longPrice = snapshotLevel(data, payload, longSide ? 'major_long_gamma' : 'major_positive');
+        const shortPrice = snapshotLevel(data, payload, longSide ? 'major_short_gamma' : 'major_negative');
+        const longShown = longPrice != null ? longPrice : snapshotLevel(data, payload, 'major_long_gamma');
+        const shortShown = shortPrice != null ? shortPrice : snapshotLevel(data, payload, 'major_short_gamma');
         section.appendChild(metricRow(longLabel, longShown == null ? null : formatLevel(longShown), '#00FFFF'));
         section.appendChild(metricRow(shortLabel, shortShown == null ? null : formatLevel(shortShown), '#AE4AD5'));
         blocks.push(section);
@@ -4174,7 +4193,7 @@ export function installStandaloneProfile() {
         query.push('endpoints=' + encodeURIComponent(names.join(',')));
         url += '?' + query.join('&');
         try {
-            const res = await fetch(url);
+            const res = await fetchWithTimeout(url, {}, 15000);
             if (!res.ok) throw new Error('profile ' + res.status);
             const data = await res.json();
             if (mine !== requestId) return;
@@ -4286,7 +4305,7 @@ export function installStandaloneProfile() {
         const mine = ++clockGeneration;
         if (followSession) {
             try {
-                const res = await fetch('/api/market-date');
+                const res = await fetchWithTimeout('/api/market-date', {}, 5000);
                 if (mine !== clockGeneration) return;
                 if (res.ok) {
                     const body = await res.json();
@@ -4334,7 +4353,7 @@ export function installStandaloneProfile() {
         let url = '/api/chart-data/' + encodeURIComponent(ticker) + '/' + encodeURIComponent(date);
         if (since) url += '?since=' + encodeURIComponent(since);
         try {
-            const res = await fetch(url);
+            const res = await fetchWithTimeout(url, {}, 15000);
             if (mine !== clockGeneration) return;
             if (!res.ok) return;
             const data = await res.json();
