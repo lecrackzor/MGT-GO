@@ -40,10 +40,10 @@ const (
 	// gigabytes per session. Unlimited is opt-in with a positive override.
 	DefaultEODMaxLadderMB = 200
 
-	// DefaultMinFreeGB is the free-space floor. Below it the archive pass does
-	// not start, so a full disk stops collection instead of filling up. A
-	// configured 0 or negative value uses this default.
-	DefaultMinFreeGB = 20
+	// DefaultMinFreeGB is the free-space floor applied when the user asks for
+	// one. It is 0: the floor is off unless the user turns it on with a positive
+	// number of gigabytes, so a new install is never held back by disk space.
+	DefaultMinFreeGB = 0
 
 	// DefaultAssumedLimitPerMin is the request ceiling the scheduler assumes
 	// when the API sends no X-RateLimit-Limit header. Without it a poll can run

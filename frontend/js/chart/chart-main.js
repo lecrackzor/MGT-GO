@@ -2,7 +2,7 @@ import { logToBackend, setChartDebug } from '../shared/logging.js';
 import { describeHealth } from '../shared/health.js';
 import { getDefaultChartColors, datasetLabelsFromMetadata, priceScaleTag, isChartColorOffValue } from '../shared/series.js';
 import { splitSegmentsToLwArrays, SegmentPrimitive, segmentPairsToLineDataWithGaps, HorizontalSegmentsPaneView } from './series.js';
-import { optimizeDataPoints, getMarketDate, getMarketHoursLocal, filterToMarketHours } from './data.js';
+import { optimizeDataPoints, getMarketDate, getMarketHoursLocal, getMarketHoursET, marketSessionBounds, filterToMarketHours } from './data.js';
 import { installZoom } from './zoom.js';
 import { installCrosshair } from './crosshair.js';
 import { installProfile, chartProfileFields, readChartPrefs, chartPrefsKey } from './profile.js';
@@ -1141,7 +1141,30 @@ function captureWindow() {
         // Incremental chart data: cache and last timestamp for same ticker/date (avoid full rescan each poll)
         let chartDataCache = null;
         let lastChartTimestamp = null;
+        let lastFullChartFetchAt = 0;
+        let marketOpenFromServer = null;
+        // A full reload periodically picks up rows inserted below the cache
+        // tail: intraday gap recovery and historical-majors fills update older
+        // bars that the ?since= endpoint will never return.
+        const CHART_FULL_RELOAD_MS = 60 * 1000;
         const CHART_CACHE_CAP = 30000;
+        const CHART_CACHE_KEYS = ['timestamp', 'spot', 'zero_gamma', 'major_pos_vol', 'major_neg_vol', 'major_call_gamma', 'major_put_gamma', 'major_long_gamma', 'major_short_gamma', 'major_positive', 'major_negative', 'major_pos_oi', 'major_neg_oi'];
+        // Fingerprint of the cache tail plus window start so an updated last
+        // bar or a cap-driven window shift is redrawn even when point count is
+        // unchanged.
+        function chartCacheSignature(cache) {
+            if (!cache || !Array.isArray(cache.timestamp) || cache.timestamp.length === 0) return '';
+            const n = cache.timestamp.length;
+            let sig = n + '|' + cache.timestamp[0] + '|' + cache.timestamp[n - 1];
+            for (const key of CHART_CACHE_KEYS) {
+                if (key === 'timestamp') continue;
+                if (Array.isArray(cache[key]) && cache[key].length > 0) {
+                    const tailIndex = Math.min(n - 1, cache[key].length - 1);
+                    sig += '|' + key + ':' + cache[key][tailIndex];
+                }
+            }
+            return sig;
+        }
         // How many points we've already applied to the chart (after filter+optimize). Append-only path only pushes new points.
         let chartAppliedPointCount = 0;
         
@@ -1158,12 +1181,18 @@ function captureWindow() {
                 if (currentChartDateStr && currentChartDateStr !== dateStr) {
                     chartDataCache = null;
                     lastChartTimestamp = null;
+                    lastFullChartFetchAt = 0;
                     chartAppliedPointCount = 0;
                     initialZoomSet = false;
                     lwSeriesList.forEach((e) => { try { chart.removeSeries(e.series); } catch (err) {} });
                     lwSeriesList = [];
                     lwSeriesByEndpoint = {};
                     lastValueByEndpoint = {};
+                    lastSpotValue = null;
+                    lastSpotChange = null;
+                    const chg = document.querySelector('#spot-readout .spot-chg');
+                    if (chg) chg.textContent = '';
+                    refreshMarketHoursLocal();
                 }
                 currentChartDateStr = dateStr;
                 currentChartPrefs = loadChartPrefs(ticker, dateStr);
@@ -1178,11 +1207,12 @@ function captureWindow() {
                     }
                 }
                 let url = `/api/chart-data/${ticker}/${dateStr}`;
-                if (chartDataCache && chartDataCache.ticker === ticker && chartDataCache.dateStr === dateStr && lastChartTimestamp != null) {
+                const fullReloadDue = Date.now() - lastFullChartFetchAt >= CHART_FULL_RELOAD_MS;
+                if (!fullReloadDue && chartDataCache && chartDataCache.ticker === ticker && chartDataCache.dateStr === dateStr && lastChartTimestamp != null) {
                     url += `?since=${lastChartTimestamp}`;
                     await logToBackend('info', `[Chart] Incremental fetch: ${url} (market date: ${dateStr})`);
                 } else {
-                    await logToBackend('info', `[Chart] Fetching data from: ${url} (market date: ${dateStr})`);
+                    await logToBackend('info', `[Chart] Full refresh: ${url} (market date: ${dateStr})`);
                 }
                 
                 const response = await fetch(url);
@@ -1199,6 +1229,7 @@ function captureWindow() {
                 
                 let data = await response.json();
                 if (myUpdateId !== chartUpdateId) return;
+                if (data && data.incremental !== true) lastFullChartFetchAt = Date.now();
                 await logToBackend('info', `[Chart] Received data: timestamp=${data?.timestamp?.length || 0}, spot=${data?.spot?.length || 0}, zero_gamma=${data?.zero_gamma?.length || 0}, major_pos_vol=${data?.major_pos_vol?.length || 0}, major_neg_vol=${data?.major_neg_vol?.length || 0}, dateStr=${data?.dateStr || 'N/A'}, incremental=${!!data?.incremental}`);
                 // The loader excluded rows that fall outside this date's session.
                 // Say so in the header instead of silently dropping them.
@@ -1206,6 +1237,9 @@ function captureWindow() {
                 
                 // Chart data is READ-ONLY: the API only returns data from the database; we never write back.
                 // Incremental merge: append new rows to in-memory cache only; cap size by dropping oldest.
+                let chartDataChanged = true;
+                let incrementalTailChanged = false;
+                let incrementalWindowShifted = false;
                 if (data && data.incremental === true && chartDataCache && chartDataCache.ticker === ticker && chartDataCache.dateStr === dateStr) {
                     if (!Array.isArray(data.timestamp) || data.timestamp.length === 0) {
                         // No new rows; keep existing chart and cache, but still apply a style toggle.
@@ -1216,8 +1250,29 @@ function captureWindow() {
                         }
                         return;
                     }
-                    const keys = ['timestamp', 'spot', 'zero_gamma', 'major_pos_vol', 'major_neg_vol', 'major_call_gamma', 'major_put_gamma', 'major_long_gamma', 'major_short_gamma', 'major_positive', 'major_negative', 'major_pos_oi', 'major_neg_oi'];
+                    const beforeIncrementalSignature = chartCacheSignature(chartDataCache);
+                    const keys = CHART_CACHE_KEYS;
+                    // A column that did not exist at the first full load has an
+                    // empty array. Pad it to the timestamp length before appending,
+                    // or its new values would align with the oldest bars.
+                    for (const key of keys) {
+                        if (key === 'timestamp') continue;
+                        if (!Array.isArray(chartDataCache[key])) chartDataCache[key] = [];
+                        while (chartDataCache[key].length < chartDataCache.timestamp.length) {
+                            chartDataCache[key].push(null);
+                        }
+                    }
                     if (Number(data.timestamp[0]) === Number(lastChartTimestamp)) {
+                        const oldLastIdx = chartDataCache.timestamp.length - 1;
+                        for (const key of keys) {
+                            if (key === 'timestamp') continue;
+                            const oldVal = Array.isArray(chartDataCache[key]) ? chartDataCache[key][oldLastIdx] : undefined;
+                            const newVal = Array.isArray(data[key]) ? data[key][0] : undefined;
+                            if (oldVal !== newVal) {
+                                incrementalTailChanged = true;
+                                break;
+                            }
+                        }
                         for (const key of keys) {
                             if (Array.isArray(chartDataCache[key]) && chartDataCache[key].length > 0) {
                                 chartDataCache[key].pop();
@@ -1234,13 +1289,18 @@ function captureWindow() {
                         for (const key of keys) {
                             if (Array.isArray(chartDataCache[key])) chartDataCache[key] = chartDataCache[key].slice(drop);
                         }
+                        incrementalWindowShifted = true;
                     }
                     lastChartTimestamp = chartDataCache.timestamp[chartDataCache.timestamp.length - 1];
+                    chartDataChanged = chartCacheSignature(chartDataCache) !== beforeIncrementalSignature;
                     data = chartDataCache;
-                    await logToBackend('info', `[Chart] Merged incremental: ${data.timestamp.length} points, lastTs=${lastChartTimestamp}`);
+                    await logToBackend('info', `[Chart] Merged incremental: ${data.timestamp.length} points, lastTs=${lastChartTimestamp}, changed=${chartDataChanged}`);
                 } else if (data && data.incremental !== true && data.timestamp && Array.isArray(data.timestamp) && data.timestamp.length > 0) {
                     chartDataCache = { ticker, dateStr, timestamp: [...data.timestamp], spot: data.spot ? [...data.spot] : [], zero_gamma: data.zero_gamma ? [...data.zero_gamma] : [], major_pos_vol: data.major_pos_vol ? [...data.major_pos_vol] : [], major_neg_vol: data.major_neg_vol ? [...data.major_neg_vol] : [], major_call_gamma: data.major_call_gamma ? [...data.major_call_gamma] : [], major_put_gamma: data.major_put_gamma ? [...data.major_put_gamma] : [], major_long_gamma: data.major_long_gamma ? [...data.major_long_gamma] : [], major_short_gamma: data.major_short_gamma ? [...data.major_short_gamma] : [], major_positive: data.major_positive ? [...data.major_positive] : [], major_negative: data.major_negative ? [...data.major_negative] : [], major_pos_oi: data.major_pos_oi ? [...data.major_pos_oi] : [], major_neg_oi: data.major_neg_oi ? [...data.major_neg_oi] : [] };
                     lastChartTimestamp = data.timestamp[data.timestamp.length - 1];
+                    // This response is a complete snapshot; never take the
+                    // append-only path, which would skip corrected older bars.
+                    incrementalWindowShifted = true;
                 }
                 if (typeof live.noteChartClock === 'function') live.noteChartClock();
                 
@@ -1251,27 +1311,13 @@ function captureWindow() {
                     statusEl.textContent = 'No data available';
                     statusEl.className = '';
                     
-                    // Still set x-axis to market hours even with no data
-                    const marketHoursLocal = await getMarketHoursLocal();
-                    await logToBackend('info', `[Chart] Market hours from API: ${marketHoursLocal.open} - ${marketHoursLocal.close}`);
-                    
-                    // Create date at midnight in local timezone
-                    // dateStr is in format "YYYY-MM-DD", so we append "T00:00:00" to create local midnight
-                    let chartDate = new Date(dateStr + 'T00:00:00');
-                    if (isNaN(chartDate.getTime())) {
-                        await logToBackend('warn', `[Chart] Failed to parse dateStr: ${dateStr}, using current date`);
-                        chartDate = new Date();
-                    }
-                    chartDate.setHours(0, 0, 0, 0);
-                    await logToBackend('info', `[Chart] Chart date (local midnight): ${chartDate.toISOString()} (local: ${chartDate.toLocaleString()})`);
-                    
-                    const [openHour, openMin] = marketHoursLocal.open.split(':').map(Number);
-                    const [closeHour, closeMin] = marketHoursLocal.close.split(':').map(Number);
-                    const xAxisMin = new Date(chartDate);
-                    xAxisMin.setHours(openHour, openMin, 0, 0);
-                    const xAxisMax = new Date(chartDate);
-                    xAxisMax.setHours(closeHour, closeMin, 0, 0);
-                    
+                    // Still set x-axis to this date's ET session even with no data.
+                    const marketHoursET = await getMarketHoursET(dateStr);
+                    const sessionBounds = marketSessionBounds(dateStr, marketHoursET);
+                    await logToBackend('info', `[Chart] Market hours from API: ${marketHoursET.open} - ${marketHoursET.close}`);
+                    const xAxisMin = sessionBounds.open;
+                    const xAxisMax = sessionBounds.close;
+
                     await logToBackend('info', `[Chart] Setting x-axis for empty data: ${xAxisMin.toLocaleTimeString()} - ${xAxisMax.toLocaleTimeString()}`);
                     await logToBackend('info', `[Chart] X-axis min ISO: ${xAxisMin.toISOString()}, max ISO: ${xAxisMax.toISOString()}`);
                     await logToBackend('info', `[Chart] X-axis min local: ${xAxisMin.toLocaleString()}, max local: ${xAxisMax.toLocaleString()}`);
@@ -1282,8 +1328,13 @@ function captureWindow() {
                     lwSeriesList = [];
                     lwSeriesByEndpoint = {};
                     lastValueByEndpoint = {};
+                    lastSpotValue = null;
+                    lastSpotChange = null;
                     if (segmentPrimitive) { try { segmentPrimitive.clearAll(); } catch (e) {} }
                     if (!segmentPrimitiveAttachedToPane) useSegmentPrimitive = false;
+                    updateHeaderDate();
+                    updateSpotReadout();
+                    if (crosshairInfoBox) crosshairInfoBox.style.display = 'none';
                     const fromT = dateToLWTime(xAxisMin);
                     const toT = dateToLWTime(xAxisMax);
                     chartDataMinTime = fromT;
@@ -1304,9 +1355,10 @@ function captureWindow() {
                     return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp);
                 });
                 
-                // Get market hours in local timezone for filtering
-                const marketHoursLocal = await getMarketHoursLocal();
-                await logToBackend('info', `[Chart] Market hours (local): ${marketHoursLocal.open} - ${marketHoursLocal.close}`);
+                // ET market hours for this chart date (handles early closes and
+                // historical DST in any user timezone).
+                const marketHoursET = await getMarketHoursET(dateStr);
+                await logToBackend('info', `[Chart] Market hours (ET): ${marketHoursET.open} - ${marketHoursET.close}`);
                 
                 // Debug: Log first and last timestamp to diagnose timezone issues
                 if (labels.length > 0) {
@@ -1318,7 +1370,7 @@ function captureWindow() {
                 
                 // Filter data to market hours (9:30 AM - 4:00 PM ET in local time)
                 // Pass dateStr to ensure filtering uses the requested date, not the first timestamp
-                const filtered = await filterToMarketHours(labels, data, marketHoursLocal, dateStr);
+                const filtered = await filterToMarketHours(labels, data, marketHoursET, dateStr);
                 let filteredLabels = filtered.labels;
                 let filteredData = filtered.data;
                 
@@ -1338,35 +1390,13 @@ function captureWindow() {
                 await logToBackend('info', `[Chart] Optimized data keys: ${Object.keys(optimizedData).join(', ')}`);
                 await logToBackend('info', `[Chart] Optimized data lengths: ${Object.keys(optimizedData).map(key => `${key}: ${optimizedData[key]?.length || 0}`).join(', ')}`);
                 
-                // Calculate market hours range for x-axis
-                // Always use the market date from the API, not the current date
-                // Parse dateStr (format: "YYYY-MM-DD") and create a date at midnight in local timezone
-                await logToBackend('info', `[Chart] Market hours from API: ${marketHoursLocal.open} - ${marketHoursLocal.close}`);
-                let chartDate = new Date(dateStr + 'T00:00:00');
-                // If dateStr parsing fails, fall back to first label's date, or current date as last resort
-                if (isNaN(chartDate.getTime())) {
-                    await logToBackend('warn', `[Chart] Failed to parse dateStr: ${dateStr}, using fallback`);
-                    if (optimizedLabels.length > 0 && optimizedLabels[0]) {
-                        chartDate = new Date(optimizedLabels[0]);
-                        chartDate.setHours(0, 0, 0, 0);
-                    } else {
-                        chartDate = new Date();
-                        chartDate.setHours(0, 0, 0, 0);
-                    }
-                } else {
-                    // Ensure we're using local midnight, not UTC
-                    chartDate.setHours(0, 0, 0, 0);
-                }
-                
-                await logToBackend('info', `[Chart] Chart date (local midnight): ${chartDate.toISOString()} (local: ${chartDate.toLocaleString()})`);
-                
-                const [openHour, openMin] = marketHoursLocal.open.split(':').map(Number);
-                const [closeHour, closeMin] = marketHoursLocal.close.split(':').map(Number);
-                const xAxisMin = new Date(chartDate);
-                xAxisMin.setHours(openHour, openMin, 0, 0);
-                const xAxisMax = new Date(chartDate);
-                xAxisMax.setHours(closeHour, closeMin, 0, 0);
-                
+                // Calculate market hours range for x-axis from this date's ET
+                // session instants (early closes, historical DST, any local zone).
+                await logToBackend('info', `[Chart] Market hours (ET) for ${dateStr}: ${marketHoursET.open} - ${marketHoursET.close}`);
+                const sessionBounds = marketSessionBounds(dateStr, marketHoursET);
+                const xAxisMin = sessionBounds.open;
+                const xAxisMax = sessionBounds.close;
+
                 await logToBackend('info', `[Chart] Setting x-axis range: ${xAxisMin.toLocaleTimeString()} - ${xAxisMax.toLocaleTimeString()} (market hours) for date ${dateStr}`);
                 await logToBackend('info', `[Chart] X-axis min ISO: ${xAxisMin.toISOString()}, max ISO: ${xAxisMax.toISOString()}`);
                 await logToBackend('info', `[Chart] X-axis min local: ${xAxisMin.toLocaleString()}, max local: ${xAxisMax.toLocaleString()}`);
@@ -1399,7 +1429,9 @@ function captureWindow() {
                     if (!segmentPrimitiveAttachedToPane) useSegmentPrimitive = false;
                     chartAppliedPointCount = 0;
                 }
-                const appendOnly = canUpdateInPlace && optimizedLabels.length > chartAppliedPointCount;
+                let appendStart = chartAppliedPointCount;
+                if (incrementalTailChanged && appendStart > 0) appendStart -= 1;
+                const appendOnly = canUpdateInPlace && !incrementalWindowShifted && optimizedLabels.length > appendStart;
                 const styleNow = levelHistoryStyle();
                 const levelStyleChanged = appliedLevelHistoryStyle !== styleNow;
                 appliedLevelHistoryStyle = styleNow;
@@ -1425,7 +1457,7 @@ function captureWindow() {
                     } catch (e) {}
                     return;
                 }
-                if (canUpdateInPlace && optimizedLabels.length === chartAppliedPointCount && !levelStyleChanged) {
+                if (canUpdateInPlace && optimizedLabels.length === chartAppliedPointCount && !levelStyleChanged && !chartDataChanged) {
                     statusEl.textContent = `Loaded ${optimizedLabels.length} data points (no new data)`;
                     statusEl.className = '';
                     if (initialZoomSet) firstChartLoadDone = true;
@@ -1455,6 +1487,7 @@ function captureWindow() {
                 let datasetsAdded = 0;
                 const batchPromises = [];
                 for (const endpoint of endpoints) {
+                    if (myUpdateId !== chartUpdateId) return;
                     if (optimizedData[endpoint] && Array.isArray(optimizedData[endpoint]) && optimizedData[endpoint].length > 0) {
                         const valuesLength = optimizedData[endpoint].length;
                         const labelsLength = optimizedLabels.length;
@@ -1557,7 +1590,7 @@ function captureWindow() {
                                 series.applyOptions({ color: colors.border, title: seriesTitle, visible: seriesVisible, lineVisible: !historyScatter, lineWidth: historyScatter ? 0 : 2, lastValueVisible: showValueOnScale });
                             }
                             if (appendOnly && series && !(isLevelHistory && levelStyleChanged)) {
-                                var firstNewTimeSpot = chartAppliedPointCount < optimizedLabels.length ? dateToLWTime(optimizedLabels[chartAppliedPointCount]) : null;
+                                var firstNewTimeSpot = appendStart < optimizedLabels.length ? dateToLWTime(optimizedLabels[appendStart]) : null;
                                 var startIdxSpot = 0;
                                 if (firstNewTimeSpot != null) {
                                     for (var si = 0; si < lwData.length; si++) {
@@ -1603,8 +1636,8 @@ function captureWindow() {
                             } else {
                                 series.applyOptions({ color: colors.border, title: seriesTitle, visible: seriesVisible, lastValueVisible: showValueOnScale });
                             }
-                            if (appendOnly && series && chartAppliedPointCount < labelsToUse.length) {
-                                const firstNewTime = dateToLWTime(labelsToUse[chartAppliedPointCount]);
+                            if (appendOnly && series && appendStart < labelsToUse.length) {
+                                const firstNewTime = dateToLWTime(labelsToUse[appendStart]);
                                 let startIdx = 0;
                                 for (let k = 0; k < segmentPairs.length; k++) {
                                     if (segmentPairs[k].time >= firstNewTime) { startIdx = k; break; }
@@ -1685,8 +1718,8 @@ function captureWindow() {
                                     } else {
                                         seriesFwd.applyOptions({ color: colorsFwd.border, title: seriesTitleFwd, visible: seriesVisibleFwd, lastValueVisible: showValueOnScaleFwd });
                                     }
-                                    if (appendOnly && seriesFwd && chartAppliedPointCount < optimizedLabels.length) {
-                                        var firstNewTimeFwd = dateToLWTime(optimizedLabels[chartAppliedPointCount]);
+                                    if (appendOnly && seriesFwd && appendStart < optimizedLabels.length) {
+                                        var firstNewTimeFwd = dateToLWTime(optimizedLabels[appendStart]);
                                         var startIdxFwd = 0;
                                         for (var fi = 0; fi < lwDataFwd.length; fi++) {
                                             if (lwDataFwd[fi].time >= firstNewTimeFwd) { startIdxFwd = fi; break; }
@@ -1729,8 +1762,8 @@ function captureWindow() {
                                         } else {
                                             seriesFwd.applyOptions({ color: colorsFwd.border, title: seriesTitleFwd, visible: seriesVisibleFwd, lastValueVisible: showValueOnScaleFwd });
                                         }
-                                        if (appendOnly && seriesFwd && chartAppliedPointCount < optimizedLabels.length) {
-                                            const firstNewTime = dateToLWTime(optimizedLabels[chartAppliedPointCount]);
+                                        if (appendOnly && seriesFwd && appendStart < optimizedLabels.length) {
+                                            const firstNewTime = dateToLWTime(optimizedLabels[appendStart]);
                                             let startIdx = 0;
                                             for (let k = 0; k < segmentPairsFwd.length; k++) {
                                                 if (segmentPairsFwd[k].time >= firstNewTime) { startIdx = k; break; }
@@ -1762,6 +1795,7 @@ function captureWindow() {
                 }
                 
                 await Promise.all(batchPromises);
+                if (myUpdateId !== chartUpdateId) return;
 
                 paintLevelHistory();
                 
@@ -1824,9 +1858,21 @@ function captureWindow() {
                 if (el) el.textContent = currentChartDateStr || dateFromURL || 'Live';
             }
 
+            function refreshMarketHoursLocal() {
+                getMarketHoursLocal().then((mh) => {
+                    marketHoursLocal = mh;
+                    updateMarketPill();
+                }).catch(() => {});
+            }
+
             function updateMarketPill() {
                 const pill = document.getElementById('market-state-pill');
                 if (!pill) return;
+                if (marketOpenFromServer === false) {
+                    pill.className = 'pill closed';
+                    pill.textContent = 'Closed';
+                    return;
+                }
                 if (!marketHoursLocal || !marketHoursLocal.open || !marketHoursLocal.close) {
                     pill.className = 'pill';
                     pill.textContent = '—';
@@ -1918,6 +1964,10 @@ function captureWindow() {
                     const res = await fetch('/api/health', { cache: 'no-store' });
                     if (res.ok) payload = await res.json();
                 } catch (e) {}
+                if (payload && typeof payload.market_open === 'boolean') {
+                    marketOpenFromServer = payload.market_open;
+                    updateMarketPill();
+                }
                 const d = describeHealth(payload);
                 const chip = document.getElementById('feed-health-chip');
                 if (chip) {
@@ -1933,11 +1983,8 @@ function captureWindow() {
             }
 
             function setupHeaderReadouts() {
-                getMarketHoursLocal().then((mh) => {
-                    marketHoursLocal = mh;
-                    updateMarketPill();
-                    setInterval(updateMarketPill, 1000);
-                }).catch(() => {});
+                refreshMarketHoursLocal();
+                setInterval(updateMarketPill, 1000);
                 pollRequestCount();
                 setInterval(pollRequestCount, 5000);
                 pollFeedHealth();

@@ -57,6 +57,77 @@ func TestIdleWatchdogKeepsSlowButLiveStream(t *testing.T) {
 	}
 }
 
+// The EOD archive route gets its own, longer idle bound than the intraday
+// stream: the server may need several seconds before it starts sending a large
+// zip. A pause longer than the stream limit but shorter than the archive limit
+// must still succeed, while a stall past the archive limit is still aborted.
+func TestEODArchiveUsesLongerIdleTimeoutThanHistoryStream(t *testing.T) {
+	if archiveReadIdleTimeout <= historyReadIdleTimeout {
+		t.Fatalf("archive idle timeout %v must exceed the stream idle timeout %v", archiveReadIdleTimeout, historyReadIdleTimeout)
+	}
+	const historyLimit = 40 * time.Millisecond
+	const archiveLimit = 250 * time.Millisecond
+	oldHistory := historyReadIdleTimeout
+	historyReadIdleTimeout = historyLimit
+	t.Cleanup(func() { historyReadIdleTimeout = oldHistory })
+
+	archive := buildSingleEntryArchive(t, "SPX/classic/gex_zero/SPX_2026-11-17.json.gz", 1)
+	serve := func(delay time.Duration) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Disposition", `attachment; filename="SPX_2026-11-17.zip"`)
+			w.Header().Set("Content-Type", "application/zip")
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush() // send headers now, body later
+			}
+			time.Sleep(delay)
+			w.Write(archive)
+		}))
+	}
+
+	t.Run("pause past the stream limit is allowed", func(t *testing.T) {
+		server := serve(120 * time.Millisecond)
+		defer server.Close()
+
+		client := NewClient("test-key", func(string, string) {})
+		defer client.Close()
+		client.SetBaseURL(server.URL)
+		client.SetArchiveIdleTimeout(archiveLimit)
+
+		seen := 0
+		if _, err := client.ReadEODArchive(context.Background(), "SPX", "", func(string, HistorySample) error {
+			seen++
+			return nil
+		}); err != nil {
+			t.Fatalf("archive with a %v delay was aborted: %v", 120*time.Millisecond, err)
+		}
+		if seen == 0 {
+			t.Fatal("archive read no samples")
+		}
+	})
+
+	t.Run("stall past the archive limit is aborted", func(t *testing.T) {
+		server := serve(400 * time.Millisecond)
+		defer server.Close()
+
+		client := NewClient("test-key", func(string, string) {})
+		defer client.Close()
+		client.SetBaseURL(server.URL)
+		client.SetArchiveIdleTimeout(archiveLimit)
+
+		started := time.Now()
+		_, err := client.ReadEODArchive(context.Background(), "SPX", "", func(string, HistorySample) error { return nil })
+		if err == nil {
+			t.Fatal("an archive stalled past the idle limit was accepted")
+		}
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want a cancellation from the idle watchdog", err)
+		}
+		if elapsed := time.Since(started); elapsed < archiveLimit {
+			t.Fatalf("aborted after %v, before the %v archive idle limit", elapsed, archiveLimit)
+		}
+	})
+}
+
 // The watchdog's clock starts at the response headers, so a body whose first
 // byte is later than the idle limit must be aborted, and one that arrives just
 // inside it must be accepted. This pins the 5 s boundary from headers to first

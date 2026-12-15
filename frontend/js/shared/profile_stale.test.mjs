@@ -57,3 +57,10 @@ test('fresh layers and a missing snapshot produce no note', () => {
     assert.strictEqual(staleSummary(seenAll(8700), null), null);
     assert.strictEqual(staleSummary(null, AT), null);
 });
+
+test('stale threshold follows the configured ladder cadence', () => {
+    assert.notStrictEqual(staleSummary({ classic_one: AT - 20 }, AT), null);
+    assert.strictEqual(staleSummary({ classic_one: AT - 20 }, AT, 30), null);
+    assert.strictEqual(staleSummary({ classic_one: AT - 40 }, AT, 30), null);
+    assert.notStrictEqual(staleSummary({ classic_one: AT - 70 }, AT, 30), null);
+});

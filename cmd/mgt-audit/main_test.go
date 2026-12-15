@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -13,6 +15,66 @@ import (
 )
 
 // seedChart creates a chart file with the given rows (timestamp, zero_gamma).
+func gzipAuditLadder(t *testing.T, raw string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// Stored ladders are gzip-framed. The keyframe check must decompress them and
+// must cover endpoint_profile_fill2, or a recovered-only day is never audited.
+func TestAuditProfilesChecksCompressedKeyframesAndFill2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "SPX.profiles.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE endpoint_profile (timestamp REAL, endpoint TEXT, payload BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE endpoint_profile_fill2 (timestamp REAL, endpoint TEXT, chain INTEGER, payload BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	delta := gzipAuditLadder(t, `{"_d":1,"_f":2,"n":1}`)
+	keyframe := gzipAuditLadder(t, `{"_f":2,"strikes":[]}`)
+	for _, ts := range []float64{200, 201} {
+		if _, err := db.Exec(`INSERT INTO endpoint_profile VALUES (?, 'classic_zero', ?)`, ts, delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO endpoint_profile_fill2 VALUES (300, 'classic_zero', 1, ?)`, delta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO endpoint_profile_fill2 VALUES (400, 'classic_zero', 2, ?)`, keyframe); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO endpoint_profile_fill2 VALUES (401, 'classic_zero', 2, ?)`, delta); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	rep := auditProfiles(path, "SPX")
+	if rep.Error != "" {
+		t.Fatalf("audit error: %s", rep.Error)
+	}
+	if rep.KeyframeMissing != 2 {
+		t.Fatalf("keyframe_missing = %d, want 2 (live chain + fill2 chain 1)", rep.KeyframeMissing)
+	}
+	if rep.Rows != 5 {
+		t.Fatalf("rows = %d, want 5 across live and fill2 tables", rep.Rows)
+	}
+	if rep.EndpointFill2["classic_zero"] != 3 {
+		t.Fatalf("fill2 rows = %d, want 3", rep.EndpointFill2["classic_zero"])
+	}
+}
+
 func seedChart(t *testing.T, path string, rows []struct{ ts, zg float64 }) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -163,6 +225,49 @@ func TestAuditCleanDay(t *testing.T) {
 	}
 	if rep.MaxGapMs != 1000 {
 		t.Fatalf("max_gap_ms = %d, want 1000", rep.MaxGapMs)
+	}
+}
+
+// A rowid-backed chart stored out of timestamp order must report non_monotonic.
+// The previous ORDER BY timestamp scan could only ever see sorted rows.
+func TestAuditChartDetectsStoredNonMonotonicRows(t *testing.T) {
+	root := t.TempDir()
+	loc := utils.GetMarketTimezone()
+	day := time.Date(2026, 11, 19, 0, 0, 0, 0, loc)
+	dir := filepath.Join(root, "Tickers "+day.Format("01.02.2006"))
+	at := func(s int) float64 { return float64(time.Date(2026, 11, 19, 10, 0, s, 0, loc).Unix()) }
+	seedChart(t, filepath.Join(dir, "SPX.db"), []struct{ ts, zg float64 }{
+		{at(2), 42},
+		{at(1), 42},
+		{at(3), 42},
+	})
+	folders, _ := dayFolders(root)
+	rep := auditChart(filepath.Join(dir, "SPX.db"), "SPX", folders[0])
+	if rep.Error != "" {
+		t.Fatalf("audit error: %s", rep.Error)
+	}
+	if rep.NonMonotonic != 1 {
+		t.Fatalf("non_monotonic = %d, want 1 (10:00:01 was stored after 10:00:02)", rep.NonMonotonic)
+	}
+}
+
+// Gap and empty-chart warnings must reach the summary, not just sit in the
+// per-file report.
+func TestBuildSummaryWarnsOnChartGapsAndEmptyCharts(t *testing.T) {
+	days := []DayReport{
+		{Date: "2026-01-12", Files: []FileReport{
+			{Ticker: "SPX", Kind: "chart", Rows: 10, MaxGapMs: gapWarnMs},
+		}},
+		{Date: "2026-01-13", Files: []FileReport{
+			{Ticker: "SPX", Kind: "chart", Rows: 10, TailGapMs: gapWarnMs + 1},
+		}},
+		{Date: "2026-01-14", Files: []FileReport{
+			{Ticker: "SPX", Kind: "chart", Rows: 0},
+		}},
+	}
+	sum := buildSummary(days)
+	if got := strings.Join(sum.DaysWarning, ","); got != "2026-01-13,2026-01-14" {
+		t.Fatalf("days_with_warnings = %q, want only the tail-gap and empty-chart days", got)
 	}
 }
 
@@ -458,5 +563,35 @@ func TestAuditReportsTailGap(t *testing.T) {
 	}
 	if rep.HeadGapMs != 0 {
 		t.Fatalf("head_gap_ms = %d, want 0 (the first row is at the open)", rep.HeadGapMs)
+	}
+}
+
+func TestGlobMatchAnchorsTrailingLiteral(t *testing.T) {
+	cases := []struct {
+		pattern, value string
+		want           bool
+	}{
+		{"*SPX", "SPX", true},
+		{"*SPX", "SPXFOO", false},
+		{"A*B", "AB", true},
+		{"A*B", "AXBYB", false},
+		{"A*B*", "AXBYB", true},
+		{"SPX", "SPX", true},
+	}
+	for _, tc := range cases {
+		if got := globMatch(tc.pattern, tc.value); got != tc.want {
+			t.Errorf("globMatch(%q,%q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestTickerFilteredDayIsNotCountedAsEmptyFolder(t *testing.T) {
+	sum := buildSummary([]DayReport{{Date: "2026-01-10", hasAnyDB: true}})
+	if len(sum.FoldersNoDB) != 0 {
+		t.Fatalf("filtered day reported as no-db: %v", sum.FoldersNoDB)
+	}
+	sum = buildSummary([]DayReport{{Date: "2026-01-11"}})
+	if len(sum.FoldersNoDB) != 1 || sum.FoldersNoDB[0] != "2026-01-11" {
+		t.Fatalf("truly empty folder not reported: %v", sum.FoldersNoDB)
 	}
 }

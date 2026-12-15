@@ -63,6 +63,13 @@ func (dw *DataWriter) FillMajorLevels(ticker string, date time.Time, levels []Ma
 		dw.pool.Discard(path)
 		return 0, fmt.Errorf("failed to open database: %w", err)
 	}
+	// A full-session fill runs many chunk transactions and can outlive the
+	// pool's idle timeout; pin the exact handle so the reaper cannot close it
+	// mid-fill.
+	if err := dw.pinForWrite(path, db); err != nil {
+		return 0, fmt.Errorf("fill major levels: %w", err)
+	}
+	defer dw.pool.Unpin(path)
 	// An archive-recovered day is written without these columns, and the
 	// schema cache may still hold a claim that this file has them. Forget the
 	// cached column set so the check below looks at the file.
@@ -99,26 +106,28 @@ func (dw *DataWriter) updateMajorLevelChunk(db *sql.DB, levels []MajorLevel) (in
 	}
 	defer tx.Rollback()
 
-	// A stored value wins. Only a NULL column is filled: a stored 0 is a real
-	// level (no long or short gamma at that bar), not "unknown", so refilling
-	// it would rewrite an answer the feed already gave. This keeps the pass
-	// idempotent and lets an all-zero day settle as complete.
+	// A stored non-zero value wins. Both columns are LevelFields, so a stored
+	// 0 is the vendor placeholder (drawn as a gap), not a genuine level; treat
+	// NULL or 0 as missing so legacy v1.3.0 zeros can be repaired from the feed.
+	// The pass stays idempotent because it only ever writes non-zero values or
+	// leaves a missing side NULL.
 	//
 	// A side the feed had no value for arrives as NaN and is written as NULL, so
 	// a later sample can still fill it. Never as 0: a fabricated 0 would be
-	// indistinguishable from a real level and would never be replaced.
+	// indistinguishable from a placeholder.
 	stmt, err := tx.Prepare(`
 		UPDATE ticker_data
 		   SET major_call_gamma = CASE
-		         WHEN major_call_gamma IS NULL THEN ?
+		         WHEN major_call_gamma IS NULL OR major_call_gamma = 0 THEN ?
 		         ELSE major_call_gamma
 		       END,
 		       major_put_gamma = CASE
-		         WHEN major_put_gamma IS NULL THEN ?
+		         WHEN major_put_gamma IS NULL OR major_put_gamma = 0 THEN ?
 		         ELSE major_put_gamma
 		       END
 		 WHERE timestamp = ?
-		   AND ((? AND major_call_gamma IS NULL) OR (? AND major_put_gamma IS NULL))`)
+		   AND ((? AND (major_call_gamma IS NULL OR major_call_gamma = 0))
+		     OR (? AND (major_put_gamma IS NULL OR major_put_gamma = 0)))`)
 	if err != nil {
 		return 0, fmt.Errorf("failed to prepare major level update: %w", err)
 	}

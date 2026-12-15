@@ -59,6 +59,13 @@ func TestAgeGateRejectsStaleSample(t *testing.T) {
 	if got := dcc.rejectSample("SPX", atET(9, 30, 0), atET(9, 32, 0)); got != "" {
 		t.Fatalf("2-min-old sample = %q, want accepted", got)
 	}
+	// A timestamp ahead of fetch beyond the same limit is rejected too.
+	if got := dcc.rejectSample("SPX", atET(9, 33, 0), atET(9, 30, 0)); got != "stale" {
+		t.Fatalf("3-min-future sample = %q, want stale", got)
+	}
+	if got := dcc.rejectSample("SPX", atET(9, 32, 0), atET(9, 30, 0)); got != "" {
+		t.Fatalf("2-min-future sample = %q, want accepted", got)
+	}
 }
 
 // MGT-007: a sample with no vendor timestamp is dropped and counted, never

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,10 +44,9 @@ func TestMajorsPanicKeepsArchiveCounts(t *testing.T) {
 	// Panic on the per-ticker fill only. The end-of-pass catch-up sweep calls
 	// the same store; it is a different code path (not the one under test) and
 	// is left alone so this test isolates processTickerEOD.
-	calls := 0
+	var calls atomic.Int32
 	manager.SetMajorLevelStore(func(context.Context, string, time.Time) (MajorsResult, error) {
-		calls++
-		if calls == 1 {
+		if calls.Add(1) == 1 {
 			panic("boom in majors")
 		}
 		return MajorsResult{}, nil

@@ -87,6 +87,60 @@ export function convertETClockToLocalHHMM(hour, minute, referenceDate = new Date
     return `${String(etInstant.getHours()).padStart(2, '0')}:${String(etInstant.getMinutes()).padStart(2, '0')}`;
 }
 
+function etDateForInstant(instant) {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(instant);
+}
+
+// Convert an ET wall-clock HH:MM on a specific market date to a Date instant.
+// The offset is resolved for that date so historical DST differences are right.
+export function etWallTimeInstant(dateStr, hhmm) {
+    const [hour, minute] = String(hhmm || '').split(':').map(Number);
+    const h = Number.isFinite(hour) ? hour : 9;
+    const m = Number.isFinite(minute) ? minute : 30;
+    const hh = String(h).padStart(2, '0');
+    const mm = String(m).padStart(2, '0');
+    const naive = new Date(`${dateStr}T${hh}:${mm}:00Z`);
+    const offset = getOffsetForZoneAtDate('America/New_York', naive);
+    return new Date(`${dateStr}T${hh}:${mm}:00${offset}`);
+}
+
+// Session bounds as absolute instants for a market date and ET clock hours.
+export function marketSessionBounds(dateStr, hours) {
+    let day = dateStr;
+    if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        day = etDateForInstant(new Date());
+    }
+    return {
+        open: etWallTimeInstant(day, (hours && hours.open) || '09:30'),
+        close: etWallTimeInstant(day, (hours && hours.close) || '16:00'),
+    };
+}
+
+const marketHoursETCache = new Map();
+
+// Market open/close ET clock strings for a specific chart date.
+export async function getMarketHoursET(dateStr) {
+    const key = dateStr || etDateForInstant(new Date());
+    if (marketHoursETCache.has(key)) return marketHoursETCache.get(key);
+    try {
+        const response = await fetch(`/api/market-hours-local?date=${encodeURIComponent(key)}`);
+        if (response.ok) {
+            const data = await response.json();
+            const hours = { open: data.open || '09:30', close: data.close || '16:00' };
+            marketHoursETCache.set(key, hours);
+            return hours;
+        }
+    } catch (error) {
+        await logToBackend('warn', `[Chart] Could not fetch market hours for ${key}: ${error.message || error}`);
+    }
+    return { open: '09:30', close: '16:00' };
+}
+
 // Function to get market hours in local timezone
 export async function getMarketHoursLocal() {
     try {
@@ -114,56 +168,31 @@ export async function getMarketHoursLocal() {
     return { open: localOpen, close: localClose };
 }
 
-// Function to filter data to market hours (9:30 AM - 4:00 PM ET in local time)
-// dateStr parameter is the requested market date (YYYY-MM-DD format) to ensure correct filtering
-export async function filterToMarketHours(labels, data, marketHoursLocal, dateStr) {
-    if (!marketHoursLocal || !labels || labels.length === 0) {
+// Function to filter data to a market date's ET session, working in absolute
+// instants so timezones where the ET session crosses local midnight work too.
+// marketHours are ET clock strings for dateStr; dateStr is the market date.
+export async function filterToMarketHours(labels, data, marketHours, dateStr) {
+    if (!labels || labels.length === 0) {
         return { labels, data };
     }
-    
-    // Parse market hours (HH:MM format)
-    const [openHour, openMin] = marketHoursLocal.open.split(':').map(Number);
-    const [closeHour, closeMin] = marketHoursLocal.close.split(':').map(Number);
-    
-    // IMPORTANT: Use the requested dateStr to determine chart date, NOT labels[0]
-    // This fixes the issue where old timestamps in the database would cause
-    // the filter to use the wrong date, filtering out valid data
-    let chartDate;
-    if (dateStr) {
-        // Parse dateStr (format: "YYYY-MM-DD") and create date at midnight in local timezone
-        chartDate = new Date(dateStr + 'T00:00:00');
-        if (isNaN(chartDate.getTime())) {
-            await logToBackend('warn', `[Chart] filterToMarketHours: Failed to parse dateStr '${dateStr}', falling back to labels[0]`);
-            chartDate = labels[0] ? new Date(labels[0]) : new Date();
-        }
-    } else {
-        // Fallback to labels[0] if no dateStr provided
-        chartDate = labels[0] ? new Date(labels[0]) : new Date();
+    let day = dateStr;
+    if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        day = labels[0] ? etDateForInstant(labels[0]) : etDateForInstant(new Date());
     }
-    chartDate.setHours(0, 0, 0, 0); // Ensure we're at midnight
-    
-    await logToBackend('info', `[Chart] filterToMarketHours: Using chart date ${chartDate.toLocaleDateString()} from ${dateStr ? 'dateStr parameter' : 'labels[0] fallback'}`);
-    
-    const marketOpen = new Date(chartDate);
-    marketOpen.setHours(openHour, openMin, 0, 0);
-    const marketClose = new Date(chartDate);
-    marketClose.setHours(closeHour, closeMin, 0, 0);
-    // When local close is earlier than open (e.g. 02:30 vs 20:00 in IST), close is next calendar day
-    if (marketClose.getTime() <= marketOpen.getTime()) {
-        marketClose.setDate(marketClose.getDate() + 1);
-    }
-    
-    // Filter labels and all data arrays
+    const bounds = marketSessionBounds(day, marketHours || { open: '09:30', close: '16:00' });
+    const marketOpen = bounds.open;
+    const marketClose = bounds.close;
+
+    // Filter labels and all data arrays.
     const filteredLabels = [];
     const filteredData = {};
-    
+
     for (const key in data) {
         filteredData[key] = [];
     }
-    
+
     for (let i = 0; i < labels.length; i++) {
-        const labelTime = new Date(labels[i]);
-        // Check if time is within market hours
+        const labelTime = labels[i] instanceof Date ? labels[i] : new Date(labels[i]);
         if (labelTime >= marketOpen && labelTime <= marketClose) {
             filteredLabels.push(labels[i]);
             for (const key in data) {
@@ -173,7 +202,7 @@ export async function filterToMarketHours(labels, data, marketHoursLocal, dateSt
             }
         }
     }
-    
-    await logToBackend('info', `[Chart] Filtered to market hours: ${filteredLabels.length} points (from ${labels.length})`);
+
+    await logToBackend('info', `[Chart] Filtered to ${day} session: ${filteredLabels.length} points (from ${labels.length})`);
     return { labels: filteredLabels, data: filteredData };
 }

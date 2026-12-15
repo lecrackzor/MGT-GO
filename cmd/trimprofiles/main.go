@@ -4,11 +4,13 @@
 package main
 
 import (
+	"database/sql"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"market-terminal/internal/database"
 )
@@ -78,6 +80,14 @@ func main() {
 	problems := 0
 	for i, src := range files {
 		dst := filepath.Join(*outDir, src)
+		if !insideOut(dst) {
+			fmt.Fprintf(os.Stderr, "[%d/%d] %s: skipped (destination escapes --out)\n", i+1, len(files), src)
+			continue
+		}
+		if database.SamePath(src, dst) {
+			fmt.Fprintf(os.Stderr, "[%d/%d] %s: skipped (destination is the source)\n", i+1, len(files), src)
+			continue
+		}
 		report, err := database.TrimProfileFile(src, dst, *cadence)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s: ERROR %v\n", i+1, len(files), src, err)
@@ -138,7 +148,7 @@ func reportFailed(r *database.TrimReport) bool {
 		return true
 	}
 	for _, ep := range r.Endpoints {
-		if ep.Mismatch || ep.Error != "" {
+		if ep.Mismatch || ep.Error != "" || ep.Unreadable > 0 {
 			return true
 		}
 	}
@@ -150,13 +160,66 @@ func applySwap(src, dst string) error {
 	if _, err := os.Stat(backup); err == nil {
 		return fmt.Errorf("backup already exists: %s", backup)
 	}
+	// A committed row can live only in a sidecar. If either file still has WAL
+	// frames, swapping only the .db file would apply the source's old WAL to the
+	// trimmed database (or lose the trimmed WAL). Refuse rather than corrupt.
+	if err := checkpointForSwap(dst); err != nil {
+		return fmt.Errorf("checkpoint trimmed copy: %w", err)
+	}
+	if err := checkpointForSwap(src); err != nil {
+		return fmt.Errorf("checkpoint source (close the app and archive run first): %w", err)
+	}
+	if err := removeEmptySidecars(src); err != nil {
+		return err
+	}
+	if err := removeEmptySidecars(dst); err != nil {
+		return err
+	}
 	if err := os.Rename(src, backup); err != nil {
 		return err
 	}
 	if err := os.Rename(dst, src); err != nil {
-		// try to put the source back
+		// Put the source back; no sidecars were moved, so this is the original.
 		_ = os.Rename(backup, src)
 		return err
+	}
+	return nil
+}
+
+// checkpointForSwap opens path read-write, verifies a full TRUNCATE checkpoint
+// and closes the handle before any file is renamed.
+func checkpointForSwap(path string) error {
+	db, err := sql.Open("sqlite", database.WritableDSN(path))
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA busy_timeout=10000`); err != nil {
+		return err
+	}
+	return database.CheckpointWAL(db)
+}
+
+// removeEmptySidecars removes zero-length WAL/SHM/journal files. A non-empty
+// sidecar after a verified checkpoint would mean committed data is outside the
+// main file, so the swap is refused.
+func removeEmptySidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		sidecar := path + suffix
+		info, err := os.Stat(sidecar)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Size() > 0 {
+			return fmt.Errorf("%s still holds %d bytes after checkpoint", sidecar, info.Size())
+		}
+		if err := os.Remove(sidecar); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }

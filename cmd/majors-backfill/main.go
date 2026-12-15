@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"market-terminal/internal/api"
 	"market-terminal/internal/backfill"

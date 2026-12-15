@@ -1,3 +1,5 @@
+import { getMarketHoursET } from './data.js';
+
 // One-snapshot profile ladders. The chart load never includes these blobs.
 // On a chart, every visible layer shares that chart's price scale.
 // A detached window keeps its own price scale and a horizontal scale the user can move.
@@ -34,12 +36,11 @@ function dotLabelsFor(layer) {
 // ladder, so the layer is disabled and labelled instead.
 const LAYER_TIERS = {
     classic: ['classic'],
-    state: ['state', 'orderflow'],
-    gamma: ['state', 'orderflow'],
-    delta: ['state', 'orderflow'],
-    // The Gexbot docs put every options-profile greek (delta, gamma, vanna,
-    // charm) behind State or higher. Only the orderflow feed itself needs the
-    // Orderflow package.
+    // Match internal/api/endpoints.go: an Orderflow-only account collects
+    // orderflow/charm/vanna, not state/gamma/delta (those require State).
+    state: ['state'],
+    gamma: ['state'],
+    delta: ['state'],
     vanna: ['state', 'orderflow'],
     charm: ['state', 'orderflow'],
 };
@@ -505,16 +506,21 @@ function ProfilePrimitive() {
 // per-endpoint list rides in the note's tooltip. The threshold mirrors the
 // design: 2x the ladder cadence plus a poll.
 const PROFILE_STALE_LIMIT_SECONDS = 2 * 5 + 2;
-export function staleSummary(layerSeen, atSeconds) {
+export function staleLimitSeconds(sampleSeconds) {
+    const cadence = Number(sampleSeconds);
+    return 2 * (Number.isFinite(cadence) && cadence > 0 ? cadence : 5) + 2;
+}
+export function staleSummary(layerSeen, atSeconds, sampleSeconds) {
     if (!layerSeen || typeof layerSeen !== 'object') return null;
     const at = numberOr(atSeconds, null);
     if (at == null) return null;
+    const limit = staleLimitSeconds(sampleSeconds);
     const stale = [];
     Object.keys(layerSeen).forEach(function (ep) {
         const seen = numberOr(layerSeen[ep], null);
         if (seen == null) return;
         const age = Math.max(0, Math.round(at - seen));
-        if (age > PROFILE_STALE_LIMIT_SECONDS) stale.push({ ep: ep, age: age });
+        if (age > limit) stale.push({ ep: ep, age: age });
     });
     if (!stale.length) return null;
     const groups = new Map();
@@ -581,6 +587,7 @@ export function installProfile(live) {
     } catch (err) {}
     let dte = readProfileDte(live.ticker, live.dateFromURL || '');
     const layersOn = readProfileLayers(live.ticker, live.dateFromURL || '');
+    let profileSampleSeconds = 5;
     let pendingAt = null;
     let followCrosshair = prefs.follow === true;
     let ladderAlign = prefs.align;
@@ -600,6 +607,7 @@ export function installProfile(live) {
     let loadFlight = false;
     let loadQueued = false;
     let cached = null;
+    let lastProfileDate = '';
     const primitive = new ProfilePrimitive();
 
     dteSelect.value = dte;
@@ -609,6 +617,33 @@ export function installProfile(live) {
 
     function profileDate() {
         return live.currentChartDateStr || live.dateFromURL || '';
+    }
+
+    // A chart date rollover invalidates the profile cache and replay state.
+    // Without this, draw() can publish yesterday's ladder against today's chart
+    // and an old in-flight fetch can still pass its request id check.
+    function invalidateProfileForNewDate() {
+        const current = profileDate();
+        if (!current) return false;
+        if (!lastProfileDate) {
+            lastProfileDate = current;
+            return false;
+        }
+        if (lastProfileDate === current) return false;
+        lastProfileDate = current;
+        // The date can change while cached is null or a fetch is in flight;
+        // bump requestId and reset replay even then so an old response cannot
+        // land on the new date.
+        cached = null;
+        lastLiveTs = null;
+        pendingAt = null;
+        requestId++;
+        stopPlay();
+        liveMode = true;
+        sliderIndex = 0;
+        draw();
+        if (profileShown()) schedule();
+        return true;
     }
 
     function layerOn(id) {
@@ -630,18 +665,23 @@ export function installProfile(live) {
         paintLayerChecks(layersBox, layersOn);
         return changed;
     }
+    function applyProfileSettingsFromServer(settings) {
+        const cadence = Number(settings && settings.ProfileSampleSeconds);
+        if (Number.isFinite(cadence) && cadence > 0) profileSampleSeconds = cadence;
+        return applyTiers(settings && settings.APISubscriptionTiers);
+    }
     fetch('/api/settings')
         .then((res) => (res.ok ? res.json() : null))
         .then((settings) => {
             if (!settings) return;
-            if (applyTiers(settings.APISubscriptionTiers)) schedule();
+            if (applyProfileSettingsFromServer(settings)) schedule();
         })
         .catch(() => {});
     try {
         const tierChannel = new BroadcastChannel('market-terminal-settings');
         tierChannel.onmessage = (event) => {
             if (!event.data || event.data.type !== 'settings-updated' || !event.data.settings) return;
-            if (applyTiers(event.data.settings.APISubscriptionTiers)) schedule();
+            if (applyProfileSettingsFromServer(event.data.settings)) schedule();
         };
     } catch (err) {}
 
@@ -814,7 +854,7 @@ export function installProfile(live) {
     }
 
     function noteFor(data, layers) {
-        const stale = staleSummary(data && data.layer_seen, data && data.timestamp);
+        const stale = staleSummary(data && data.layer_seen, data && data.timestamp, profileSampleSeconds);
         const base = noteForBase(data, layers);
         if (!stale) return { text: base, title: '' };
         return {
@@ -880,6 +920,7 @@ export function installProfile(live) {
             return;
         }
         const data = cached.data;
+        ensureSessionClose(Number(data.timestamp), () => draw());
         const layers = buildLayers(data, dte, layerOn);
         if (!layers.length) {
             hoverState.hits = [];
@@ -1086,9 +1127,10 @@ export function installProfile(live) {
         } finally {
             loadFlight = false;
             if (loadQueued) {
+                // A live refresh arriving during a flight has at === pendingAt
+                // (both null); dropping it would lose the newest bar.
                 loadQueued = false;
-                const next = pendingAt;
-                if (next !== at) load(next);
+                load(pendingAt);
             }
         }
     }
@@ -1551,6 +1593,7 @@ export function installProfile(live) {
         schedule();
     };
     live.noteChartClock = function () {
+        if (invalidateProfileForNewDate()) return;
         const times = clock();
         const newest = times.length ? Number(times[times.length - 1]) : null;
         if (liveMode && profileShown() && newest != null && newest !== lastLiveTs) {
@@ -1607,7 +1650,10 @@ export function installProfile(live) {
         draw();
         try {
             const mod = await profileApi();
-            await mod.OpenProfileWindow(live.ticker, profileDate());
+            // A live chart must detach to a live profile window. Passing the
+            // concrete date pins the detached window and stops its rollover.
+            const target = live.dateFromURL ? profileDate() : '';
+            await mod.OpenProfileWindow(live.ticker, target);
         } catch (err) {
             showNote('Could not open the profile window.');
         }
@@ -2306,10 +2352,14 @@ function priorsOf(raw) {
 }
 
 function numberOr(primary, fallback) {
-    const a = Number(primary);
-    if (Number.isFinite(a)) return a;
-    const b = Number(fallback);
-    return Number.isFinite(b) ? b : null;
+    function parse(raw) {
+        if (raw === null || raw === undefined || raw === '') return null;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : null;
+    }
+    const a = parse(primary);
+    if (a !== null) return a;
+    return parse(fallback);
 }
 
 function formatNum(n) {
@@ -2913,7 +2963,37 @@ function weightedIV(raw, spot) {
     return mid * 0.5 + below * 0.25 + above * 0.25;
 }
 
-function secondsUntilClose(unixSeconds) {
+const sessionCloseByDate = new Map();
+const sessionClosePending = new Set();
+
+function etDateForUnix(unixSeconds) {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+    }).format(new Date(unixSeconds * 1000));
+}
+
+// Fetch the close clock for the sample's ET date once; expected-move bands need
+// the early-close 13:00 close, not a fixed 16:00.
+function ensureSessionClose(unixSeconds, onReady) {
+    const ts = Number(unixSeconds);
+    if (!Number.isFinite(ts)) return;
+    const date = etDateForUnix(ts);
+    if (!date || sessionCloseByDate.has(date) || sessionClosePending.has(date)) return;
+    sessionClosePending.add(date);
+    getMarketHoursET(date).then((hours) => {
+        sessionCloseByDate.set(date, hours && hours.close ? hours.close : '16:00');
+        if (typeof onReady === 'function') onReady();
+    }).catch(() => {}).finally(() => {
+        sessionClosePending.delete(date);
+    });
+}
+
+// Seconds from this ET time until that date's session close. closeHHMM is an
+// optional override for tests; production uses the fetched session hours.
+export function secondsUntilClose(unixSeconds, closeHHMM) {
     if (!Number.isFinite(unixSeconds)) return null;
     const parts = new Intl.DateTimeFormat('en-US', {
         timeZone: 'America/New_York',
@@ -2931,12 +3011,15 @@ function secondsUntilClose(unixSeconds) {
     const minute = read('minute');
     const second = read('second');
     if (![hour, minute, second].every((part) => Number.isFinite(part))) return null;
-    return Math.max(0, 16 * 3600 - (hour * 3600 + minute * 60 + second));
+    const close = closeHHMM || sessionCloseByDate.get(etDateForUnix(unixSeconds)) || '16:00';
+    const [closeHour, closeMinute] = String(close).split(':').map(Number);
+    if (!Number.isFinite(closeHour) || !Number.isFinite(closeMinute)) return null;
+    return Math.max(0, closeHour * 3600 + closeMinute * 60 - (hour * 3600 + minute * 60 + second));
 }
 
 function dteDays(dte, payload, unixSeconds) {
     const left = secondsUntilClose(unixSeconds);
-    if (left == null) return null;
+    if (left == null || !(left > 0)) return null;
     if (dte === 'one') {
         const sec = payload ? Number(payload.sec_min_dte) : NaN;
         if (Number.isFinite(sec) && sec > 3600) return sec / 86400;
@@ -4007,6 +4090,7 @@ export function installStandaloneProfile() {
 
     function draw() {
         const data = cached && cached.data;
+        if (data && data.timestamp) ensureSessionClose(Number(data.timestamp), () => draw());
         const layers = data ? buildLayers(data, dte, (id) => !!layersOn[id]) : [];
         const spot = data ? snapshotSpot(data) : null;
         const zero = data ? numberOr(data.zero_gamma, null) : null;
@@ -4025,6 +4109,7 @@ export function installStandaloneProfile() {
             labelX: levelLabelPercent(readChartPrefs(ticker, date)),
         });
         if (data) showNote(noteForStandalone(data, layers, (id) => !!layersOn[id], dte));
+        else showNote('Loading profile…');
         const chartPrefs = readChartPrefs(ticker, date);
         const showInfo = chartPrefs.metricsVisible !== false;
         if (metricsBtn) {
@@ -4090,9 +4175,9 @@ export function installStandaloneProfile() {
         } finally {
             loadFlight = false;
             if (loadQueued) {
+                // Live refreshes arrive with pendingAt null; do not drop them.
                 loadQueued = false;
-                const next = pendingAt;
-                if (next !== at) load(next);
+                load(pendingAt);
             }
         }
     }
@@ -4186,10 +4271,24 @@ export function installStandaloneProfile() {
                         const nextLayers = readProfileLayers(ticker, date);
                         for (const spec of LAYER_SPECS) layersOn[spec.id] = !!nextLayers[spec.id];
                         paintLayerChecks(layersBox, layersOn);
+                        stopPlay();
+                        liveMode = true;
+                        sliderIndex = 0;
+                        requestId++;
                         times = [];
                         cached = null;
                         lastLiveTs = null;
                         pendingAt = null;
+                        priceLo = null;
+                        priceHi = null;
+                        xZoom = 1;
+                        xOrigin = 0.5;
+                        pointer = null;
+                        drag = null;
+                        lastLayout = null;
+                        showNote('Loading profile…');
+                        draw();
+                        schedule();
                     }
                 }
             } catch (err) {}

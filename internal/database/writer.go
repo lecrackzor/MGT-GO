@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -68,8 +69,19 @@ type DataWriter struct {
 	lastCommitted map[string]float64
 	writeErrors   map[string]int64
 
-	queueMu sync.Mutex
-	queues  map[string]*writeQueue
+	queueMu      sync.Mutex
+	queues       map[string]*writeQueue
+	queuesClosed bool
+
+	// asyncMu guards the async flush goroutines started by WriteDataEntry.
+	// Close marks asyncClosed under asyncMu and then waits, so no Add can race
+	// Wait and no flush can run against the pool after it is closed.
+	asyncMu     sync.Mutex
+	asyncClosed bool
+	asyncWG     sync.WaitGroup
+	// closed (guarded by mu) rejects new direct WriteDataEntry calls after
+	// Close has drained the queues and snapshotted the final pending writes.
+	closed bool
 }
 
 // addPlaceholderZeros records n placeholder level zeros for a ticker.
@@ -110,27 +122,38 @@ const writeQueueCap = 64
 type writeQueue struct {
 	ch   chan WriteRequest
 	done chan struct{}
+	wg   sync.WaitGroup
 }
 
 // Enqueue queues a sample for the ticker's single writer goroutine and returns
 // at once. Unlike a fire-and-forget goroutine, writes for a ticker are ordered
 // and a full queue is counted, not silently stacked.
 func (dw *DataWriter) Enqueue(req WriteRequest) {
-	q := dw.writeQueue(req.Ticker)
+	dw.queueMu.Lock()
+	if dw.queuesClosed {
+		dw.queueMu.Unlock()
+		dw.recordWriteError(req.Ticker)
+		dw.logf("error", "writer: queue closed for %s, dropped sample at %.0f", req.Ticker, req.Timestamp)
+		return
+	}
+	q := dw.writeQueueLocked(req.Ticker)
+	// Non-blocking send while holding queueMu: Close sets queuesClosed under the
+	// same lock before closing done, so no send can land after the worker's
+	// final drain.
 	select {
 	case q.ch <- req:
+		dw.queueMu.Unlock()
 	default:
+		dw.queueMu.Unlock()
 		dw.recordWriteError(req.Ticker)
 		dw.logf("error", "writer: queue full for %s, dropped sample at %.0f", req.Ticker, req.Timestamp)
 	}
 }
 
-// writeQueue returns the ticker's queue, starting its worker on first use. The
-// queue lives on the writer, so it is released with it and never shared across
-// instances.
-func (dw *DataWriter) writeQueue(ticker string) *writeQueue {
-	dw.queueMu.Lock()
-	defer dw.queueMu.Unlock()
+// writeQueueLocked returns the ticker's queue, starting its worker on first
+// use. The caller holds queueMu. The queue lives on the writer, so it is
+// released with it and never shared across instances.
+func (dw *DataWriter) writeQueueLocked(ticker string) *writeQueue {
 	if dw.queues == nil {
 		dw.queues = make(map[string]*writeQueue)
 	}
@@ -139,7 +162,11 @@ func (dw *DataWriter) writeQueue(ticker string) *writeQueue {
 	}
 	q := &writeQueue{ch: make(chan WriteRequest, writeQueueCap), done: make(chan struct{})}
 	dw.queues[ticker] = q
-	go dw.runWriteQueue(ticker, q)
+	q.wg.Add(1)
+	go func() {
+		defer q.wg.Done()
+		dw.runWriteQueue(ticker, q)
+	}()
 	return q
 }
 
@@ -370,6 +397,10 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	}
 
 	dw.mu.Lock()
+	if dw.closed {
+		dw.mu.Unlock()
+		return fmt.Errorf("writer is closed")
+	}
 	// Note: We unlock before calling shouldFlush() to avoid deadlock
 	// shouldFlush() needs its own read lock, and we can't hold a write lock while acquiring a read lock
 
@@ -469,7 +500,17 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 	if shouldFlush {
 		dw.logf("writer", "WriteDataEntry: Triggering flush for %s (pending: %d, active: %v, first ever: %v)",
 			ticker, pendingCount, isActive, !hasFlushHistory)
+		dw.asyncMu.Lock()
+		if dw.asyncClosed {
+			// Shutdown is draining: leave the sample in pendingWrites for
+			// Close's final synchronous flush instead of racing the pool close.
+			dw.asyncMu.Unlock()
+			return nil
+		}
+		dw.asyncWG.Add(1)
+		dw.asyncMu.Unlock()
 		go func() {
+			defer dw.asyncWG.Done()
 			if err := dw.FlushTicker(ticker); err != nil {
 				// Count it: this is the live path an active ticker always takes,
 				// and a real failure here must reach the health chip, not just
@@ -973,7 +1014,8 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 	seenStmt, err := tx.Prepare(`
 		INSERT INTO endpoint_seen (endpoint, vendor_ts, fetched_at) VALUES (?, ?, ?)
 		ON CONFLICT(endpoint) DO UPDATE SET
-			vendor_ts = excluded.vendor_ts, fetched_at = excluded.fetched_at
+			vendor_ts = MAX(endpoint_seen.vendor_ts, excluded.vendor_ts),
+			fetched_at = MAX(endpoint_seen.fetched_at, excluded.fetched_at)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare endpoint_seen insert: %w", err)
@@ -984,7 +1026,12 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 		head := heads[endpoint]
 		list := samples[endpoint]
 		if len(list) > 0 {
-			newest := list[len(list)-1].ts
+			newest := list[0].ts
+			for _, sample := range list[1:] {
+				if sample.ts > newest {
+					newest = sample.ts
+				}
+			}
 			if newest <= 0 {
 				newest = fetchedAt
 			}
@@ -1000,6 +1047,19 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 				return err
 			}
 			next = normalizeProfile(next)
+
+			if head.at > 0 && sample.ts < head.at {
+				// Never append a row older than the current chain head: a delta
+				// there would reference a newer keyframe and make that older
+				// instant unreadable.
+				continue
+			}
+			if head.at > 0 && sample.ts == head.at {
+				// Updating the head timestamp in place must emit a full ladder,
+				// not a delta overwriting the existing keyframe row.
+				head.body = nil
+				head.chain = profileKeyframeEvery
+			}
 
 			// The last sample of a forced flush is always stored so a day never
 			// ends on a skipped cadence tick.
@@ -1032,7 +1092,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 			if _, err := stmt.Exec(sample.ts, endpoint, payload); err != nil {
 				tx.Rollback()
 				dw.pool.Discard(path)
-				dw.forgetProfileHeads(path)
+				dw.forgetProfileHeadsLocked(path)
 				return fmt.Errorf("failed to insert profile %s for %s: %w", endpoint, ticker, err)
 			}
 		}
@@ -1073,14 +1133,36 @@ func (dw *DataWriter) cachedProfileHead(key string) (profileHead, bool) {
 // forgetProfileHeads drops cached heads for one file after its handle is
 // discarded, so the next flush reads what is actually on disk.
 func (dw *DataWriter) forgetProfileHeads(path string) {
-	prefix := path + "\x00"
 	dw.profileMu.Lock()
 	defer dw.profileMu.Unlock()
+	dw.forgetProfileHeadsLocked(path)
+}
+
+// forgetProfileHeadsLocked is forgetProfileHeads for a caller already holding
+// profileMu (flushProfiles' error path). Calling the locking form there would
+// self-deadlock the flush goroutine and block Close behind it.
+func (dw *DataWriter) forgetProfileHeadsLocked(path string) {
+	prefix := path + "\x00"
 	for key := range dw.profileHeads {
 		if strings.HasPrefix(key, prefix) {
 			delete(dw.profileHeads, key)
 		}
 	}
+}
+
+// pinForWrite pins the exact pooled handle the caller holds. If the pool
+// discarded and reopened the path between GetConnection and Pin, Pin would
+// otherwise pin the replacement while the caller keeps using the closed handle.
+func (dw *DataWriter) pinForWrite(path string, db *sql.DB) error {
+	pinned := dw.pool.Pin(path)
+	if pinned == nil {
+		return fmt.Errorf("database connection for %s vanished before it could be pinned", path)
+	}
+	if pinned != db {
+		dw.pool.Unpin(path)
+		return fmt.Errorf("database connection for %s was replaced before it could be pinned", path)
+	}
+	return nil
 }
 
 // profileSamples groups the ladder payloads of one batch by endpoint, in
@@ -1106,6 +1188,10 @@ func profileSamples(settings *config.Settings, pending []*PendingWrite) (map[str
 			}
 			samples[endpoint] = append(samples[endpoint], profileSample{write: write, value: write.Profiles[endpoint], ts: ts})
 		}
+	}
+	for endpoint := range samples {
+		list := samples[endpoint]
+		sort.SliceStable(list, func(i, j int) bool { return list[i].ts < list[j].ts })
 	}
 	sort.Strings(order)
 	return samples, order
@@ -1272,6 +1358,22 @@ func mergeProfiles(earlier, later map[string]interface{}) map[string]interface{}
 	return out
 }
 
+// mergeEndpointTS merges per-endpoint vendor timestamps with the same
+// later-wins rule as mergeProfiles.
+func mergeEndpointTS(earlier, later map[string]float64) map[string]float64 {
+	if len(earlier) == 0 {
+		return later
+	}
+	out := make(map[string]float64, len(earlier)+len(later))
+	for key, value := range earlier {
+		out[key] = value
+	}
+	for key, value := range later {
+		out[key] = value
+	}
+	return out
+}
+
 // gzipPools reuse the encoder and its buffer across calls. gzipJSON runs once
 // per ladder per flush; without pooling each call allocated a fresh 32 KB
 // compressor window and a fresh buffer, which dominated the write benchmark's
@@ -1286,6 +1388,12 @@ func gzipJSON(value interface{}) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal profiles: %w", err)
 	}
+	return gzipRaw(payload)
+}
+
+// gzipRaw compresses bytes verbatim. Callers that already hold a normalized
+// payload use this so a second marshal cannot rewrite its whitespace.
+func gzipRaw(payload []byte) ([]byte, error) {
 	buf := gzipBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	gz := gzipWriterPool.Get().(*gzip.Writer)
@@ -1404,8 +1512,11 @@ func (dw *DataWriter) deduplicateWrites(writes []*PendingWrite, tolerance float6
 			timeDiff := sorted[i+1].Timestamp - sorted[i].Timestamp
 			if timeDiff <= tolerance {
 				// Within tolerance - keep the later sample, but do not drop
-				// profile endpoints the later sample did not include.
+				// profile endpoints the later sample did not include. Their
+				// per-endpoint vendor timestamps must be kept too, or the
+				// earlier ladder falls back to the later row time and looks fresh.
 				sorted[i+1].Profiles = mergeProfiles(sorted[i].Profiles, sorted[i+1].Profiles)
+				sorted[i+1].EndpointTS = mergeEndpointTS(sorted[i].EndpointTS, sorted[i+1].EndpointTS)
 				continue
 			}
 		}
@@ -1433,8 +1544,11 @@ func (dw *DataWriter) close() error {
 	close(dw.stopChan)
 	dw.wg.Wait()
 
-	// Drain the per-ticker writer queues, then stop their goroutines.
+	// Stop admitting queued requests, drain every per-ticker worker, then wait
+	// for the async flushes those workers started. Only after both are quiet
+	// can the final pending flush and pool close run without racing them.
 	dw.queueMu.Lock()
+	dw.queuesClosed = true
 	queues := make([]*writeQueue, 0, len(dw.queues))
 	for _, q := range dw.queues {
 		queues = append(queues, q)
@@ -1443,9 +1557,17 @@ func (dw *DataWriter) close() error {
 	for _, q := range queues {
 		close(q.done)
 	}
+	for _, q := range queues {
+		q.wg.Wait()
+	}
+	dw.asyncMu.Lock()
+	dw.asyncClosed = true
+	dw.asyncMu.Unlock()
+	dw.asyncWG.Wait()
 
-	// Flush all pending writes before closing
+	// Reject new direct writes and flush all pending writes before closing.
 	dw.mu.Lock()
+	dw.closed = true
 	tickersToFlush := make([]string, 0, len(dw.pendingWrites))
 	for ticker := range dw.pendingWrites {
 		if len(dw.pendingWrites[ticker]) > 0 {
@@ -1454,10 +1576,15 @@ func (dw *DataWriter) close() error {
 	}
 	dw.mu.Unlock()
 
-	// Flush each ticker synchronously (we're shutting down, so async doesn't matter)
+	// Flush each ticker synchronously (we're shutting down, so async doesn't
+	// matter). Still attempt every ticker and close the pool, but report the
+	// failures instead of claiming a clean shutdown while pending rows were
+	// discarded.
+	var flushErrors []error
 	for _, ticker := range tickersToFlush {
 		if err := dw.flushTicker(ticker, true); err != nil {
 			dw.logf("error", "DataWriter: Warning - failed to flush %s on close: %v", ticker, err)
+			flushErrors = append(flushErrors, fmt.Errorf("flush %s: %w", ticker, err))
 		} else {
 			dw.logf("writer", "DataWriter: Flushed %s on close", ticker)
 		}
@@ -1465,7 +1592,10 @@ func (dw *DataWriter) close() error {
 
 	// Close connection pool (this will checkpoint WAL and close all connections)
 	if err := dw.pool.Close(); err != nil {
-		return fmt.Errorf("failed to close connection pool: %w", err)
+		flushErrors = append(flushErrors, fmt.Errorf("failed to close connection pool: %w", err))
+	}
+	if len(flushErrors) > 0 {
+		return errors.Join(flushErrors...)
 	}
 
 	dw.debugPrint("DataWriter: Closed successfully", "writer")

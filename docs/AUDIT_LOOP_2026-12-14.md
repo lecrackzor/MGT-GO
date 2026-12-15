@@ -1,0 +1,348 @@
+# Audit loop — 2026-12-14
+
+Scope: recovery, ledger, archive scheduling, Linux/Windows platform paths, and
+the audit tools. The loop was: read/measure → fix the smallest complete change →
+run the narrow check → run the full gate and real archive entry point.
+Verification is read-only except for the explicit majors-state repair recorded
+below (the pre-repair ledger was backed up before that repair) and checkpointing
+27 nonempty legacy WAL sidecars into their databases (standard SQLite merge; no
+rows were deleted or rewritten by hand).
+
+## Fixes in this loop
+
+- **Archive spool is disk-backed.** EOD archive temp files use
+  `data_root/.spool`, not the system temp directory (which is tmpfs on this
+  Linux host). Stale files older than six hours are removed; the 10-minute
+  request bound means an active download cannot be selected.
+- **Cross-process recovery lock.** `eod-recovery.lock` beside `eod-state.json`
+  serializes archive recovery and the majors sweep across the GUI and scheduled
+  `--archive-run`. The ledger is reloaded after the lock, so a second process
+  sees settled days instead of re-downloading them.
+- **Resumed recovery accounting.** Committed partial ladders are carried into a
+  retry, the ledger stays visibly unsettled while a day is pending, and the
+  per-day ladder cap counts bytes written by earlier attempts. The fill session
+  reports only committed rows on failure, not the rolled-back tail.
+- **Startup catch-up uses the publication window.** `CatchUp` no longer treats
+  17:00 as published when `EODBackfillTime` is later; it uses the same
+  `archiveSessionServedAt` window as the periodic retry.
+- **Headless archive deadline follows the configured run time.** A start after
+  19:00 ET gets a two-hour retry window instead of an already-past cutoff.
+- **Repeated-failure backoff.** A ticker-day already attempted three times is
+  deferred locally with a capped exponential backoff instead of re-downloading
+  the full archive every fifteen minutes. The publication window is unchanged.
+- **Recovery reports split attempted/recovered/failed/deferred/busy.**
+  The header shows `Backfill: waiting` when the current pass only deferred
+  ticker-days, rather than claiming the pass recovered them.
+- **Linux scheduled services retry a crash.** Both user services carry
+  `Restart=on-failure` / `RestartSec=15s`; systemd's start limit still stops a
+  crash loop.
+- **Audit tools.** `dbcheck` and `mgt-audit` decompress gzip-framed ladders
+  before keyframe checks and audit `endpoint_profile_fill2` as well;
+  `dbcheck` now uses the market-date rollover and immutable read DSN.
+- **Linux scheduling is ET-native.** Scheduled unit files use
+  `OnCalendar=... America/New_York`, so DST and non-US local zones cannot shift
+  the weekday/hour; relative data roots resolve beside the installed Linux
+  binary; services have a bounded restart policy.
+- **Headless archive targets the served session.** A persistent catch-up run no
+  longer treats today's unpublished export as its target after 08:30; it uses
+  the same `archiveSessionServedAt` window as the GUI, applies the disk floor,
+  fills historical majors through the shared `internal/majors` store, and
+  responds to SIGTERM/Ctrl+C. Newly written archive/intraday bars clear an
+  earlier majors-complete record so their levels are actually filled.
+- **UI/report consistency.** Busy/deferred/no-op passes now show meaningful
+  chips; incomplete badges reload cross-process ledger state and reject malformed
+  payloads; Settings cannot crash on a ticker-list error; time fields are
+  validated; `/api/settings` is no-store; the main window seeds and refreshes
+  its settings cache; no-ticker installs still initialize dates/header polling.
+- **Shutdown ordering.** Backfill and major-sync goroutines are registered,
+  cancelled and waited before the writer/API handles close; the pre-quit gap
+  fill participates in the same shutdown group.
+- **Scheduled-start and Windows task cleanup.** A persistent pre-open task
+  launched after the open now exits instead of opening the full terminal;
+  Windows task deletion checks task existence by exit status instead of
+  localized English text. Profile windows replace an existing window when the
+  requested date differs.
+- **Corrupt fill chains self-heal to the legacy mirror.** A bad tagged chain
+  falls back to the full-ladder mirror before returning an error; it is no
+  longer silently ignored while serving stale live data.
+- **Throughput work.** One live-profile query per ticker instead of one
+  connection per endpoint; bounded parallel majors sweep; already-normalized
+  ladders skip a second JSON round-trip; fill2 endpoint/timestamp and legacy
+  endpoint indexes; recovery scalar writes fill NULL columns instead of
+  dropping archive fields on conflict; long scalar/ladder writes pin their pool
+  handles; intraday ladders are written before scalars so a failed scalar write
+  leaves a retryable chart gap; the intraday cap starts from existing day bytes.
+- **AO worker audit loop (database/recovery).** Two independent AO worker
+  audits were run against the current tree and their findings fixed:
+  - legacy profile migration now creates and checkpoints a WAL-mode file (the
+    read-only loader could not open a DELETE-mode migrated file) and recovers a
+    verified `.migrating` orphan after an interrupted migration;
+  - the cached profile path propagates corrupt fill-chain errors instead of
+    serving stale live data, and its freshness fingerprint uses
+    `PRAGMA data_version` plus row/byte totals so same-timestamp rewrites are
+    noticed;
+  - `DataWriter.Close` stops queue intake, drains queue workers and async
+    flushes, then performs the final flush and pool close; `WriteBackfillScalars`
+    no longer counts no-op COALESCE conflicts as recovered rows;
+  - fill-session setup errors release the pool pin (previously leaked), and
+    `FillMajorLevels` pins its handle across a full-session update;
+  - major-level placeholder `0` is treated as missing for refill, matching the
+    read-side LevelField mask, so legacy fabricated zeros can be repaired while
+    the feed still serves them;
+  - `TrimProfileFile` preserves `endpoint_seen`, recreates the fill/fill2
+    indexes, and checks `rows.Err()` in every copy loop;
+  - `endpoint_seen.vendor_ts` is monotonic and takes the batch maximum; write
+    dedup merges earlier `EndpointTS` maps; fill byte-cap checks include the
+    legacy mirror payload;
+  - failed ledger saves now merge the pending per-record mutations over the
+    disk snapshot on reload and persist the merged ledger instead of leaving
+    `dirty` stuck forever; retries no longer clear `pending` progress;
+  - a panic after a committed fill checkpoint records committed progress and an
+    attempt in the ledger; `majors.Store` reports pending rows when the feed
+    returns zero samples; `covered()` recognizes an exact live timestamp;
+    dropped queue entries increment `Report.Tickers`; audit tools share the
+    ingest 60 s clock-skew window and embed `time/tzdata`.
+- **AO worker audit loop (platform/UI).** Fixes from the platform/UI worker:
+  - Profile windows resolve the empty "today" date to the current market date
+    before comparing/storing, so Today↔historical switches replace the window;
+  - the headless archive computes its retry deadline from the actual start,
+    preserving a two-hour window for weekend catch-ups and late same-evening
+    starts (clamped to the archive retry window);
+  - all startup, market-close, enable-backfill and major-sync goroutines are in
+    the shutdown wait group; `recoveryAllowed()` is a pure disk probe so it no
+    longer consumes the gate's one-shot resume transition; `CatchUp` records the
+    15-minute pass throttle;
+  - the majors cache does not set the 10-minute negative flag on transient
+    failures and backs off 15 s between retries; only explicit 400/404 responses
+    mark a ticker unavailable;
+  - Windows scheduled tasks derive local weekdays from ET weekdays and register
+    the local clock variants for ET/local DST offset pairs; the pre-open window
+    gate rejects early/late variants, and Windows tasks carry
+    `RestartOnFailure` (`PT1M`, 3 attempts);
+  - frontend: Settings renders and preserves `TickerOrder`, syncs order via
+    broadcast, skips the error-placeholder row in search/bulk actions and marks
+    drag reorders dirty; the ticker update path null-guards rebuilt cells;
+    malformed incomplete-badge entries are rejected; level averages skip
+    non-finite timestamps and restart warm-up after a gap; `/api/market-hours-local`
+    is no-store.
+- **Second AO audit round (three workers: recovery/DB, platform/UI, broad).**
+  The second pass audited the fixes from the first round and the untouched
+  scheduler/coordinator/loader/chart paths. Additional fixes:
+  - profile replay cache now keys coverage to the pooled `*sql.DB` handle (so a
+    reopened connection's fresh `PRAGMA data_version` cannot match an old
+    entry) and captures `data_version` before the ladder read and verifies it
+    after the coverage read so a concurrent commit cannot poison the cached
+    body; same-length rewrites after a handle reopen are covered;
+  - `stateStore.save` merges unsaved per-record mutations over the latest disk
+    snapshot before writing, `save` epoch prevents a stale `reload` from
+    replacing newer memory, and save pruning no longer mutates memory before
+    the rename succeeds;
+  - fill-cap checks probe existing duplicate rows before declaring `CapHit`;
+    scalar upsert repairs legacy placeholder-zero level/spot cells without
+    counting provenance-only `src` changes; `TrimProfileFile` restores the
+    live `endpoint_profile(endpoint,timestamp)` index; `FillLadderSession.Commit`
+    keeps its pool pin until the transaction commits;
+  - per-endpoint profile samples are sorted by vendor timestamp and stale rows
+    older than the chain head are skipped (and same-timestamp updates emit a
+    full keyframe), preventing unreadable older deltas; profile loads honor
+    session bounds for both sibling and legacy blob rows; `WriteDataEntry`
+    rejects direct writes after shutdown closes; `majors.Store` surfaces a
+    post-fill pending-read error instead of recording `complete`; archive-run
+    checks its deadline before starting each pass and clamps the retry sleep;
+  - scheduled archive time is normalized/clamped to >= 17:00 ET in config and
+    scheduler helpers; `CatchUp` records the throttle only after a pass
+    actually starts, while explicit newly-enabled recovery uses `CatchUpForced`
+    to bypass an idle throttle (but not a busy/running one);
+  - Windows scheduled triggers now sample the real ET weekday launches across
+    the upcoming year and emit only reachable local clock/weekday pairs, so
+    ET-aligned zones get one pre-open/archive trigger instead of impossible
+    extra clocks; the pre-open gate rejects early/late DST variants;
+  - scheduler ticker loops wake at the next open instead of polling every 60 s
+    across the open, and `Wait` joins loop goroutines before in-flight fetches;
+  - `recoveryAllowed()` uses a non-mutating gate probe; `AttachProfileToChart`
+    tracks chart dates and replaces a chart showing another date; profile/chart
+    URLs use the resolved date;
+  - chart session bounds/filtering use exact ET-date instants (early closes and
+    non-US timezones), `/api/market-hours-local` accepts `?date=`, chart
+    incremental updates detect changed tail/cache-window changes instead of
+    early-returning on point count, `numberOr(null, ...)` preserves null,
+    Orderflow-only tier gating matches Go's endpoint lists (Gamma/Delta require
+    State), and major-level sync skips polls when no Ninja key is configured.
+- **WAL durability and audit visibility.** Root cause of stale audit NULL counts
+  on older days: the app closed the writer before the read-only loader, so the
+  writer's `TRUNCATE` checkpoint returned busy and committed rows stayed only in
+  `.db-wal` files that immutable audit tools cannot read. Shutdown now closes
+  the loader first. The 27 nonempty WAL sidecars already on disk were
+  checkpointed (0 failures); the 2026-12-11 audit NULL count dropped from
+  142,798 to 393, matching the data. `--archive-run` now leaves zero nonempty
+  WAL files. `--archive-run` still flushes and checkpoints on exit.
+
+- **Third AO audit round (platform/UI worker, round 3).** Fixes from the
+  platform/UI worker's third-pass report:
+  - chart normal-data x-axis now uses the chart date's ET session bounds
+    (`marketSessionBounds(dateStr, marketHoursET)`) instead of the racing
+    local-hours fetch and local midnight; an historical chart no longer errors
+    when `marketHoursLocal` is still null;
+  - "today" chart windows omit the resolved `&date=` URL parameter again so
+    `chart-main.js` follows the 08:30 ET rollover (the window key still stores
+    the resolved date for AttachProfileToChart);
+  - State profile gating no longer includes Orderflow (`state: ['state']`),
+    matching the Go endpoint map; wizard and settings tier text now state that
+    Orderflow covers orderflow/charm/vanna and gamma/delta require State;
+  - `EODBackfillTime` is clamped to >=17:00 ET on load, save and new-config
+    creation just like `ArchiveTaskTime`, and the settings UI clamps both clocks;
+  - `SaveWindowDimensions` creating a new config clears env-only in-memory keys
+    before writing while keeping them in memory; legacy localStorage caches
+    carrying only `NinjaAPIKey` are now rewritten redacted too;
+  - majors-cache waiters suppress a transient refresh error when cached samples
+    exist, and prune ordering uses the last attempt completion time so a fresh
+    failed no-sample entry keeps its 15 s backoff instead of being evicted at
+    the cache cap;
+  - the feed-health chip ages every live ticker in the payload (the backend now
+    includes the expected live ticker list) and names stalled tickers instead of
+    masking a single stall behind the newest commit;
+  - date-rollover polling is only triggered when the market is actually open;
+    at the 08:30 ET rollover the log says the ticker loops will wake at the
+    session open instead of claiming an immediate poll that is skipped.
+
+- **Third AO audit round (broad worker, round 3).** Fixes from the broad
+  worker's report:
+  - legacy JSON migration now passes the migrated API key to
+    `SaveSettingsWithOptions`, so the first YAML config keeps it;
+  - `profileWithPriors` compares a legacy ladder against its trimmed width, so
+    an already-present lookback array is not overwritten by recomputed history;
+  - `FillLadderBytes` queries fill2 and the legacy fill table separately,
+    counting a legacy-only profile file instead of treating the missing fill2
+    table as zero spend;
+  - `migrate-legacy` reports and recovers a verified orphaned `.migrating`
+    profile even when the chart no longer has `profiles_blob`;
+  - `TrimProfileFile` rejects a source/destination alias before deleting
+    anything, `trimprofiles --apply` now checkpoints both files and refuses a
+    non-empty sidecar (the old swap could apply the source WAL to the trimmed
+    file), and unreadable rows block the automatic swap;
+  - coordinator gates reject timestamps more than `MaxSampleAgeSeconds` in the
+    future as well as the past;
+  - profile stale-note age follows `ProfileSampleSeconds`, and `layer_seen` is
+    filtered to the endpoints actually served for the request;
+  - expected-move bands use the sample date's true session close (13:00 on
+    early closes) and stop after the close;
+  - chart-only hidden-plot pruning covers `state_zero` and `orderflow`;
+  - historical majors cache keys include a short Ninja-key fingerprint so a
+    saved new key does not inherit the old key's negative cache;
+  - every production SQLite open uses a percent-encoded URI helper, so a data
+    directory containing `#`, `?` or `%` opens the literal path.
+- **Opus review (one-off, standalone-35).** The independent review reported no
+  style items and prioritised: WAL checkpoint result handling, safe
+  `trimprofiles --apply` swap, ledger save serialization outside the archive
+  lock, crash capture, pool-close behaviour and atomic config writes. Those
+  fixes are now in the tree: verified `PRAGMA wal_checkpoint(TRUNCATE)` helper,
+  checkpointed/sidecar-checked trim swap, blocking ledger `.lock` inside
+  `stateStore.save`, `runtime/debug.SetCrashOutput`, a closed-pool guard, and
+  temp-file+rename config saves. Remaining Opus notes are the exit-status-2
+  crash cause (now capturable), Windows runtime/fault-injection coverage, and
+  the longer-term suggestion to move the shared JSON ledger to SQLite.
+
+- **Later AO rounds (recovery/DB, platform/UI).** Additional fixes:
+  - read-only loader handles no longer try to set WAL on DELETE-mode archives;
+    dry-run inspect/trim copy a live-WAL database to a temporary directory
+    instead of creating a sidecar beside the source; orphan verification opens
+    a checkpointed backup immutably; audit tools reject a live WAL rather than
+    silently reading only the main file; major-feed 429/401/403 stop the sweep
+    and intraday backoff without disabling history; a rate-limited sweep no
+    longer arms the 6-hour throttle; invalid endpoint filters return no ladders;
+  - empty chart responses clear the header date, spot/crosshair, and stale
+    values; market pill follows server `market_open` on weekends/holidays;
+    reset-defaults now resets retention/collection/logging/profile layers and
+    archive scheduling; first-run setup kicks archive recovery after enabling
+    tickers; live chart updates re-check their generation after awaited work;
+    profile date invalidation works while cached is null; standalone rollover
+    resets zoom/pan/notes; archive-run honors `EnableLogging`; malformed
+    `/api/market-hours-local?date=` is a 400; headless retry logs include
+    lock/spool failures and Busy passes.
+- **Follow-up AO rounds (recovery/DB, platform/UI, broad).**
+  - `writer.flushProfiles` no longer self-deadlocks on an insert error; fill
+    rings are cleared and ladder payloads stop after a cap hit; `Pin` now checks
+    handle identity; shutdown reports flush errors; migration preserves
+    whitespace blobs and dry-run inspection is read-only; `trimprofiles`
+    rejects destinations escaping `--out`; `mgt-audit` anchors glob suffixes and
+    does not call filtered days empty folders; pass throttles arm only after a
+    pass actually starts; majors fill checks pending bars before fetching,
+    classifies HTTP 429/401/403, stops sweeps on a rate limit, and no longer
+    disables intraday history; empty successful majors responses cache for TTL;
+  - `ImmutableDSN` resolves relative paths; read-only archive tools use the
+    immutable DSN when no live WAL sidecar exists; SQLite URI opens remain
+    percent-encoded;
+  - platform/UI: scheduler-launched autostart re-enable recreates deleted units;
+    live chart/profile windows and detach/attach paths follow session rollover;
+    chart profile cache invalidates on date rollover and queued live refreshes
+    are not dropped; full chart reloads redraw corrected older bars and new
+    columns are aligned; expected-move/stale-note/majors/health/data-usage fixes
+    remain in place; error/no-data table rows clear all stale cells; reset
+    defaults disables the archive task; archive scheduling requires EOD recovery;
+    env-only Ninja keys are not persisted even on setup saves; `profile.js` uses
+    the date's session close for move bands; Windows cross-build still passes.
+  - Opus follow-up notes remain: the exit-status-2 root cause (crash output now
+    captured), live Windows/fault-injection coverage, and moving the shared
+    ledger to SQLite as the longer-term shape.
+
+## Verification
+
+- `go test ./... -count=1` — pass.
+- `go test -race ./internal/... -count=1` — pass.
+- `go vet ./...`, `gofmt -l .`, `git diff --check` — clean.
+- Frontend `node --check` on edited JS and `node --test frontend/js/shared/` —
+  61 pass (including ET session-instant, early-close move, tier-gating,
+  cache-redaction and per-ticker stall tests).
+- `GOOS=windows GOARCH=amd64 go build` — pass; Windows lock/task paths compile.
+- `bin/market-terminal --archive-run` — exit 0; all 59 tickers settled; zero
+  nonempty WAL files remain.
+- `mgt-audit` on 2026-12-14: 59 tickers, 118 files, zero problems/warnings;
+  remaining 191 major NULL cells are premarket/feed partial coverage.
+- Deep fill2 verifier on 2026-12-14: 59/59 tickers, zero chain/keyframe/payload
+  problems; chart and ladder totals match the ledger.
+- After the majors-state repair, 2026-12-14 has 36 complete / 23 partial majors
+  records; the remaining 191 NULL level cells are the feed's partial/premarket
+  coverage, not missing archive rows.
+- Linux timers remain active: autostart on weekdays at 08:25 CST, headless
+  archive at 16:15 CST (17:15 ET), both ET-native.
+
+## Remaining audit notes
+
+- The auto-start service's 2026-12-14 exit-status-2 crash remains undiagnosed;
+  the current mitigation is bounded systemd restart, not a root-cause fix.
+- Historical ledger records written before the resumed-count fix keep their old
+  counts; the archive data itself was verified.
+- The older majors `complete` records on 2026-12-01 and 2026-12-09 with remaining
+  NULL cells predate the fill fixes; the Ninja majors feed now returns zero
+  samples for those sessions, so those gaps cannot be refilled (they read as
+  gaps, not fabricated zeros).
+- Windows scheduled tasks are still local-time triggers; DST offset variants are
+  registered for both pre-open and archive, and extra archive triggers are
+  idempotent skip-only passes when the session is already settled.
+- `trimprofiles` still copies only the current schema/index set it knows about;
+  a future profile table addition must be added there as well.
+- The feed-health chip now ages live tickers individually; a ticker that has
+  never committed this session still reports under the aggregate "no commits
+  yet" state until one ticker commits.
+- Opus review remains open on the exit-status-2 root cause (crash output now
+  captures it), live Windows runtime behaviour (only a cross-build is checked),
+  and fault injection (`kill -9` during a fill/ledger save, app plus archive-run
+  contention). The one-off review did not recommend changing the audit loop
+  itself, only moving the shared ledger to SQLite as the longer-term shape.
+- The ledger save/reload path now merges disk snapshots and guards stale
+  reloads with a save epoch; cross-process simultaneous writes remain serialized
+  by the recovery pass lock rather than a separate ledger lock.
+
+## Continuous audit loop
+
+The audit loop is automated in OpenCode as `go-revamp audit loop`
+(`aut_2781bc127001RwST4rtElh7fsI`): every 10 minutes it checks the three AO
+standalone workers (`standalone-32` recovery/database, `standalone-33`
+platform/UI, `standalone-34` broad), reads new reports, fixes confirmed findings,
+runs the gate, and sends each idle worker a fresh read-only audit round. State
+lives in `docs/AUDIT_LOOP_STATE.json`; worker prompts carry round markers
+`[GO-REVAMP-AUDIT-R<N>]` so reports are processed once. The automation expires
+2026-12-21. When the OpenCode quota was exhausted on 2026-12-15 the three
+roles were replaced with Command Code DeepSeek 4.1 Flash workers
+(`standalone-37` recovery, `standalone-38` platform/UI, `standalone-36` broad);
+the old OpenCode sessions remain idle for history. Changes remain uncommitted.

@@ -34,6 +34,9 @@ type DataUsage struct {
 	TotalBytes  int64            `json:"total_bytes"`
 	FolderCount int              `json:"folder_count"`
 	Folders     map[string]int64 `json:"folders"`
+	// Error distinguishes "the data root could not be read" from "it contains
+	// no day folders"; the Settings pane must not print 0 GB as if it were true.
+	Error string `json:"error,omitempty"`
 }
 
 // GetDataUsage reports how much disk the day folders take, per folder and in
@@ -55,10 +58,11 @@ func (a *App) GetDataUsage() DataUsage {
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		a.debugPrint(fmt.Sprintf("GetDataUsage: %v", err), "error")
+		usage.Error = err.Error()
 		return usage
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) || !database.IsDayFolderName(entry.Name()) {
 			continue
 		}
 		size := dirSize(filepath.Join(parent, entry.Name()))
@@ -149,8 +153,11 @@ func (a *App) GetAvailableDates() []string {
 			continue
 		}
 
-		// A weekend folder is not a session. Friday is the last valid day.
-		if date.Weekday() == time.Saturday || date.Weekday() == time.Sunday {
+		// A weekend or full-closure folder is not a session. MarketDataDir maps
+		// such a date to the previous trading day on read, so offering it would
+		// open a different session's folder under the holiday's label.
+		etDate := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
+		if utils.IsWeekend(etDate) || utils.IsFullMarketClosure(etDate) {
 			continue
 		}
 

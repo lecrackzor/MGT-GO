@@ -25,6 +25,11 @@ import (
 // App struct represents the main application
 type App struct {
 	ctx                context.Context
+	bgCtx              context.Context
+	bgCancel           context.CancelFunc
+	bgWG               sync.WaitGroup
+	bgLock             sync.Mutex
+	bgStop             bool
 	appRef             interface{} // Reference to Wails application (set via SetApp)
 	settingsManager    *config.SettingsManager
 	dataWriter         *database.DataWriter
@@ -36,6 +41,7 @@ type App struct {
 	coordinator        *coordinator.DataCollectionCoordinator
 	backfillManager    *backfill.Manager
 	recoveryController *recoveryController
+	recoveryLock       sync.Mutex
 	chartTracker       *charts.ChartTracker
 	enabledTickers     []string // live-polled tickers (scheduler + coordinator)
 	collectionTickers  []string // all collection-enabled tickers, incl. archive-only
@@ -43,7 +49,11 @@ type App struct {
 	shutdownLock       sync.RWMutex
 	debugPrint         func(string, string)
 	chartWindows       map[string]*application.WebviewWindow // Track open chart windows
+	chartWindowDates   map[string]string                     // Date shown by each chart window
+	chartWindowLive    map[string]bool                       // Chart window follows the session date
 	profileWindows     map[string]*application.WebviewWindow // Profile-only windows, separate from charts
+	profileWindowDates map[string]string                     // Date shown by each profile window
+	profileWindowLive  map[string]bool                       // Profile window follows the session date
 	chartWindowsLock   sync.RWMutex
 	logWindow          *application.WebviewWindow
 	logWindowLock      sync.Mutex
@@ -59,6 +69,7 @@ type App struct {
 	autoStartLock    sync.Mutex
 	autoStartKnown   bool
 	autoStartEnabled bool
+	autoStartOffset  int
 
 	// Same for the scheduled headless archive task: skip schtasks unless the
 	// enabled flag or the run time actually changed.
@@ -66,6 +77,7 @@ type App struct {
 	archiveTaskKnown   bool
 	archiveTaskEnabled bool
 	archiveTaskTime    string
+	archiveTaskOffset  int
 
 	// Tracks last logged market-open state so the 1s frontend poll
 	// only produces a log line on state changes
@@ -77,6 +89,8 @@ type App struct {
 	majorsMu    sync.Mutex
 	majorsCache map[string]*majorsEntry
 	majorsErr   map[string]error
+	// majorsFetch overrides the client call in tests; nil uses apiClient.
+	majorsFetch func(ctx context.Context, apiKey, ticker string, start, end int64) ([]api.HistMajor, error)
 }
 
 // NewApp creates a new App instance
@@ -140,18 +154,22 @@ func NewApp() *App {
 
 	// Create app instance first (will be fully initialized below)
 	app := &App{
-		settingsManager:   settingsManager,
-		dataWriter:        dataWriter,
-		dataLoader:        dataLoader,
-		apiClient:         apiClient,
-		querySystem:       querySystem,
-		scheduler:         adaptiveScheduler,
-		chartTracker:      chartTracker,
-		enabledTickers:    enabledTickers,
-		collectionTickers: collectionTickers,
-		debugPrint:        debugPrint,
-		chartWindows:      make(map[string]*application.WebviewWindow),
-		profileWindows:    make(map[string]*application.WebviewWindow),
+		settingsManager:    settingsManager,
+		dataWriter:         dataWriter,
+		dataLoader:         dataLoader,
+		apiClient:          apiClient,
+		querySystem:        querySystem,
+		scheduler:          adaptiveScheduler,
+		chartTracker:       chartTracker,
+		enabledTickers:     enabledTickers,
+		collectionTickers:  collectionTickers,
+		debugPrint:         debugPrint,
+		chartWindows:       make(map[string]*application.WebviewWindow),
+		chartWindowDates:   make(map[string]string),
+		chartWindowLive:    make(map[string]bool),
+		profileWindows:     make(map[string]*application.WebviewWindow),
+		profileWindowDates: make(map[string]string),
+		profileWindowLive:  make(map[string]bool),
 	}
 
 	// Initialize data collection coordinator (with reference to app)
@@ -249,6 +267,7 @@ func getLiveTickers(settings *config.Settings) []string {
 // ServiceStartup is called when the app starts (implements ServiceStartup interface)
 func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOptions) error {
 	a.ctx = ctx
+	a.bgCtx, a.bgCancel = context.WithCancel(ctx)
 
 	// MISSION CRITICAL: Log current time immediately on startup
 	nowSystem := time.Now()
@@ -318,53 +337,71 @@ func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOpt
 		}
 	}
 
-	// Start per-ticker scheduler to begin data collection (non-blocking)
-	go func() {
-		// Small delay to ensure window is fully initialized
-		time.Sleep(500 * time.Millisecond)
-		if a.perTickerScheduler != nil {
-			// Check if scheduler is already running
-			if a.perTickerScheduler.IsRunning() {
-				utils.Logf("Per-ticker scheduler already running")
+	// Start per-ticker scheduler to begin data collection (non-blocking).
+	// Track it in bgWG so shutdown cannot close the writer while the delayed
+	// starter is still bringing up the scheduler or major sync.
+	startupCtx := a.bgCtx
+	if startupCtx == nil {
+		startupCtx = context.Background()
+	}
+	if a.addBackground() {
+		go func() {
+			defer a.bgWG.Done()
+			// Small delay to ensure window is fully initialized.
+			timer := time.NewTimer(500 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-startupCtx.Done():
+				return
+			case <-timer.C:
+			}
+			if startupCtx.Err() != nil {
 				return
 			}
+			if a.perTickerScheduler != nil {
+				// Check if scheduler is already running
+				if a.perTickerScheduler.IsRunning() {
+					utils.Logf("Per-ticker scheduler already running")
+					return
+				}
 
-			a.perTickerScheduler.Start()
-			a.debugPrint("Per-ticker scheduler started", "system")
-			utils.Logf("Per-ticker scheduler started - data collection should begin")
+				a.perTickerScheduler.Start()
+				a.debugPrint("Per-ticker scheduler started", "system")
+				utils.Logf("Per-ticker scheduler started - data collection should begin")
 
-			// Verify it's actually running
-			if a.perTickerScheduler.IsRunning() {
-				utils.Logf("✓ Per-ticker scheduler confirmed running with %d active tickers", a.perTickerScheduler.GetActiveTickerCount())
+				// Verify it's actually running
+				if a.perTickerScheduler.IsRunning() {
+					utils.Logf("✓ Per-ticker scheduler confirmed running with %d active tickers", a.perTickerScheduler.GetActiveTickerCount())
+				} else {
+					utils.Logf("✗ WARNING: Per-ticker scheduler Start() called but IsRunning() returns false")
+				}
+
+				// Start date rollover monitor
+				if a.coordinator != nil {
+					a.coordinator.StartDateRolloverMonitor()
+					utils.Logf("Date rollover monitor started")
+				}
+
+				// Keep the historical major gamma levels for live tickers even
+				// when no chart of them is open.
+				a.startMajorLevelsSync(a.bgCtx)
+				utils.Logf("Major level sync started")
+
+				// Check API key
+				apiKey := settings.APITKey
+				if apiKey == "" {
+					utils.Logf("WARNING: API key not configured. Set GEXBOT_API_KEY environment variable or configure in settings.")
+					a.debugPrint("API key not configured - data collection will fail", "error")
+				} else {
+					utils.Logf("API key configured")
+					utils.Logf("Enabled tickers: %v (count: %d)", a.enabledTickers, len(a.enabledTickers))
+					utils.Logf("Subscription tiers: %v", settings.APISubscriptionTiers)
+				}
 			} else {
-				utils.Logf("✗ WARNING: Per-ticker scheduler Start() called but IsRunning() returns false")
+				utils.Logf("WARNING: perTickerScheduler is nil")
 			}
-
-			// Start date rollover monitor
-			if a.coordinator != nil {
-				a.coordinator.StartDateRolloverMonitor()
-				utils.Logf("Date rollover monitor started")
-			}
-
-			// Keep the historical major gamma levels for live tickers even
-			// when no chart of them is open.
-			a.startMajorLevelsSync()
-			utils.Logf("Major level sync started")
-
-			// Check API key
-			apiKey := settings.APITKey
-			if apiKey == "" {
-				utils.Logf("WARNING: API key not configured. Set GEXBOT_API_KEY environment variable or configure in settings.")
-				a.debugPrint("API key not configured - data collection will fail", "error")
-			} else {
-				utils.Logf("API key configured")
-				utils.Logf("Enabled tickers: %v (count: %d)", a.enabledTickers, len(a.enabledTickers))
-				utils.Logf("Subscription tiers: %v", settings.APISubscriptionTiers)
-			}
-		} else {
-			utils.Logf("WARNING: perTickerScheduler is nil")
-		}
-	}()
+		}()
+	}
 
 	// Create main window now that backend is fully initialized and Wails runtime is ready
 	utils.Logf("Creating main window - backend is ready, bindings will be available")
@@ -420,6 +457,7 @@ func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOpt
 	}
 
 	a.syncAutoStart(a.settingsManager.GetSettings())
+	a.syncArchiveTask(a.settingsManager.GetSettings())
 	a.watchMarketClose()
 	a.watchBackfill()
 
@@ -431,10 +469,19 @@ func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOpt
 func (a *App) ServiceShutdown() error {
 	a.debugPrint("Shutting down...", "system")
 
-	// Set shutting down flag
+	// Set shutting down flag and stop background recovery loops before the
+	// writer/API handles are closed. Wails cancels its context first, but the
+	// loops must actually finish before Close.
 	a.shutdownLock.Lock()
 	a.shuttingDown = true
 	a.shutdownLock.Unlock()
+	a.bgLock.Lock()
+	a.bgStop = true
+	if a.bgCancel != nil {
+		a.bgCancel()
+	}
+	a.bgLock.Unlock()
+	a.bgWG.Wait()
 
 	// Close chart windows without holding the map lock across Close(),
 	// because the close callback also updates the map.
@@ -445,6 +492,8 @@ func (a *App) ServiceShutdown() error {
 		toClose[ticker] = window
 	}
 	a.chartWindows = make(map[string]*application.WebviewWindow)
+	a.chartWindowDates = make(map[string]string)
+	a.chartWindowLive = make(map[string]bool)
 	a.chartWindowsLock.Unlock()
 	for ticker, window := range toClose {
 		a.unregisterChartTicker(ticker)
@@ -473,20 +522,23 @@ func (a *App) ServiceShutdown() error {
 	}
 
 	// Close database connections (this will flush pending writes and checkpoint WAL files)
-	// This ensures .db-wal and .db-shm files are cleaned up on shutdown
+	// This ensures .db-wal and .db-shm files are cleaned up on shutdown.
+	// Close the reader pool first: a read-only handle still holding a WAL read
+	// mark makes the writer's TRUNCATE checkpoint return busy, leaving committed
+	// rows stranded in a .db-wal that immutable audit tools cannot see.
 	a.debugPrint("ServiceShutdown: Closing database connections and flushing pending writes", "system")
-	if a.dataWriter != nil {
-		if err := a.dataWriter.Close(); err != nil {
-			a.debugPrint(fmt.Sprintf("ServiceShutdown: Warning - error closing data writer: %v", err), "error")
-		} else {
-			a.debugPrint("ServiceShutdown: Data writer closed successfully", "system")
-		}
-	}
 	if a.dataLoader != nil {
 		if err := a.dataLoader.Close(); err != nil {
 			a.debugPrint(fmt.Sprintf("ServiceShutdown: Warning - error closing data loader: %v", err), "error")
 		} else {
 			a.debugPrint("ServiceShutdown: Data loader closed successfully", "system")
+		}
+	}
+	if a.dataWriter != nil {
+		if err := a.dataWriter.Close(); err != nil {
+			a.debugPrint(fmt.Sprintf("ServiceShutdown: Warning - error closing data writer: %v", err), "error")
+		} else {
+			a.debugPrint("ServiceShutdown: Data writer closed successfully", "system")
 		}
 	}
 	a.debugPrint("ServiceShutdown: Database cleanup completed", "system")
@@ -716,6 +768,18 @@ func (a *App) CompleteSetup(apiKey string, subscriptionTiers []string, initialTi
 		a.coordinator.UpdateEnabledTickers(a.enabledTickers)
 	}
 
+	// The startup CatchUp may have run before the wizard created the ticker
+	// list and armed its 15-minute throttle. Kick off recovery for the newly
+	// enabled tickers now, like a normal settings save does.
+	if a.backfillManager != nil && len(a.collectionTickers) > 0 {
+		if a.addBackground() {
+			go func() {
+				defer a.bgWG.Done()
+				a.backfillAfterEnable()
+			}()
+		}
+	}
+
 	a.debugPrint("First-time setup completed", "system")
 	return nil
 }
@@ -921,7 +985,12 @@ func (a *App) SaveSettings(settings *config.Settings) error {
 		a.collectionTickers = newCollectionTickers
 		if len(addedCollection) > 0 && a.backfillManager != nil {
 			a.debugPrint(fmt.Sprintf("Backfill: %d ticker(s) newly enabled, attempting archive recovery", len(addedCollection)), "backfill")
-			go a.backfillAfterEnable()
+			if a.addBackground() {
+				go func() {
+					defer a.bgWG.Done()
+					a.backfillAfterEnable()
+				}()
+			}
 		}
 	}
 

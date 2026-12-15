@@ -67,7 +67,11 @@ func (g *recoveryGate) Check(dataDir string, minGB int) (ok, resumed, justPaused
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	ok, freeGB, floorGB, probeErr := g.diskFn(dataDir, minGB)
+	freeGB, floorGB, probeErr := 0.0, 0, error(nil)
+	ok = true
+	if minGB > 0 {
+		ok, freeGB, floorGB, probeErr = g.diskFn(dataDir, minGB)
+	}
 	if probeErr != nil {
 		return !g.info.Paused, false, false, probeErr
 	}
@@ -99,6 +103,24 @@ func (g *recoveryGate) Check(dataDir string, minGB int) (ok, resumed, justPaused
 	g.info.FreeGB = freeGB
 	g.info.MinGB = floorGB
 	return false, false, false, nil
+}
+
+// Allowed probes the floor without changing the gate state or consuming the
+// paused-to-ok transition. Direct recovery entry points use this so the loop's
+// plan still sees the resume and runs its catch-up.
+func (g *recoveryGate) Allowed(dataDir string, minGB int) (bool, error) {
+	if minGB <= 0 {
+		return true, nil
+	}
+	g.mu.Lock()
+	diskFn := g.diskFn
+	wasPaused := g.info.Paused
+	g.mu.Unlock()
+	ok, _, _, err := diskFn(dataDir, minGB)
+	if err != nil {
+		return !wasPaused, err
+	}
+	return ok, nil
 }
 
 // Status returns a copy of the current pause state.

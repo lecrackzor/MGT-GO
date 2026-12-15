@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"market-terminal/internal/database"
 	"market-terminal/internal/utils"
@@ -35,6 +36,11 @@ import (
 // ladderScanLimit mirrors the loader's widest keyframe search. A chain longer
 // than this cannot be rebuilt, which is the keyframe_missing condition.
 const ladderScanLimit = 20000
+
+// gapWarnMs is the widest in-session hole (or head/tail shortfall) that still
+// counts as normal feed jitter. Live samples arrive every few seconds and the
+// archive covers the full session; five minutes is 75 missed sample intervals.
+const gapWarnMs int64 = 5 * 60 * 1000
 
 // basisPairs are the futures/cash ticker pairs whose daily mean basis the audit
 // reports. MGT-027 found that classic_zero carries no contract, expiry or basis
@@ -72,6 +78,7 @@ type FileReport struct {
 	Endpoints       []string         `json:"endpoints,omitempty"`
 	EndpointRows    map[string]int64 `json:"endpoint_rows,omitempty"`
 	EndpointFill    map[string]int64 `json:"endpoint_fill_rows,omitempty"`
+	EndpointFill2   map[string]int64 `json:"endpoint_fill2_rows,omitempty"`
 	FirstEndpointTS float64          `json:"first_endpoint_ts,omitempty"`
 	LastEndpointTS  float64          `json:"last_endpoint_ts,omitempty"`
 	KeyframeMissing int              `json:"keyframe_missing,omitempty"`
@@ -110,6 +117,9 @@ type Report struct {
 type DayReport struct {
 	Date  string       `json:"date"`
 	Files []FileReport `json:"files"`
+	// hasAnyDB records that the folder held a chart or profile database before
+	// the --ticker filter. A filtered-out day is not an empty folder.
+	hasAnyDB bool
 	// Basis is one entry per futures/cash pair whose two files both exist that
 	// day. It is only computed when both tickers pass --ticker, so a filtered
 	// run does not silently compare a pair it was told to ignore.
@@ -388,8 +398,13 @@ func buildSummary(days []DayReport) Summary {
 	noDB := make([]string, 0)
 
 	for _, day := range days {
-		if len(day.Files) == 0 {
+		if !day.hasAnyDB && len(day.Files) == 0 {
 			noDB = append(noDB, day.Date)
+			continue
+		}
+		if len(day.Files) == 0 {
+			// Every database in this folder was filtered out by --ticker; the
+			// folder is not empty.
 			continue
 		}
 		dayWarn := false
@@ -403,6 +418,13 @@ func buildSummary(days []DayReport) Summary {
 		for _, f := range day.Files {
 			if f.Error != "" || f.CrossDate || f.OutOfSession > 0 || f.NonMonotonic > 0 ||
 				f.Duplicates > 0 || f.KeyframeMissing > 0 || f.AllValuesNull > 0 {
+				dayWarn = true
+			}
+			// A chart that stopped early or never filled is a warning even
+			// when every row it does have is valid; A3 measures head/tail gaps
+			// separately from the internal maximum.
+			if f.Kind == "chart" && (f.Rows == 0 || f.MaxGapMs > gapWarnMs ||
+				f.HeadGapMs > gapWarnMs || f.TailGapMs > gapWarnMs) {
 				dayWarn = true
 			}
 			// A keyframe miss lives only in a profiles file, but it is the
@@ -537,7 +559,9 @@ func globMatch(pattern, s string) bool {
 		}
 		s = s[idx+len(piece):]
 	}
-	return true
+	// A trailing literal piece must consume the rest of the string; otherwise
+	// "*SPX" would match "SPXFOO" and "A*B" would match "AXBYB".
+	return s == ""
 }
 
 type dayFolder struct {
@@ -562,12 +586,14 @@ func auditDay(folder dayFolder, want func(string) bool) DayReport {
 		full := filepath.Join(folder.path, name)
 		switch {
 		case strings.HasSuffix(name, ".profiles.db"):
+			day.hasAnyDB = true
 			ticker := strings.TrimSuffix(name, ".profiles.db")
 			if !want(ticker) {
 				continue
 			}
 			day.Files = append(day.Files, auditProfiles(full, ticker))
 		case strings.HasSuffix(name, ".db"):
+			day.hasAnyDB = true
 			ticker := strings.TrimSuffix(name, ".db")
 			if !want(ticker) {
 				continue
@@ -638,6 +664,18 @@ func tableExists(db *sql.DB, name string) (bool, error) {
 	return true, nil
 }
 
+func tableWithoutRowID(db *sql.DB, table string) (bool, error) {
+	var ddl sql.NullString
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&ddl)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(strings.ToUpper(ddl.String), "WITHOUT ROWID"), nil
+}
+
 func columnsOf(db *sql.DB, table string) (map[string]bool, error) {
 	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
 	if err != nil {
@@ -685,9 +723,12 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	}
 
 	openAt, closeAt := sessionBounds(folder.date)
+	// Out-of-session classification uses the same clock-skew slack as ingest.
+	// Gap measures below stay relative to the true session bounds.
+	slackOpen, slackClose := utils.SessionBoundsWithSkew(folder.date)
 	if err := db.QueryRow(
 		`SELECT count(*) FROM ticker_data WHERE timestamp < ? OR timestamp > ?`,
-		openAt, closeAt,
+		slackOpen, slackClose,
 	).Scan(&rep.OutOfSession); err != nil {
 		rep.Error = err.Error()
 		return rep
@@ -708,10 +749,11 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	if sessionHours := (closeAt - openAt) / 3600; sessionHours > 0 {
 		rep.RowsPerETHour = float64(rep.Rows-rep.OutOfSession) / sessionHours
 	}
-	majorCols := make([]string, 0, 8)
+	majorCols := make([]string, 0, 10)
 	for _, name := range []string{
 		"major_pos_vol", "major_neg_vol", "major_pos_oi", "major_neg_oi",
 		"major_long_gamma", "major_short_gamma", "major_positive", "major_negative",
+		"major_call_gamma", "major_put_gamma",
 	} {
 		if cols[name] {
 			majorCols = append(majorCols, name)
@@ -747,7 +789,12 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 				rep.Error = err.Error()
 				return rep
 			}
-			rep.SourceCounts[sourceName(src)] = n
+			rep.SourceCounts[sourceName(src)] += n
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			rep.Error = err.Error()
+			return rep
 		}
 		rows.Close()
 	}
@@ -791,6 +838,49 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 		}
 	}
 
+	if err := db.QueryRow(
+		`SELECT COALESCE(SUM(c - 1), 0) FROM (SELECT count(*) AS c FROM ticker_data GROUP BY timestamp HAVING count(*) > 1)`,
+	).Scan(&rep.Duplicates); err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	// Read stored order for the monotonic check. WITHOUT ROWID tables are
+	// physically ordered by the timestamp primary key, so only rowid tables
+	// can expose unsorted insertion order. The sorted query below would hide
+	// that by construction.
+	withoutRowID, err := tableWithoutRowID(db, "ticker_data")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	if !withoutRowID {
+		orderRows, err := db.Query(`SELECT timestamp FROM ticker_data ORDER BY rowid`)
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		var prevStored float64
+		havePrevStored := false
+		for orderRows.Next() {
+			var ts float64
+			if err := orderRows.Scan(&ts); err != nil {
+				orderRows.Close()
+				rep.Error = err.Error()
+				return rep
+			}
+			if havePrevStored && ts < prevStored {
+				rep.NonMonotonic++
+			}
+			prevStored, havePrevStored = ts, true
+		}
+		if err := orderRows.Err(); err != nil {
+			orderRows.Close()
+			rep.Error = err.Error()
+			return rep
+		}
+		orderRows.Close()
+	}
+
 	rows, err := db.Query(`SELECT timestamp FROM ticker_data ORDER BY timestamp ASC`)
 	if err != nil {
 		rep.Error = err.Error()
@@ -799,8 +889,6 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	defer rows.Close()
 
 	loc := utils.GetMarketTimezone()
-	var prev float64
-	havePrev := false
 	var firstInSession, lastInSession float64
 	haveInSession := false
 	// The folder name is the session date the app wrote into. A row belongs to
@@ -815,13 +903,6 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 			rep.Error = err.Error()
 			return rep
 		}
-		if havePrev && ts <= prev {
-			rep.NonMonotonic++
-			if ts == prev {
-				rep.Duplicates++
-			}
-		}
-		prev, havePrev = ts, true
 		et := time.Unix(int64(ts), 0).In(loc)
 		if md := utils.GetMarketDateForDate(et).Format("2006-01-02"); md != folderMarket {
 			foreign[md]++
@@ -891,11 +972,17 @@ func auditProfiles(path, ticker string) FileReport {
 		rep.Error = err.Error()
 		return rep
 	}
+	fill2, err := tableExists(db, "endpoint_profile_fill2")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
 	rep.EndpointRows = make(map[string]int64)
 	rep.EndpointFill = make(map[string]int64)
+	rep.EndpointFill2 = make(map[string]int64)
 	first, last := 0.0, 0.0
 	haveTS := false
-	for _, t := range presentTables(live, fill) {
+	for _, t := range presentTables(live, fill, fill2) {
 		counts, err := rowsPerEndpoint(db, t)
 		if err != nil {
 			rep.Error = err.Error()
@@ -905,10 +992,13 @@ func auditProfiles(path, ticker string) FileReport {
 		for ep, cnt := range counts {
 			n += cnt
 			endpoints[ep] = struct{}{}
-			if t == "endpoint_profile" {
+			switch t {
+			case "endpoint_profile":
 				rep.EndpointRows[ep] = cnt
-			} else {
+			case "endpoint_profile_fill":
 				rep.EndpointFill[ep] = cnt
+			default:
+				rep.EndpointFill2[ep] = cnt
 			}
 		}
 		rep.Rows += n
@@ -940,10 +1030,20 @@ func auditProfiles(path, ticker string) FileReport {
 	}
 	sort.Strings(rep.Endpoints)
 	if live {
-		if rep.KeyframeMissing, err = missingKeyframes(db); err != nil {
+		n, err := missingKeyframes(db)
+		if err != nil {
 			rep.Error = err.Error()
 			return rep
 		}
+		rep.KeyframeMissing += n
+	}
+	if fill2 {
+		n, err := missingFill2Keyframes(db)
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		rep.KeyframeMissing += n
 	}
 	return rep
 }
@@ -981,13 +1081,16 @@ func sourceName(src int64) string {
 	}
 }
 
-func presentTables(live, fill bool) []string {
-	out := make([]string, 0, 2)
+func presentTables(live, fill, fill2 bool) []string {
+	out := make([]string, 0, 3)
 	if live {
 		out = append(out, "endpoint_profile")
 	}
 	if fill {
 		out = append(out, "endpoint_profile_fill")
+	}
+	if fill2 {
+		out = append(out, "endpoint_profile_fill2")
 	}
 	return out
 }
@@ -1045,7 +1148,11 @@ func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
 			return false, err
 		}
 		scanned++
-		if !isProfileDelta(payload) {
+		delta, err := payloadIsDelta(payload)
+		if err != nil {
+			return false, fmt.Errorf("endpoint %s: %w", endpoint, err)
+		}
+		if !delta {
 			return true, nil
 		}
 	}
@@ -1053,6 +1160,57 @@ func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
 		return false, err
 	}
 	return scanned == 0, nil
+}
+
+// missingFill2Keyframes counts fill2 chains whose oldest row is a delta. A
+// writer chunk opens each chain with a full ladder and holds at most 41 rows,
+// inside the loader's 42-row window; a chain starting on a delta therefore has
+// no reachable keyframe.
+func missingFill2Keyframes(db *sql.DB) (int, error) {
+	rows, err := db.Query(`
+		SELECT f.endpoint, f.chain, f.payload
+		FROM endpoint_profile_fill2 f
+		JOIN (
+			SELECT endpoint, chain, MIN(timestamp) AS first_ts
+			FROM endpoint_profile_fill2
+			GROUP BY endpoint, chain
+		) m ON f.endpoint = m.endpoint AND f.chain = m.chain AND f.timestamp = m.first_ts
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	missing := 0
+	for rows.Next() {
+		var endpoint string
+		var chain int64
+		var payload []byte
+		if err := rows.Scan(&endpoint, &chain, &payload); err != nil {
+			return 0, err
+		}
+		delta, err := payloadIsDelta(payload)
+		if err != nil {
+			return 0, fmt.Errorf("fill2 %s/%d: %w", endpoint, chain, err)
+		}
+		if delta {
+			missing++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return missing, nil
+}
+
+// payloadIsDelta decompresses a stored ladder and reports whether it is a delta
+// against an earlier row. The payload on disk is gzip-framed; unmarshalling the
+// raw blob always failed and made the old check treat every row as a keyframe.
+func payloadIsDelta(blob []byte) (bool, error) {
+	raw, err := database.DecompressFillPayload(blob)
+	if err != nil {
+		return false, err
+	}
+	return isProfileDelta(raw), nil
 }
 
 // isProfileDelta reports a stored ladder that is a delta against an earlier row.

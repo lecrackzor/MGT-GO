@@ -14,6 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"market-terminal/internal/database"
 	"market-terminal/internal/utils"
 )
 
@@ -81,7 +82,7 @@ func chartTimestamps(path string, start, end float64) ([]float64, error) {
 		}
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", database.ReadOnlyDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -106,43 +107,58 @@ func chartTimestamps(path string, start, end float64) ([]float64, error) {
 	return out, rows.Err()
 }
 
-// liveProfileTimestamps lists the seconds the live delta chain already covers for
-// one endpoint. Recovered ladders are only written where this is empty.
-func liveProfileTimestamps(path, endpoint string, start, end float64) ([]float64, error) {
+// liveProfileTimestampsAll lists the seconds every endpoint's live delta chain
+// already covers. One read-only connection answers the whole ticker-day; the
+// old per-endpoint helper opened 14 connections per ticker-day.
+func liveProfileTimestampsAll(path string, start, end float64) (map[string][]float64, error) {
+	out := make(map[string][]float64)
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return out, nil
 		}
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", database.ReadOnlyDSN(path))
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	rows, err := db.Query(`SELECT timestamp FROM endpoint_profile WHERE endpoint = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp`, endpoint, start, end)
+	rows, err := db.Query(`SELECT endpoint, timestamp FROM endpoint_profile WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp`, start, end)
 	if err != nil {
 		if isMissingTable(err) {
-			return nil, nil
+			return out, nil
 		}
 		return nil, err
 	}
 	defer rows.Close()
-	var out []float64
 	for rows.Next() {
+		var endpoint string
 		var ts float64
-		if err := rows.Scan(&ts); err != nil {
+		if err := rows.Scan(&endpoint, &ts); err != nil {
 			return nil, err
 		}
-		out = append(out, ts)
+		out[endpoint] = append(out[endpoint], ts)
 	}
 	return out, rows.Err()
+}
+
+// liveProfileTimestamps lists the seconds the live delta chain already covers for
+// one endpoint. Recovered ladders are only written where this is empty.
+func liveProfileTimestamps(path, endpoint string, start, end float64) ([]float64, error) {
+	all, err := liveProfileTimestampsAll(path, start, end)
+	if err != nil {
+		return nil, err
+	}
+	return all[endpoint], nil
 }
 
 // covered reports whether a live ladder sits within one cadence step before ts.
 func covered(live []float64, ts, cadence float64) bool {
 	i := sort.SearchFloat64s(live, ts)
+	if i < len(live) && live[i] == ts {
+		return true
+	}
 	return i > 0 && ts-live[i-1] <= cadence
 }
 

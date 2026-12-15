@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"market-terminal/internal/database"
 	"market-terminal/internal/utils"
@@ -72,7 +73,7 @@ func extractChart(dataDir, out, ticker string, y int, m time.Month, d, fromH, fr
 
 	dst := filepath.Join(out, name)
 	os.Remove(dst)
-	ddb, err := sql.Open("sqlite", dst)
+	ddb, err := sql.Open("sqlite", database.SQLiteURI(dst))
 	if err != nil {
 		return err
 	}
@@ -156,7 +157,7 @@ func extractProfiles(dataDir, out, ticker string, y int, m time.Month, d, fromH,
 
 	dst := filepath.Join(out, name)
 	os.Remove(dst)
-	ddb, err := sql.Open("sqlite", dst)
+	ddb, err := sql.Open("sqlite", database.SQLiteURI(dst))
 	if err != nil {
 		return err
 	}

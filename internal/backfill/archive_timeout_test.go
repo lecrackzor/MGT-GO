@@ -62,6 +62,7 @@ func TestStalledArchiveDoesNotLockThePass(t *testing.T) {
 	}
 	client := api.NewClient("test-key", func(string, string) {})
 	client.SetBaseURL(server.URL)
+	client.SetArchiveIdleTimeout(100 * time.Millisecond)
 	defer client.Close()
 	writer := database.NewDataWriter(settings, func(string, string) {})
 	defer writer.Close()

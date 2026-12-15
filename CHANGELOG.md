@@ -80,10 +80,55 @@ directory in place; existing rows are never rewritten or deleted on launch.
   session state, writer health and ingest counters; both windows render it as a
   feed chip. A stalled feed or a failing write is red without opening a log, the
   chart greys its spot readout while stalled, and Net greys with its inputs.
-- **M3 — the disk floor no longer loses data.** Below the free-space floor
-  recovery is held and the hold is recorded durably in `recovery-paused.json`,
+- **M3 — the disk floor no longer loses data.** The free-space floor is opt-in
+  from Settings and off by default; a positive number of gigabytes holds
+  recovery below it. A hold is recorded durably in `recovery-paused.json`,
   surfaced as "Recovery paused: N GB free". The loop keeps running and resumes
   `CatchUp` and the majors catch-up automatically when space returns.
+- **Scheduling on Linux.** "Start before the open" and the scheduled headless
+  archive run install systemd user timers (weekdays, local clock derived from
+  the configured ET time), the Linux counterpart of the Windows scheduled
+  tasks. Turning either setting off removes the units. The archive timer is now
+  also synced at app startup, not only when settings are saved.
+- **Archive reads survive server pauses.** The EOD archive route uses a 60 s
+  idle bound instead of the 5 s intraday-stream bound, so large archives no
+  longer fail with `archive read failed: context canceled`. A per-request
+  idle cancellation while the pass is live is recorded as an attempt instead of
+  being mistaken for a cancelled pass.
+- **Audit tools read stored ladders.** `dbcheck` and `mgt-audit` decompress
+  gzip-framed payloads before deciding whether a chain has a keyframe, and they
+  now include revamp's `endpoint_profile_fill2` chains and rows in the audit.
+- **Archive recovery is process-safe and disk-backed.** EOD spool files live in
+  `data_root/.spool` instead of a RAM-backed system temp, stale files are
+  cleaned, and a cross-process lock keeps the GUI and the scheduled headless
+  pass from recovering the same ticker-day concurrently. The cached ledger is
+  reloaded after the lock is acquired, so one process sees the other's settled
+  days instead of re-downloading them.
+- **Resumed recoveries record the whole day.** Committed partial ladders are
+  carried into the next attempt, the ledger stays visibly unsettled until the
+  day settles, and the ladder byte cap counts bytes written by earlier attempts.
+  Repeatedly failing ticker-days use a capped exponential retry backoff, so a
+  stuck ticker does not download the full archive every fifteen minutes.
+- **The headless archive run honors its configured start time.** A run time
+  later than 19:00 ET gets a two-hour retry window instead of an already-past
+  cutoff; a missed-run catch-up targets the session the server is serving,
+  applies the disk floor, fills historical majors through the shared
+  `internal/majors` store, and cancels cleanly on SIGTERM/Ctrl+C. Rows recovered
+  after a majors fill was recorded clear that stale settlement so their levels
+  are picked up.
+- **Linux schedules are ET-native.** systemd timers use
+  `OnCalendar=... America/New_York`, relative data roots follow the installed
+  Linux binary, and scheduled services have a bounded restart policy.
+- **The ledger cannot be clobbered by a stale reload.** A reload skips while a
+  local mutation is waiting to save, and ledger saves sync their temp file
+  before rename. Recovered scalar rows fill NULL columns on conflict instead
+  of dropping archive fields. Newly recovered rows invalidate an earlier
+  "majors complete" record, so the level fill runs for bars the archive added
+  after that record was written.
+- **Recovery throughput.** Live profile coverage is loaded in one query per
+  ticker instead of one connection per endpoint, the majors catch-up sweeps a
+  bounded worker pool, already-normalized ladders skip a second JSON round-trip,
+  and recovered-profile reads use endpoint/chain indexes.
 - **M1 — rollback is safe.** Recovered ladders are written as tagged chains to
   `endpoint_profile_fill2`, which v1.3.0 does not read; one full ladder per chain
   is mirrored into `endpoint_profile_fill`, so a rollback reads a correct (if

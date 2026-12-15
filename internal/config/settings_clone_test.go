@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -82,5 +84,59 @@ func TestRedactedSettingsOmitsAPIKey(t *testing.T) {
 	empty := RedactedSettings(&Settings{})
 	if empty.HasAPIKey {
 		t.Fatal("empty key reported as present")
+	}
+}
+
+// SaveWindowDimensions must publish a fresh settings object, not mutate the
+// pointer readers already hold from GetSettings.
+func TestSaveWindowDimensionsPublishesCopy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	sm := NewSettingsManager(path)
+	if err := sm.SaveSettingsWithOptions(getDefaultSettings(), true); err != nil {
+		t.Fatal(err)
+	}
+	old := sm.GetSettings()
+	if old.WindowWidth == 900 {
+		t.Fatal("test needs a width different from 900")
+	}
+	if err := sm.SaveWindowDimensions(900, 700); err != nil {
+		t.Fatal(err)
+	}
+	if old.WindowWidth != 0 || old.WindowHeight != 0 {
+		t.Fatalf("old settings object mutated in place: %dx%d", old.WindowWidth, old.WindowHeight)
+	}
+	cur := sm.GetSettings()
+	if cur.WindowWidth != 900 || cur.WindowHeight != 700 {
+		t.Fatalf("published dimensions = %dx%d, want 900x700", cur.WindowWidth, cur.WindowHeight)
+	}
+}
+
+// Creating a fresh config file from a resize must not persist keys that were
+// only ever held in memory (for example from the environment).
+func TestSaveWindowDimensionsDoesNotPersistEnvOnlyKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	sm := NewSettingsManager(path)
+	base := getDefaultSettings()
+	base.APITKey = "env-only-gex-key"
+	base.NinjaAPIKey = "env-only-ninja-key"
+	sm.settings = base
+	if err := sm.SaveWindowDimensions(800, 600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "env-only-gex-key") || strings.Contains(string(raw), "env-only-ninja-key") {
+		t.Fatalf("new config persisted in-memory API keys: %s", raw)
+	}
+	cur := sm.GetSettings()
+	if cur.APITKey != "env-only-gex-key" || cur.NinjaAPIKey != "env-only-ninja-key" {
+		t.Fatalf("published settings lost in-memory keys: %+v", cur)
+	}
+	if cur.WindowWidth != 800 || cur.WindowHeight != 600 {
+		t.Fatalf("published dimensions = %dx%d, want 800x600", cur.WindowWidth, cur.WindowHeight)
 	}
 }

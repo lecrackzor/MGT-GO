@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"market-terminal/internal/config"
@@ -33,19 +35,22 @@ type fillChainRow struct {
 
 // ensureProfileFillTable creates the v1.3.0-compatible full-snapshot table.
 func ensureProfileFillTable(db *sql.DB) error {
-	_, err := db.Exec(`
+	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS endpoint_profile_fill (
 			timestamp REAL NOT NULL,
 			endpoint TEXT NOT NULL,
 			payload BLOB NOT NULL,
 			PRIMARY KEY (timestamp, endpoint)
 		) WITHOUT ROWID
-	`)
+	`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_fill_ep_ts ON endpoint_profile_fill(endpoint, timestamp)`)
 	return err
 }
 
 func ensureProfileFill2Table(db *sql.DB) error {
-	_, err := db.Exec(`
+	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS endpoint_profile_fill2 (
 			timestamp REAL NOT NULL,
 			endpoint TEXT NOT NULL,
@@ -53,7 +58,16 @@ func ensureProfileFill2Table(db *sql.DB) error {
 			payload BLOB NOT NULL,
 			PRIMARY KEY (timestamp, endpoint)
 		) WITHOUT ROWID
-	`)
+	`); err != nil {
+		return err
+	}
+	// The read path asks for one endpoint + chain, newest first, and also probes
+	// the newest timestamp for one endpoint. The primary key starts with
+	// timestamp, so both probes would otherwise walk the whole table.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_fill2_ep_chain_ts ON endpoint_profile_fill2(endpoint, chain, timestamp)`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_fill2_ep_ts ON endpoint_profile_fill2(endpoint, timestamp)`)
 	return err
 }
 
@@ -63,13 +77,20 @@ func ensureProfileFill2Table(db *sql.DB) error {
 // either table answers nil.
 func profileFillAt(db profileQuery, endpoint string, at *float64) ([]byte, float64, error) {
 	body, ts, found, err := profileFill2At(db, endpoint, at)
+	if err == nil && found {
+		return body, ts, nil
+	}
+	// If a tagged chain is corrupt, the legacy mirror still holds full ladders
+	// at the chain keyframes. Try that before failing the profile read; if it
+	// has nothing, surface the original error instead of hiding it.
+	legacyBody, legacyTS, legacyErr := profileFillLegacyAt(db, endpoint, at)
+	if legacyErr == nil && legacyBody != nil {
+		return legacyBody, legacyTS, nil
+	}
 	if err != nil {
 		return nil, 0, err
 	}
-	if found {
-		return body, ts, nil
-	}
-	return profileFillLegacyAt(db, endpoint, at)
+	return legacyBody, legacyTS, legacyErr
 }
 
 // profileFill2At rebuilds one endpoint from the chain that owns the newest fill
@@ -264,6 +285,39 @@ type LadderFill struct {
 // before the next full ladder, matching the live chain's keyframe cadence.
 const profileFillKeyframeEvery = 40
 
+// FillLadderBytes reports how many compressed ladder bytes a ticker-day
+// already stores in both fill tables. The intraday writer uses it as the
+// starting spend for the per-day cap; without it every sweep reset the cap.
+func (dw *DataWriter) FillLadderBytes(ticker string, date time.Time) (int64, error) {
+	path := ProfileDBPath(dw.getDBPath(ticker, date))
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	db, err := sql.Open("sqlite", ReadOnlyDSN(path))
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var total int64
+	for _, table := range []string{"endpoint_profile_fill2", "endpoint_profile_fill"} {
+		var part sql.NullInt64
+		err := db.QueryRow(`SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM ` + table).Scan(&part)
+		if err != nil {
+			if strings.Contains(err.Error(), "no such table") {
+				continue
+			}
+			return 0, err
+		}
+		if part.Valid {
+			total += part.Int64
+		}
+	}
+	return total, nil
+}
+
 // FillWriteResult reports what a ladder fill batch wrote.
 type FillWriteResult struct {
 	Written int
@@ -290,7 +344,7 @@ type RecoveredFill struct {
 // sorted by endpoint then timestamp. It reads endpoint_profile_fill2 only; the
 // legacy mirror is a subset of the same ladders.
 func ReadRecoveredFills(chartPath string) ([]RecoveredFill, error) {
-	db, err := sql.Open("sqlite", "file:"+ProfileDBPath(chartPath)+"?mode=ro")
+	db, err := sql.Open("sqlite", ReadOnlyDSN(ProfileDBPath(chartPath)))
 	if err != nil {
 		return nil, err
 	}
@@ -419,12 +473,29 @@ func (dw *DataWriter) WriteFillLadderChunks(ticker string, date time.Time, chunk
 		dw.pool.Discard(path)
 		return res, fmt.Errorf("failed to open profile database: %w", err)
 	}
+	if err := dw.pinForWrite(path, db); err != nil {
+		return res, err
+	}
+	released := false
+	release := func(discard bool) {
+		if released {
+			return
+		}
+		released = true
+		dw.pool.Unpin(path)
+		if discard {
+			dw.pool.Discard(path)
+		}
+	}
+	defer func() {
+		if !released {
+			release(true)
+		}
+	}()
 	if err := ensureProfileFillTable(db); err != nil {
-		dw.pool.Discard(path)
 		return res, fmt.Errorf("failed to ensure fill table: %w", err)
 	}
 	if err := ensureProfileFill2Table(db); err != nil {
-		dw.pool.Discard(path)
 		return res, fmt.Errorf("failed to ensure fill2 table: %w", err)
 	}
 	markProfileStoreReady(path)
@@ -459,14 +530,17 @@ func (dw *DataWriter) WriteFillLadderChunks(ticker string, date time.Time, chunk
 	if err := tx.Commit(); err != nil {
 		return res, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
+	release(false)
 	return res, nil
 }
 
 // fillStatements are the two inserts a fill write runs, prepared on one
 // connection or transaction.
 type fillStatements struct {
-	fill   *sql.Stmt
-	legacy *sql.Stmt
+	fill         *sql.Stmt
+	legacy       *sql.Stmt
+	fillExists   *sql.Stmt
+	legacyExists *sql.Stmt
 }
 
 func prepareFillStatements(q interface {
@@ -490,7 +564,25 @@ func prepareFillStatements(q interface {
 		fill.Close()
 		return nil, fmt.Errorf("failed to prepare legacy fill insert: %w", err)
 	}
-	return &fillStatements{fill: fill, legacy: legacy}, nil
+	fillExists, err := q.Prepare(`SELECT 1 FROM endpoint_profile_fill2 WHERE timestamp = ? AND endpoint = ?`)
+	if err != nil {
+		fill.Close()
+		legacy.Close()
+		return nil, fmt.Errorf("failed to prepare fill existence probe: %w", err)
+	}
+	legacyExists, err := q.Prepare(`SELECT 1 FROM endpoint_profile_fill WHERE timestamp = ? AND endpoint = ?`)
+	if err != nil {
+		fill.Close()
+		legacy.Close()
+		fillExists.Close()
+		return nil, fmt.Errorf("failed to prepare legacy existence probe: %w", err)
+	}
+	return &fillStatements{fill: fill, legacy: legacy, fillExists: fillExists, legacyExists: legacyExists}, nil
+}
+
+func (s *fillStatements) rowExists(stmt *sql.Stmt, ts float64, endpoint string) bool {
+	var one int
+	return stmt.QueryRow(ts, endpoint).Scan(&one) == nil
 }
 
 func (s *fillStatements) close() {
@@ -499,6 +591,8 @@ func (s *fillStatements) close() {
 	}
 	s.fill.Close()
 	s.legacy.Close()
+	s.fillExists.Close()
+	s.legacyExists.Close()
 }
 
 // FillLadderSession is one ticker-day's fill store opened for write-through
@@ -519,9 +613,11 @@ type FillLadderSession struct {
 	capHit  bool
 	closed  bool
 	started bool
-	// committedBytes is res.Bytes as of the last commit, so the next commit is
-	// triggered by bytes added since, not the running total.
-	committedBytes int64
+	// committedWritten and committedBytes are res as of the last commit.
+	// The gap to res is the open transaction that Close would roll back; a
+	// failure report must use the committed snapshot, not the uncommitted tail.
+	committedWritten int
+	committedBytes   int64
 }
 
 // OpenFillLadderSession prepares a write-through session for one ticker-day.
@@ -542,28 +638,34 @@ func (dw *DataWriter) OpenFillLadderSession(ticker string, date time.Time, maxBy
 	// GetConnection again, so its lastUsed cannot be refreshed; without the pin
 	// the idle reaper would close it mid-parse and the next checkpoint's
 	// db.Begin() would fail with "sql: database is closed".
-	if dw.pool.Pin(path) == nil {
+	if err := dw.pinForWrite(path, db); err != nil {
+		return nil, fmt.Errorf("fill session: %w", err)
+	}
+	// Release the pin before discarding on setup failure: Discard deliberately
+	// skips pinned connections, so calling it while still pinned leaked the pin
+	// forever and the handle was never reaped.
+	releaseOnError := func() {
+		dw.pool.Unpin(path)
 		dw.pool.Discard(path)
-		return nil, fmt.Errorf("fill session: connection for %s vanished before it could be pinned", path)
 	}
 	if err := ensureProfileFillTable(db); err != nil {
-		dw.pool.Discard(path)
+		releaseOnError()
 		return nil, fmt.Errorf("failed to ensure fill table: %w", err)
 	}
 	if err := ensureProfileFill2Table(db); err != nil {
-		dw.pool.Discard(path)
+		releaseOnError()
 		return nil, fmt.Errorf("failed to ensure fill2 table: %w", err)
 	}
 	markProfileStoreReady(path)
 	tx, err := db.Begin()
 	if err != nil {
-		dw.pool.Unpin(path)
+		releaseOnError()
 		return nil, fmt.Errorf("failed to begin fill transaction: %w", err)
 	}
 	stmts, err := prepareFillStatements(tx)
 	if err != nil {
 		tx.Rollback()
-		dw.pool.Unpin(path)
+		releaseOnError()
 		return nil, err
 	}
 	s := &FillLadderSession{
@@ -602,7 +704,7 @@ func (s *FillLadderSession) WriteChunk(chunk []LadderFill) (FillWriteResult, err
 	if s.res.CapHit {
 		s.capHit = true
 	}
-	if s.res.Bytes-s.committedBytes >= fillSessionCommitBytes {
+	if s.res.Bytes-s.committedBytes >= fillSessionCommitBytes.Load() {
 		if err := s.checkpoint(); err != nil {
 			return s.res, err
 		}
@@ -612,7 +714,22 @@ func (s *FillLadderSession) WriteChunk(chunk []LadderFill) (FillWriteResult, err
 
 // fillSessionCommitBytes is how much one fill session writes before it commits
 // and reopens its transaction.
-const fillSessionCommitBytes = 16 << 20
+const defaultFillSessionCommitBytes int64 = 16 << 20
+
+var fillSessionCommitBytes atomic.Int64
+
+func init() { fillSessionCommitBytes.Store(defaultFillSessionCommitBytes) }
+
+// SetFillSessionCommitBytesForTest lowers the checkpoint threshold so a test
+// can exercise the committed-prefix path without generating 16 MB. The
+// returned function restores the production value.
+func SetFillSessionCommitBytesForTest(n int64) func() {
+	if n <= 0 {
+		n = defaultFillSessionCommitBytes
+	}
+	fillSessionCommitBytes.Store(n)
+	return func() { fillSessionCommitBytes.Store(defaultFillSessionCommitBytes) }
+}
 
 // checkpoint commits the open transaction and starts a fresh one, so the WAL
 // never grows to a full day's worth. Already-written chunks stay written.
@@ -622,6 +739,7 @@ func (s *FillLadderSession) checkpoint() error {
 		s.closed = true
 		return fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
+	s.committedWritten = s.res.Written
 	s.committedBytes = s.res.Bytes
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -637,8 +755,10 @@ func (s *FillLadderSession) checkpoint() error {
 	s.tx = tx
 	s.stmts = stmts
 	// Carry the running totals: the day's cap and its byte count span commits.
+	// already stays at the pre-session bytes; res.Bytes is this session's
+	// running total, so zeroing already here would drop the earlier spend from
+	// the next cap check.
 	s.writer.stmts = stmts
-	s.writer.already = 0
 	s.writer.res = &s.res
 	s.writer.limit = s.limit
 	return nil
@@ -654,12 +774,27 @@ func (s *FillLadderSession) Commit() (FillWriteResult, error) {
 		return s.res, nil
 	}
 	s.closed = true
-	s.releasePin()
 	s.stmts.close()
-	if err := s.tx.Commit(); err != nil {
+	// Keep the pool pin until the transaction has committed; releasing it
+	// first lets the idle reaper close the handle in the commit window.
+	err := s.tx.Commit()
+	s.releasePin()
+	if err != nil {
 		return s.res, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
+	s.committedWritten = s.res.Written
+	s.committedBytes = s.res.Bytes
 	return s.res, nil
+}
+
+// CommittedResult is what a failed or cancelled session left on disk. The
+// caller reports and records this, not the uncommitted tail that Close rolls
+// back.
+func (s *FillLadderSession) CommittedResult() FillWriteResult {
+	if s == nil {
+		return FillWriteResult{}
+	}
+	return FillWriteResult{Written: s.committedWritten, Bytes: s.committedBytes, CapHit: s.capHit}
 }
 
 // Close discards the session, rolling back any chunks not committed. It is safe
@@ -738,9 +873,33 @@ func (w *fillChainWriter) writeChunk(chunk []LadderFill) error {
 			if err != nil {
 				return err
 			}
-			if w.already+w.res.Bytes+int64(len(payload)) > w.limit {
-				w.res.CapHit = true
-				return nil
+			// A full ladder is mirrored into the legacy table too. Both rows
+			// consume the day's byte budget, so the cap check must include the
+			// mirror before deciding whether the row fits.
+			var legacy []byte
+			if !isProfileDelta(stored) {
+				legacy, err = gzipJSON(json.RawMessage(stripProfileMeta(stored)))
+				if err != nil {
+					return err
+				}
+			}
+			needed := int64(len(payload)) + int64(len(legacy))
+			if w.already+w.res.Bytes+needed > w.limit {
+				// A retry may contain rows already present (ON CONFLICT DO
+				// NOTHING): those consume no new bytes and must not trip the
+				// cap and drop following new ladders. Only near the cap do we
+				// pay for the existence probes.
+				actual := int64(0)
+				if !w.stmts.rowExists(w.stmts.fillExists, fill.Timestamp, endpoint) {
+					actual += int64(len(payload))
+				}
+				if legacy != nil && !w.stmts.rowExists(w.stmts.legacyExists, fill.Timestamp, endpoint) {
+					actual += int64(len(legacy))
+				}
+				if w.already+w.res.Bytes+actual > w.limit {
+					w.res.CapHit = true
+					return nil
+				}
 			}
 			result, err := w.stmts.fill.Exec(fill.Timestamp, endpoint, chainID, payload)
 			if err != nil {
@@ -756,15 +915,12 @@ func (w *fillChainWriter) writeChunk(chunk []LadderFill) error {
 				// ladder on the next stored row.
 				chain = profileFillKeyframeEvery
 			}
-			if !isProfileDelta(stored) {
-				legacy, err := gzipJSON(json.RawMessage(stripProfileMeta(stored)))
+			if legacy != nil {
+				result, err := w.stmts.legacy.Exec(fill.Timestamp, endpoint, legacy)
 				if err != nil {
-					return err
-				}
-				if _, err := w.stmts.legacy.Exec(fill.Timestamp, endpoint, legacy); err != nil {
 					return fmt.Errorf("failed to mirror filled ladder %s: %w", endpoint, err)
 				}
-				if rows > 0 {
+				if lrows, err := result.RowsAffected(); err == nil && lrows > 0 {
 					w.res.Bytes += int64(len(legacy))
 				}
 			}

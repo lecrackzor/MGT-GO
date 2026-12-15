@@ -27,8 +27,16 @@ func TestGetDataUsageSumsDayFolders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A sibling that is not a day folder must not be counted.
+	// A sibling that is not a day folder must not be counted, and neither may a
+	// backup directory that merely shares the data-root prefix.
 	if err := os.MkdirAll(filepath.Join(root, "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(root, "Tickers backup")
+	if err := os.MkdirAll(backup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backup, "SPX.db"), make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

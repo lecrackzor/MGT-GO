@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"market-terminal/internal/config"
 )
 
 // legacyChart creates a ticker_data table that still carries the legacy
@@ -117,6 +119,154 @@ func TestMigrateLegacyChartMovesBlobsToSiblingFile(t *testing.T) {
 	// The backup still holds the original column and blob bytes.
 	if _, err := os.Stat(path + ".pre-migrate"); err != nil {
 		t.Fatalf("backup missing: %v", err)
+	}
+
+	// The loader opens the sibling read-only; that fails unless the migrated
+	// file was created in WAL mode and checkpointed.
+	dl := NewDataLoader(&config.Settings{DataDirectory: dir}, func(string, string) {})
+	defer dl.Close()
+	rdb, err := dl.pool.GetConnection(ProfileDBPath(path), true)
+	if err != nil {
+		t.Fatalf("migrated profile is unreadable read-only: %v", err)
+	}
+	if err := rdb.QueryRow(`SELECT count(*) FROM endpoint_profile`).Scan(&total); err != nil {
+		t.Fatalf("read migrated profile read-only: %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("read-only endpoint rows = %d, want 3", total)
+	}
+}
+
+// An interrupted migration after DROP COLUMN leaves a verified .migrating file
+// behind. A rerun must install it instead of reporting "no profiles_blob" and
+// leaving the ladder data orphaned.
+func TestMigrateLegacyChartRecoversOrphanedMigratingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := legacyChart(t, dir, "SPX")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLegacyBlob(t, db, 1000, map[string]interface{}{
+		"classic_zero": map[string]interface{}{
+			"spot":    6000.0,
+			"strikes": json.RawMessage(`[[6000,1.0,2.0,[1.0,1.0,1.0,1.0]]]`),
+		},
+	})
+	db.Close()
+	if _, err := MigrateLegacyChart(path); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := ProfileDBPath(path)
+	// Simulate the crash state: sibling missing, .migrating present, chart
+	// already has the column dropped, backup still exists.
+	if err := os.Rename(profilePath, profilePath+".migrating"); err != nil {
+		t.Fatal(err)
+	}
+	inspect, err := InspectLegacyChart(path)
+	if err != nil {
+		t.Fatalf("inspect orphan: %v", err)
+	}
+	if !inspect.OrphanedProfile || inspect.Skipped != "no profiles_blob column" {
+		t.Fatalf("inspect orphan report = %+v", inspect)
+	}
+
+	rep, err := MigrateLegacyChart(path)
+	if err != nil {
+		t.Fatalf("rerun failed: %v", err)
+	}
+	if rep.ProfilePath != profilePath || rep.LadderRows != 1 {
+		t.Fatalf("recovery report = %+v", rep)
+	}
+	if _, err := os.Stat(profilePath); err != nil {
+		t.Fatalf("profile was not installed: %v", err)
+	}
+	if _, err := os.Stat(profilePath + ".migrating"); !os.IsNotExist(err) {
+		t.Fatalf(".migrating still present after recovery")
+	}
+}
+
+// A legacy blob written with spaces/newlines must migrate byte-for-byte; the
+// old gzipJSON path compacted it and verification then rejected the migration.
+func TestMigrateLegacyChartPreservesWhitespacePayload(t *testing.T) {
+	dir := t.TempDir()
+	path := legacyChart(t, dir, "SPX")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := []byte(`{
+    "spot": 6000.0,
+    "strikes": [[6000, 1.0, 2.0]]
+  }`)
+	raw := append(append([]byte("{\n  \"classic_zero\": "), inner...), []byte("\n}")...)
+	blob, err := gzipRaw(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ticker_data (timestamp, spot, zero_gamma, profiles_blob) VALUES (?, ?, ?, ?)`,
+		1000.0, 6000.0, 5990.0, blob); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	rep, err := MigrateLegacyChart(path)
+	if err != nil {
+		t.Fatalf("whitespace blob migration: %v", err)
+	}
+	if rep.Endpoints != 1 || rep.LadderRows != 1 {
+		t.Fatalf("report = %+v", rep)
+	}
+	pdb, err := sql.Open("sqlite", ProfileDBPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pdb.Close()
+	var payload []byte
+	if err := pdb.QueryRow(`SELECT payload FROM endpoint_profile WHERE endpoint='classic_zero'`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	got, err := gunzipBytes(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(inner) {
+		t.Fatalf("payload whitespace changed:\n got: %s\nwant: %s", got, inner)
+	}
+}
+
+// A dry-run inspection must not checkpoint or otherwise write an archive file.
+func TestInspectLegacyChartIsReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := legacyChart(t, dir, "SPX")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLegacyBlob(t, db, 1000, map[string]interface{}{"classic_zero": map[string]interface{}{"spot": 6000.0}})
+	db.Close()
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0o644)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := InspectLegacyChart(path)
+	if err != nil {
+		t.Fatalf("read-only inspect: %v", err)
+	}
+	if rep.Skipped != "" || rep.BlobRows != 1 {
+		t.Fatalf("inspect report = %+v", rep)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("inspect changed file size %d -> %d", before.Size(), after.Size())
 	}
 }
 

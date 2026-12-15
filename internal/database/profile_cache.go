@@ -2,6 +2,7 @@ package database
 
 import (
 	"container/list"
+	"database/sql"
 	"fmt"
 	"strings"
 	"sync"
@@ -22,6 +23,17 @@ type profileCacheKey struct {
 	endpoint string
 }
 
+type profileCoverage struct {
+	rows    int64
+	bytes   int64
+	version int64
+	// conn is the pooled *sql.DB whose connection produced version.
+	// PRAGMA data_version is connection-local; a reopened handle starts with an
+	// unrelated counter that can equal a cached one, so a different handle must
+	// force a rebuild.
+	conn *sql.DB
+}
+
 type profileCacheEntry struct {
 	key profileCacheKey
 	// ts is the newest ROW timestamp applied to body, not the instant it was
@@ -30,11 +42,11 @@ type profileCacheEntry struct {
 	ts float64
 	// body is the stripped live ladder as of ts.
 	body []byte
-	// rows is the number of endpoint_profile rows for this endpoint with
-	// timestamp <= ts at the moment body was built. A late row inserted at or
-	// before ts changes this count without changing ts, so the entry becomes a
-	// stale base and must be rebuilt rather than extended (D4).
-	rows int64
+	// coverage fingerprints endpoint_profile rows for this endpoint with
+	// timestamp <= ts at the moment body was built. A late insert or an
+	// in-place payload update at or before ts changes it without changing ts,
+	// so the entry becomes a stale base and must be rebuilt (D4).
+	coverage profileCoverage
 	// keyframeTS is the timestamp of the full ladder this body was built from.
 	// A request in a different keyframe cannot extend this entry.
 	keyframeTS float64
@@ -89,7 +101,10 @@ func (dl *DataLoader) profileAtCached(path string, db profileQuery, endpoint str
 		return nil, 0, 0, err
 	}
 	fillBody, fillTS, fillErr := profileFillAt(db, endpoint, at)
-	if fillErr == nil && fillBody != nil && fillTS > liveTS {
+	if fillErr != nil {
+		return nil, 0, 0, fillErr
+	}
+	if fillBody != nil && fillTS > liveTS {
 		return stripProfileMeta(fillBody), fillTS, 0, nil
 	}
 	return liveBody, liveTS, chain, nil
@@ -125,40 +140,61 @@ func (dl *DataLoader) profileAtLiveCached(path string, db profileQuery, endpoint
 			}
 		}
 	}
-	body, ts, chain, err := profileAtLive(db, endpoint, at)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	if at != nil && body != nil {
-		covered, countErr := countRowsUpTo(db, endpoint, ts)
-		if countErr != nil {
-			covered = -1 // unknown fingerprint: force a rebuild next time
+	for attempt := 0; ; attempt++ {
+		before, haveBefore := readDataVersion(db)
+		body, ts, chain, err := profileAtLive(db, endpoint, at)
+		if err != nil {
+			return nil, 0, 0, err
 		}
-		dl.cacheLiveRow(key, ts, body, covered)
+		if at != nil && body != nil {
+			covered, coverageErr := liveCoverage(db, endpoint, ts)
+			if coverageErr != nil {
+				covered = profileCoverage{rows: -1} // unknown: force a rebuild next time
+			}
+			// A writer commit between the ladder query and the coverage query
+			// would otherwise store the old body under a fingerprint that
+			// already includes the new row/rewrite, poisoning the cache.
+			if haveBefore && covered.version >= 0 && covered.version != before {
+				if attempt == 0 {
+					continue
+				}
+				covered = profileCoverage{rows: -1, conn: covered.conn}
+			}
+			dl.cacheLiveRow(key, ts, body, covered)
+		}
+		return body, ts, chain, nil
 	}
-	return body, ts, chain, nil
 }
 
 // entryStillFresh reports whether the cached entry's rowset has not changed at
 // or before its ts. A new row beyond e.ts does not disturb the base (the extend
-// path reads it); a new row at or before e.ts does, and forces a rebuild.
+// path reads it); a late insert or in-place payload update at or before e.ts
+// does, and forces a rebuild.
 //
-// endpoint_profile is WITHOUT ROWID, so max(rowid) is not available; the row
-// count of the covered range is the fingerprint instead. A late insert inside
-// the range raises it, and since a live row is never deleted or rewritten at an
-// instant the base already covers, the count can only grow.
+// SQLite's PRAGMA data_version changes whenever another connection commits to
+// the same file, which catches a same-length ladder rewrite. The covered row
+// count and payload byte total also catch changes made through the same
+// connection (tests) or when data_version is unavailable.
 func (dl *DataLoader) entryStillFresh(db profileQuery, endpoint string, e *profileCacheEntry) (bool, error) {
-	if e.rows < 0 {
+	if e.coverage.rows < 0 {
 		return false, nil
 	}
-	var count int64
-	if err := db.QueryRow(`SELECT count(*) FROM endpoint_profile WHERE endpoint = ? AND timestamp <= ?`, endpoint, e.ts).Scan(&count); err != nil {
+	if d, ok := db.(*sql.DB); ok && e.coverage.conn != nil && e.coverage.conn != d {
+		return false, nil
+	}
+	if e.coverage.version >= 0 {
+		if version, ok := readDataVersion(db); ok && version != e.coverage.version {
+			return false, nil
+		}
+	}
+	var count, bytes int64
+	if err := db.QueryRow(`SELECT count(*), COALESCE(SUM(length(payload)), 0) FROM endpoint_profile WHERE endpoint = ? AND timestamp <= ?`, endpoint, e.ts).Scan(&count, &bytes); err != nil {
 		if strings.Contains(err.Error(), "no such table") {
-			return count == e.rows, nil
+			return count == e.coverage.rows && bytes == e.coverage.bytes, nil
 		}
 		return false, err
 	}
-	return count == e.rows, nil
+	return count == e.coverage.rows && bytes == e.coverage.bytes, nil
 }
 
 // extendLiveFrom reads rows in (e.ts, at] and applies them on top of e.body. It
@@ -166,6 +202,11 @@ func (dl *DataLoader) entryStillFresh(db profileQuery, endpoint string, e *profi
 // must do a full rebuild) or when the read does not line up.
 func (dl *DataLoader) extendLiveFrom(db profileQuery, endpoint string, at *float64, e *profileCacheEntry) ([]byte, float64, int, bool, error) {
 	if e.ts <= 0 || *at < e.ts {
+		return nil, 0, 0, false, nil
+	}
+	before, haveBefore := readDataVersion(db)
+	if haveBefore && e.coverage.version >= 0 && before != e.coverage.version {
+		// A commit landed between the freshness check and this read; rebuild.
 		return nil, 0, 0, false, nil
 	}
 	rows, err := db.Query(`SELECT timestamp, payload FROM endpoint_profile WHERE endpoint = ? AND timestamp > ? AND timestamp <= ? ORDER BY timestamp`,
@@ -225,34 +266,60 @@ func (dl *DataLoader) extendLiveFrom(db profileQuery, endpoint string, at *float
 		chain = profileDeltaChain(items[len(items)-1].raw)
 	}
 	stripped := stripProfileMeta(body)
-	covered, countErr := countRowsUpTo(db, endpoint, lastTS)
-	if countErr != nil {
-		covered = -1 // unknown fingerprint: force a rebuild next time
+	covered, coverageErr := liveCoverage(db, endpoint, lastTS)
+	if coverageErr != nil {
+		covered = profileCoverage{rows: -1} // unknown: force a rebuild next time
+	}
+	if haveBefore && covered.version >= 0 && covered.version != before {
+		// A commit during the extension means the base/new rows may be
+		// inconsistent; let the caller do a full rebuild.
+		return nil, 0, 0, false, nil
 	}
 	dl.cacheLiveRow(profileCacheKey{path: e.key.path, endpoint: endpoint}, lastTS, stripped, covered)
 	return stripped, lastTS, chain, true, nil
 }
 
-// countRowsUpTo is the fingerprint of the live rows a cached body covers.
-func countRowsUpTo(db profileQuery, endpoint string, ts float64) (int64, error) {
-	var count int64
-	err := db.QueryRow(`SELECT count(*) FROM endpoint_profile WHERE endpoint = ? AND timestamp <= ?`, endpoint, ts).Scan(&count)
-	if err != nil && strings.Contains(err.Error(), "no such table") {
-		return 0, nil
+// readDataVersion reads SQLite's connection-local data_version counter.
+func readDataVersion(db profileQuery) (int64, bool) {
+	var version int64
+	if err := db.QueryRow(`PRAGMA data_version`).Scan(&version); err != nil {
+		return 0, false
 	}
-	return count, err
+	return version, true
+}
+
+// liveCoverage fingerprints the live rows a cached body covers: their count,
+// payload byte total, and the connection's data_version.
+func liveCoverage(db profileQuery, endpoint string, ts float64) (profileCoverage, error) {
+	cov := profileCoverage{rows: -1, version: -1}
+	if d, ok := db.(*sql.DB); ok {
+		cov.conn = d
+	}
+	var version int64
+	if err := db.QueryRow(`PRAGMA data_version`).Scan(&version); err == nil {
+		cov.version = version
+	}
+	err := db.QueryRow(`SELECT count(*), COALESCE(SUM(length(payload)), 0) FROM endpoint_profile WHERE endpoint = ? AND timestamp <= ?`, endpoint, ts).Scan(&cov.rows, &cov.bytes)
+	if err != nil && strings.Contains(err.Error(), "no such table") {
+		cov.rows, cov.bytes = 0, 0
+		return cov, nil
+	}
+	if err != nil {
+		return profileCoverage{rows: -1, conn: cov.conn}, err
+	}
+	return cov, nil
 }
 
 // cacheLiveRow stores a rebuilt body keyed on the newest row timestamp applied,
-// with the covered-row count as its freshness fingerprint. A nil fingerprint
-// (rows < 0) is never extended, so a failed count only costs a rebuild.
-func (dl *DataLoader) cacheLiveRow(key profileCacheKey, ts float64, body []byte, rows int64) {
+// with its coverage fingerprint. A failed fingerprint (rows < 0) is never
+// extended, so the error only costs a rebuild.
+func (dl *DataLoader) cacheLiveRow(key profileCacheKey, ts float64, body []byte, coverage profileCoverage) {
 	if dl.profileCache == nil || body == nil {
 		return
 	}
 	cp := make([]byte, len(body))
 	copy(cp, body)
-	dl.profileCache.put(&profileCacheEntry{key: key, ts: ts, body: cp, rows: rows})
+	dl.profileCache.put(&profileCacheEntry{key: key, ts: ts, body: cp, coverage: coverage})
 }
 
 // isLiveReadAt is true for a read at a concrete instant (nil means "newest",

@@ -278,9 +278,17 @@ func (dcc *DataCollectionCoordinator) checkDateRollover() {
 		dcc.mu.RUnlock()
 
 		if perTickerScheduler != nil {
-			dcc.debugPrint("Date rollover: Triggering immediate polling for all tickers", "coordinator")
-			log.Printf("DataCollectionCoordinator: Triggering immediate polling for all tickers on date rollover")
-			perTickerScheduler.TriggerImmediatePolling()
+			if utils.IsMarketOpen() {
+				dcc.debugPrint("Date rollover: Triggering immediate polling for all tickers", "coordinator")
+				log.Printf("DataCollectionCoordinator: Triggering immediate polling for all tickers on date rollover")
+				perTickerScheduler.TriggerImmediatePolling()
+			} else {
+				// The 08:30 ET rollover precedes the 09:30 open; ticker loops
+				// are already parked on the open-aligned timer, so a closed
+				// market trigger would just be skipped.
+				dcc.debugPrint("Date rollover: Market closed; ticker loops will wake at the next session open", "coordinator")
+				log.Printf("DataCollectionCoordinator: Date rollover before open; ticker loops will wake at next session open")
+			}
 		} else {
 			dcc.debugPrint("Date rollover: WARNING - perTickerScheduler is nil, cannot trigger polling", "error")
 			log.Printf("DataCollectionCoordinator: WARNING - perTickerScheduler is nil, cannot trigger polling on date rollover")
@@ -406,7 +414,7 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 			continue
 		}
 		dcc.logf("coordinator", "Processing completed data for %s (fields: %d)", ticker, len(data))
-		dcc.ProcessCompletedTickerData(ticker, data)
+		dcc.processCompletedTickerDataAt(ticker, data, fetchedAt)
 	}
 }
 
@@ -647,10 +655,11 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 		// time, not against a fresher sibling's timestamp. A stale endpoint's
 		// scalars and ladder must not be stored at the newer row time, so it
 		// contributes nothing at all.
-		if fetchedUnix > 0 && fetchedUnix-ts > float64(maxAge) {
+		age := fetchedUnix - ts
+		if fetchedUnix > 0 && (age > float64(maxAge) || age < -float64(maxAge)) {
 			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, query.Ticker+":"+query.Endpoint)
-			dcc.logf("coordinator", "Dropping %s:%s: stale by %.0fs (limit %ds)",
-				query.Ticker, query.Endpoint, fetchedUnix-ts, maxAge)
+			dcc.logf("coordinator", "Dropping %s:%s: timestamp outside +/-%ds of fetch (age %.0fs)",
+				query.Ticker, query.Endpoint, maxAge, age)
 			continue
 		}
 		// Keep each endpoint's own vendor timestamp alongside the merged row
@@ -784,11 +793,6 @@ func isBlank(v interface{}) bool {
 	return len(trimmed) == 0 || string(trimmed) == "null"
 }
 
-// sessionSlackSeconds is how far outside [open, close] a sample may be stamped
-// and still be in-session. The first poll after the open lands a second or two
-// before 09:30 by clock skew, and should not be rejected for it.
-const sessionSlackSeconds = 60
-
 // maxSampleAgeSeconds is the configured age limit for a live sample, or the
 // default when unset. The per-endpoint gate (D2) and the whole-sample gate
 // (MGT-006) must agree on it, so both read it here.
@@ -808,8 +812,9 @@ func (dcc *DataCollectionCoordinator) maxSampleAgeSeconds() int {
 func (dcc *DataCollectionCoordinator) rejectSample(ticker string, vendorTS, fetchedAt float64) string {
 	maxAge := dcc.maxSampleAgeSeconds()
 	// A snapshot stamped in the future relative to fetch is as wrong as an old
-	// one; the age test below is one-sided on purpose (vendorTS <= fetchedAt).
-	if fetchedAt-vendorTS > float64(maxAge) {
+	// one; check both sides of the age window.
+	age := fetchedAt - vendorTS
+	if age > float64(maxAge) || age < -float64(maxAge) {
 		return "stale"
 	}
 
@@ -817,9 +822,7 @@ func (dcc *DataCollectionCoordinator) rejectSample(ticker string, vendorTS, fetc
 	// the 8:30 ET rollover already applied, so a 07:59 pre-open snapshot maps to
 	// the previous session rather than being compared against "today".
 	fetchedET := time.Unix(int64(fetchedAt), 0).In(utils.GetMarketTimezone())
-	openAt, closeAt := utils.MarketOpenCloseTimes(utils.GetMarketDateForDate(fetchedET))
-	lo := float64(openAt.Unix()) - sessionSlackSeconds
-	hi := float64(closeAt.Unix()) + sessionSlackSeconds
+	lo, hi := utils.SessionBoundsWithSkew(utils.GetMarketDateForDate(fetchedET))
 	if vendorTS < lo || vendorTS > hi {
 		return "out_of_session"
 	}
@@ -828,8 +831,19 @@ func (dcc *DataCollectionCoordinator) rejectSample(ticker string, vendorTS, fetc
 
 // ProcessCompletedTickerData writes completed ticker data.
 func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, data map[string]interface{}) {
+	dcc.processCompletedTickerDataAt(ticker, data, time.Time{})
+}
+
+// processCompletedTickerDataAt is ProcessCompletedTickerData with the batch's
+// fetch timestamp. Using the same reference instant as the per-endpoint gate
+// prevents a slow batch from rejecting a sample that was fresh when fetched.
+func (dcc *DataCollectionCoordinator) processCompletedTickerDataAt(ticker string, data map[string]interface{}, fetchedAt time.Time) {
 	// Calculate timestamp
 	currentTime := float64(time.Now().Unix())
+	referenceTime := currentTime
+	if !fetchedAt.IsZero() {
+		referenceTime = float64(fetchedAt.Unix())
+	}
 	var timestampSeconds float64
 	if apiTimestamp, ok := data["timestamp"].(float64); ok {
 		// Check if timestamp is in milliseconds (> 1e10)
@@ -850,7 +864,7 @@ func (dcc *DataCollectionCoordinator) ProcessCompletedTickerData(ticker string, 
 	// the current session (a little slack for the first second) and must not be
 	// older than MaxSampleAgeSeconds. The opening poll otherwise receives the
 	// vendor's pre-open snapshot and files it 16 hours out of session.
-	if reason := dcc.rejectSample(ticker, timestampSeconds, currentTime); reason != "" {
+	if reason := dcc.rejectSample(ticker, timestampSeconds, referenceTime); reason != "" {
 		switch reason {
 		case "stale":
 			dcc.bumpIngest(func(s *IngestStats) map[string]int64 { return s.RejectedStale }, ticker)

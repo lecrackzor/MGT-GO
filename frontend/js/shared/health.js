@@ -12,6 +12,7 @@
 export const FEED_STALL_SECONDS = 15;
 
 function numberOrNull(value) {
+    if (value === null || value === undefined || value === '') return null;
     const n = Number(value);
     return Number.isFinite(n) ? n : null;
 }
@@ -26,14 +27,17 @@ function sumCounts(map) {
     return total;
 }
 
-function newestCommitted(lastCommitted) {
-    let newest = null;
-    if (!lastCommitted || typeof lastCommitted !== 'object') return newest;
-    for (const key of Object.keys(lastCommitted)) {
-        const n = numberOrNull(lastCommitted[key]);
-        if (n !== null && (newest === null || n > newest)) newest = n;
+function committedSamples(lastCommitted, expectedTickers) {
+    const samples = [];
+    if (!lastCommitted || typeof lastCommitted !== 'object') return samples;
+    const keys = Array.isArray(expectedTickers) && expectedTickers.length
+        ? expectedTickers
+        : Object.keys(lastCommitted);
+    for (const key of keys) {
+        const timestamp = numberOrNull(lastCommitted[key]);
+        samples.push({ ticker: key, timestamp: timestamp === null ? null : timestamp });
     }
-    return newest;
+    return samples;
 }
 
 export function ageLabel(seconds) {
@@ -89,7 +93,15 @@ export function describeHealth(payload, nowSeconds) {
     const accepted = sumCounts(ingest.accepted);
     const stale = sumCounts(ingest.rejected_stale);
     const lastCommitted = writer.last_committed || {};
-    const newest = newestCommitted(lastCommitted);
+    const committed = committedSamples(lastCommitted, payload.tickers);
+    const committedNumeric = committed.filter((sample) => sample.timestamp !== null);
+    const neverCommitted = committed.filter((sample) => sample.timestamp === null);
+    let oldest = null;
+    let newest = null;
+    for (const sample of committedNumeric) {
+        if (oldest === null || sample.timestamp < oldest.timestamp) oldest = sample;
+        if (newest === null || sample.timestamp > newest.timestamp) newest = sample;
+    }
 
     if (payload.market_open) {
         if (accepted === 0 && stale > 0) return clockSkew(stale);
@@ -101,20 +113,42 @@ export function describeHealth(payload, nowSeconds) {
                 title: 'The session is open but no sample has been committed.',
             };
         }
-        const age = Math.max(0, Math.round(now - newest));
-        if (age > FEED_STALL_SECONDS) {
+        const oldestAge = Math.max(0, Math.round(now - oldest.timestamp));
+        const newestAge = Math.max(0, Math.round(now - newest.timestamp));
+        if (oldestAge > FEED_STALL_SECONDS) {
+            const stalled = committedNumeric
+                .map((sample) => ({
+                    ticker: sample.ticker,
+                    age: Math.max(0, Math.round(now - sample.timestamp)),
+                }))
+                .filter((sample) => sample.age > FEED_STALL_SECONDS)
+                .sort((a, b) => b.age - a.age);
+            const names = stalled.slice(0, 3)
+                .map((sample) => `${sample.ticker} ${ageLabel(sample.age)}`)
+                .join(', ');
+            const more = stalled.length > 3 ? ` +${stalled.length - 3} more` : '';
             return {
                 level: 'err',
                 stalled: true,
-                text: `Feed stalled ${ageLabel(age)}`,
-                title: `The newest committed sample is ${ageLabel(age)} old during an open session. The spot readout and profile layers are no longer live.`,
+                text: `Feed stalled ${ageLabel(oldestAge)}`,
+                title: `Stalled during an open session: ${names}${more}. The spot readout and profile layers are no longer live for stalled tickers.`,
+            };
+        }
+        if (neverCommitted.length > 0) {
+            const names = neverCommitted.slice(0, 3).map((sample) => sample.ticker).join(', ');
+            const more = neverCommitted.length > 3 ? ` +${neverCommitted.length - 3} more` : '';
+            return {
+                level: 'warn',
+                stalled: false,
+                text: 'Feed: no commit yet for ' + names,
+                title: `No sample has been committed for ${names}${more} during an open session. All other live tickers are fresh.`,
             };
         }
         return {
             level: 'ok',
             stalled: false,
             text: 'Feed: live',
-            title: `The newest committed sample is ${age}s old.`,
+            title: `The newest committed sample is ${newestAge}s old.`,
         };
     }
 

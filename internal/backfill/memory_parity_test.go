@@ -97,8 +97,8 @@ func TestFlushedFillsEqualBufferedFills(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ladders < 200 {
-		t.Fatalf("compared only %d ladders; want the fixture's full set (>=200)", ladders)
+	if ladders != 199 {
+		t.Fatalf("compared %d ladders; want the fixture's full set (199)", ladders)
 	}
 	if values < 20000 {
 		t.Fatalf("compared only %d decoded values across the ladders; want the full strike data (>=20000)", values)

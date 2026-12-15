@@ -44,6 +44,12 @@ func normalizeProfile(raw []byte) []byte {
 	if len(raw) == 0 || raw[0] != '{' {
 		return raw
 	}
+	// Already in the current storage shape (a recovered payload normalized by
+	// BackfillLadderPayload, or a freshly stored chain row). Re-parsing it here
+	// would add an unmarshal/marshal pair per ladder for no change.
+	if profileIsCurrent(raw) {
+		return raw
+	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil || obj == nil {
 		return raw
@@ -137,7 +143,7 @@ func prepareProfileStore(path string) error {
 	if _, ok := profileStoreReady.Load(path); ok {
 		return nil
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", SQLiteURI(path))
 	if err != nil {
 		return err
 	}
@@ -186,6 +192,12 @@ func encodeProfile(prev []byte, prevChain int, next []byte) (stored []byte, chai
 	for _, key := range profileLadderKeys {
 		nextRaw, inNext := nextObj[key]
 		if !inNext {
+			if _, inPrev := prevObj[key]; inPrev {
+				// The new sample has no ladder for a key the base carried.
+				// A delta would leave the old ladder visible; store a full
+				// ladder so the absence is represented.
+				return next, 0, false, nil
+			}
 			continue
 		}
 		prevRaw, inPrev := prevObj[key]
@@ -258,7 +270,10 @@ func profileAt(db profileQuery, endpoint string, at *float64) ([]byte, float64, 
 		return nil, 0, 0, err
 	}
 	fillBody, fillTS, fillErr := profileFillAt(db, endpoint, at)
-	if fillErr == nil && fillBody != nil && fillTS > ts {
+	if fillErr != nil {
+		return nil, 0, 0, fillErr
+	}
+	if fillBody != nil && fillTS > ts {
 		return stripProfileMeta(fillBody), fillTS, 0, nil
 	}
 	return body, ts, chain, nil

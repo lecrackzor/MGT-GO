@@ -59,6 +59,46 @@ test('a closed session is quiet, not an error', () => {
     assert.match(d.text, /closed/i);
 });
 
+test('one stalled ticker is not masked by another fresh ticker', () => {
+    const d = describeHealth(payload({
+        now: 1000,
+        tickers: ['SPX', 'QQQ'],
+        writer: { last_committed: { SPX: 998, QQQ: 1000 - FEED_STALL_SECONDS - 30 }, write_errors: {} },
+    }));
+    assert.strictEqual(d.level, 'err');
+    assert.strictEqual(d.stalled, true);
+    assert.match(d.text, /Feed stalled/);
+    assert.match(d.title, /QQQ/);
+    assert.ok(!d.title.includes('SPX'), 'fresh tickers should not be named as stalled');
+});
+
+test('an expected live ticker with no commit is not hidden by a fresh ticker', () => {
+    const d = describeHealth(payload({
+        now: 1000,
+        tickers: ['SPX', 'QQQ'],
+        writer: { last_committed: { SPX: 998 }, write_errors: {} },
+    }));
+    assert.strictEqual(d.level, 'warn');
+    assert.match(d.text, /QQQ/);
+    assert.match(d.title, /QQQ/);
+});
+
+test('a null now argument falls back to the server clock', () => {
+    const d = describeHealth(payload({ now: 1000, writer: { last_committed: { SPX: 998 }, write_errors: {} } }), null);
+    assert.strictEqual(d.level, 'ok');
+});
+
+test('disabled tickers outside the expected list do not trigger a stall', () => {
+    const d = describeHealth(payload({
+        now: 1000,
+        tickers: ['SPX'],
+        writer: { last_committed: { SPX: 998, OLD: 10 }, write_errors: {} },
+    }));
+    assert.strictEqual(d.level, 'ok');
+    assert.strictEqual(d.stalled, false);
+    assert.match(d.text, /live/i);
+});
+
 test('the server clock is used, never the local one', () => {
     // A payload whose now is far from any real local clock still ages correctly.
     const d = describeHealth(payload({ now: 5000, writer: { last_committed: { SPX: 5000 - FEED_STALL_SECONDS - 1 }, write_errors: {} } }));

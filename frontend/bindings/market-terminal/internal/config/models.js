@@ -335,7 +335,7 @@ export class Settings {
         }
         if (!("MinFreeGB" in $$source)) {
             /**
-             * below this free space the archive pass is held; 0 uses the default
+             * hold recovery below this many GB free; 0 disables the floor
              * @member
              * @type {number}
              */

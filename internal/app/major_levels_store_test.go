@@ -98,8 +98,7 @@ func TestStoreMajorLevelsFillsAndThenRefillsABlankedBlock(t *testing.T) {
 	}
 
 	// Blank a block the way a recovery pass or a repair would leave rows: the
-	// columns set to NULL. Under MGT-025 a stored 0 is a real level, so NULL is
-	// the only "unknown" the fill will replace.
+	// columns set to NULL. NULL and placeholder 0 are both treated as missing.
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)

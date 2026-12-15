@@ -39,9 +39,12 @@ import (
 // the CI's pinned Go and a newer local toolchain for no content reason.
 const (
 	wantChartDigest = "a4034ba9145022eca26dcc5c055265fdbf22082a4f159dfd6040e8d3113571b0"
-	wantFillDigest  = "08ce70039989cf55ac45b92762fb28385e67890554b0c83898c1d8273e4b15a8"
-	wantChartRows   = 1200
-	wantFillRows    = 201
+	// Re-captured after covered() was fixed to recognize an exact live
+	// timestamp: the old search checked only the previous live timestamp, so
+	// two ladders whose timestamps already existed live were written again.
+	wantFillDigest = "255a2a29c02bff4a6b26e308c3f703822a03a9b3c20c0930f9073a6ae62ba350"
+	wantChartRows  = 1200
+	wantFillRows   = 199
 )
 
 // TestEODRecoveryGoldenOutput pins the exact output of the per-ticker archive

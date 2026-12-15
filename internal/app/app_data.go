@@ -239,15 +239,11 @@ func usSessionBounds(date time.Time) (int64, int64) {
 	loc := utils.GetMarketTimezone()
 	day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, loc)
 	now := time.Now().In(loc)
-	open := day.Add(9*time.Hour + 30*time.Minute)
+	open, closeAt := utils.MarketOpenCloseTimes(day)
 	if day.Year() == now.Year() && day.YearDay() == now.YearDay() && now.Before(open) {
-		day = day.AddDate(0, 0, -1)
-		for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
-			day = day.AddDate(0, 0, -1)
-		}
-		open = day.Add(9*time.Hour + 30*time.Minute)
+		day = utils.GetLastTradingDay(day.AddDate(0, 0, -1))
+		open, closeAt = utils.MarketOpenCloseTimes(day)
 	}
-	closeAt := day.Add(16 * time.Hour)
 	if closeAt.After(now) {
 		closeAt = now
 	}

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -61,7 +62,7 @@ type Settings struct {
 	ArchiveTaskTime                    string                  `yaml:"archive_task_time"`    // ET, when the headless archive run starts
 	EODMaxLadderMB                     int                     `yaml:"eod_max_ladder_mb"`
 	DataRetentionDays                  int                     `yaml:"data_retention_days"`    // 0 keeps every day folder
-	MinFreeGB                          int                     `yaml:"min_free_gb"`            // below this free space the archive pass is held; 0 uses the default
+	MinFreeGB                          int                     `yaml:"min_free_gb"`            // hold recovery below this many GB free; 0 disables the floor
 	AssumedLimitPerMin                 int                     `yaml:"assumed_limit_per_min"`  // request ceiling assumed when the API sends no rate-limit header; 0 uses the default
 	MaxSampleAgeSeconds                int                     `yaml:"max_sample_age_seconds"` // reject a live sample whose vendor time is older than this; 0 uses the default
 	Classic                            map[string]interface{}  `yaml:"classic"`
@@ -256,10 +257,11 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 	if settings.EODMaxLadderMB <= 0 {
 		settings.EODMaxLadderMB = DefaultEODMaxLadderMB
 	}
-	// A 0 free-space floor would disable the watermark; use the default so the
-	// archive pass always has a floor unless a positive value overrides it.
-	if settings.MinFreeGB <= 0 {
-		settings.MinFreeGB = DefaultMinFreeGB
+	// The free-space floor is opt-in. 0 disables it, so a config without the
+	// key does not silently hold recovery on a new install; a negative value
+	// is treated as off rather than as "unlimited gigabytes".
+	if settings.MinFreeGB < 0 {
+		settings.MinFreeGB = 0
 	}
 	// A 0 assumed request ceiling would leave the poll unbounded when the API
 	// sends no headers; use the default so a ceiling always exists.
@@ -270,6 +272,12 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 	if settings.MaxSampleAgeSeconds <= 0 {
 		settings.MaxSampleAgeSeconds = DefaultMaxSampleAgeSeconds
 	}
+	// Neither the nightly recovery nor the headless archive task can recover
+	// today's export before 17:00 ET; a configured earlier clock would target
+	// the previous session and leave today's archive for the next day. Normalize
+	// both to valid ET times so the UI and effective schedule agree.
+	settings.EODBackfillTime = normalizeArchiveTaskTime(settings.EODBackfillTime)
+	settings.ArchiveTaskTime = normalizeArchiveTaskTime(settings.ArchiveTaskTime)
 
 	// Load API key from environment variable first, fallback to config file
 	apiKey := os.Getenv(APIKeyEnvVar)
@@ -291,6 +299,12 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 		settings.NinjaAPIKey = strings.TrimSpace(os.Getenv(NinjaAPIKeyEnvVar))
 	}
 
+	// An empty tier list is Classic everywhere else; normalize it here so the
+	// settings UI does not enable every State/Greek layer the backend drops.
+	if len(settings.APISubscriptionTiers) == 0 {
+		settings.APISubscriptionTiers = []string{"classic"}
+	}
+
 	// Initialize TickerConfigs if nil
 	if settings.TickerConfigs == nil {
 		settings.TickerConfigs = make(map[string]TickerConfig)
@@ -298,6 +312,40 @@ func (sm *SettingsManager) LoadSettings() (*Settings, error) {
 
 	sm.settings = &settings
 	return sm.settings, nil
+}
+
+// normalizeArchiveTaskTime validates an ET HH:MM clock and clamps times before
+// the 17:00 ET archive publication to 17:00.
+func normalizeArchiveTaskTime(value string) string {
+	value = strings.TrimSpace(value)
+	parts := strings.SplitN(value, ":", 2)
+	if len(parts) != 2 || !allDigits(parts[0]) || len(parts[0]) > 2 || len(parts[1]) != 2 || !allDigits(parts[1]) {
+		return "17:15"
+	}
+	hour, err := strconv.Atoi(parts[0])
+	if err != nil || hour > 23 {
+		return "17:15"
+	}
+	minute, err := strconv.Atoi(parts[1])
+	if err != nil || minute > 59 {
+		return "17:15"
+	}
+	if hour < 17 {
+		return "17:00"
+	}
+	return fmt.Sprintf("%02d:%02d", hour, minute)
+}
+
+func allDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // SaveSettings saves settings to file
@@ -313,9 +361,6 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	// Update internal settings
-	sm.settings = settings
-
 	// Create directory if it doesn't exist
 	dir := filepath.Dir(sm.configFile)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -324,27 +369,35 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 
 	// Create a copy for saving
 	saveSettings := *settings
+	saveSettings.EODBackfillTime = normalizeArchiveTaskTime(saveSettings.EODBackfillTime)
+	saveSettings.ArchiveTaskTime = normalizeArchiveTaskTime(saveSettings.ArchiveTaskTime)
 
-	if !saveAPIKey {
-		// For normal saves, preserve existing API key from file if it exists
-		// This prevents wiping the API key when user changes other settings
-		if saveSettings.APITKey == "" {
-			// Try to load existing API key from file
-			if existingData, err := os.ReadFile(sm.configFile); err == nil {
-				var existingSettings Settings
-				if err := yaml.Unmarshal(existingData, &existingSettings); err == nil {
-					if existingSettings.APITKey != "" {
-						saveSettings.APITKey = existingSettings.APITKey
-					}
-				} else {
-					log.Printf("SaveSettingsWithOptions: Failed to parse existing file: %v", err)
-				}
-			} else {
-				log.Printf("SaveSettingsWithOptions: Could not read existing file: %v", err)
-			}
+	existingKey, existingNinja := "", ""
+	if existingData, err := os.ReadFile(sm.configFile); err == nil {
+		var existingSettings Settings
+		if err := yaml.Unmarshal(existingData, &existingSettings); err == nil {
+			existingKey = existingSettings.APITKey
+			existingNinja = strings.TrimSpace(existingSettings.NinjaAPIKey)
+		} else {
+			log.Printf("SaveSettingsWithOptions: Failed to parse existing file: %v", err)
 		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("SaveSettingsWithOptions: Could not read existing file: %v", err)
+	}
+	if !saveAPIKey {
+		// For normal saves, preserve the API key already on disk (or leave it
+		// absent): an environment-provided key must not be silently persisted
+		// into config.yaml by a routine settings save.
+		saveSettings.APITKey = existingKey
 	} else if saveSettings.APITKey == "" {
 		log.Printf("ERROR: SaveSettingsWithOptions called with saveAPIKey=true but API key is empty!")
+	}
+	// A Ninja key can also come from the environment. Clear it from the saved
+	// copy when it was env-only and nothing is already on disk; this must also
+	// apply to first-run/API-key saves, not only routine saves. A user-typed
+	// key differs from the env value and is still persisted.
+	if existingNinja == "" && saveSettings.NinjaAPIKey == strings.TrimSpace(os.Getenv(NinjaAPIKeyEnvVar)) {
+		saveSettings.NinjaAPIKey = ""
 	}
 
 	// Marshal to YAML
@@ -381,8 +434,10 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 		}
 	}
 
-	// Write to file. 0600 keeps the API key in the user profile from other accounts.
-	if err := os.WriteFile(sm.configFile, data, 0600); err != nil {
+	// Write to file atomically. 0600 keeps the API key in the user profile from
+	// other accounts; the rename means an interrupted save cannot leave a
+	// truncated/empty config that would load as all-zero settings.
+	if err := writeFileAtomic(sm.configFile, data, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
@@ -391,10 +446,52 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 		return fmt.Errorf("config file was not created: %s", sm.configFile)
 	}
 
+	// Publish the saved snapshot only after the file write succeeds, so a
+	// failed save cannot silently change in-memory settings. Keep the caller's
+	// in-memory API key even when saveAPIKey=false deliberately kept it out of
+	// the file (for example an environment-supplied key).
+	published := saveSettings
+	published.APITKey = settings.APITKey
+	published.NinjaAPIKey = settings.NinjaAPIKey
+	sm.settings = &published
+
 	// Log success
 	log.Printf("Settings file written successfully: %s (size: %d bytes)", sm.configFile, len(data))
 
 	return nil
+}
+
+// writeFileAtomic writes data to a unique temp file in the destination
+// directory, syncs it, then renames it over path.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer func() {
+		_ = os.Remove(tempName)
+	}()
+	if err := temp.Chmod(perm); err != nil {
+		temp.Close()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempName, path)
 }
 
 // GetConfigPath returns the config file path
@@ -468,68 +565,73 @@ func (sm *SettingsManager) SaveWindowDimensions(width, height int) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	// Update in-memory settings
-	if sm.settings != nil {
-		sm.settings.WindowWidth = width
-		sm.settings.WindowHeight = height
-	}
-
-	// Read existing file to preserve all other settings
+	// Read existing file to preserve all other settings.
 	existingData, err := os.ReadFile(sm.configFile)
 	if err != nil {
-		// If file doesn't exist, create it with current settings (including window dimensions)
+		// If file doesn't exist, create it with current settings (including window dimensions).
 		if os.IsNotExist(err) {
 			log.Printf("Config file doesn't exist, creating with window dimensions: %dx%d", width, height)
-			// Use current in-memory settings or create new default settings
-			settingsToSave := sm.settings
-			if settingsToSave == nil {
-				settingsToSave = getDefaultSettings()
+			base := sm.settings
+			if base == nil {
+				base = getDefaultSettings()
 			}
+			settingsToSave := *base
 			settingsToSave.WindowWidth = width
 			settingsToSave.WindowHeight = height
+			settingsToSave.EODBackfillTime = normalizeArchiveTaskTime(settingsToSave.EODBackfillTime)
+			settingsToSave.ArchiveTaskTime = normalizeArchiveTaskTime(settingsToSave.ArchiveTaskTime)
+			// There is no file on disk yet, so keys held only from the
+			// environment or before setup must not be written into it.
+			settingsToSave.APITKey = ""
+			settingsToSave.NinjaAPIKey = ""
 
-			// Ensure config directory exists
 			configDir := filepath.Dir(sm.configFile)
 			if err := os.MkdirAll(configDir, 0755); err != nil {
 				return fmt.Errorf("failed to create config directory: %w", err)
 			}
-
-			// Write new config file
-			data, err := yaml.Marshal(settingsToSave)
+			data, err := yaml.Marshal(&settingsToSave)
 			if err != nil {
 				return fmt.Errorf("failed to marshal settings: %w", err)
 			}
-
-			if err := os.WriteFile(sm.configFile, data, 0600); err != nil {
+			if err := writeFileAtomic(sm.configFile, data, 0600); err != nil {
 				return fmt.Errorf("failed to write config file: %w", err)
 			}
-
+			// Publish a fresh copy after the write succeeds; readers holding the
+			// old pointer must never observe an in-place mutation. Keep the
+			// in-memory keys even though they were not persisted.
+			published := settingsToSave
+			published.APITKey = base.APITKey
+			published.NinjaAPIKey = base.NinjaAPIKey
+			sm.settings = &published
 			log.Printf("Window dimensions saved to new config file: %dx%d", width, height)
 			return nil
 		}
 		return fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	// Parse existing settings
+	// Parse existing settings.
 	var existingSettings Settings
 	if err := yaml.Unmarshal(existingData, &existingSettings); err != nil {
 		return fmt.Errorf("failed to parse config file: %w", err)
 	}
-
-	// Only update window dimensions
 	existingSettings.WindowWidth = width
 	existingSettings.WindowHeight = height
+	existingSettings.EODBackfillTime = normalizeArchiveTaskTime(existingSettings.EODBackfillTime)
+	existingSettings.ArchiveTaskTime = normalizeArchiveTaskTime(existingSettings.ArchiveTaskTime)
 
-	// Write back
 	data, err := yaml.Marshal(&existingSettings)
 	if err != nil {
 		return fmt.Errorf("failed to marshal settings: %w", err)
 	}
-
-	if err := os.WriteFile(sm.configFile, data, 0600); err != nil {
+	if err := writeFileAtomic(sm.configFile, data, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
-
+	if sm.settings != nil {
+		next := *sm.settings
+		next.WindowWidth = width
+		next.WindowHeight = height
+		sm.settings = &next
+	}
 	log.Printf("Window dimensions saved: %dx%d", width, height)
 	return nil
 }
@@ -592,6 +694,7 @@ func getDefaultSettings() *Settings {
 		ArchiveTaskTime:                    "17:15",
 		EODMaxLadderMB:                     200,
 		DataRetentionDays:                  0,
+		MinFreeGB:                          DefaultMinFreeGB, // free-space floor is opt-in; 0 disables it
 		Classic: map[string]interface{}{
 			"colors": map[string]interface{}{
 				"zero_gamma":                     "fcb103",

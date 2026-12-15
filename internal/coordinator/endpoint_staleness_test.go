@@ -103,6 +103,31 @@ func TestFreshEndpointWithinAgeWrites(t *testing.T) {
 	}
 }
 
+// A future-dated endpoint snapshot is as invalid as an old one and must not be
+// written at its future timestamp.
+func TestFutureDatedEndpointIsRejected(t *testing.T) {
+	dcc := staleTestCoordinator()
+	now := time.Now()
+	classic := api.Query{Ticker: "SPX", Endpoint: "classic_zero"}
+	results := map[api.Query]map[string]interface{}{
+		classic: {
+			"timestamp":  float64(now.Unix() + 600),
+			"spot":       7400.0,
+			"zero_gamma": 7350.0,
+		},
+	}
+	got := dcc.aggregateResultsAt([]api.Query{classic}, results, nil, now)["SPX"]
+	if _, ok := got["spot"]; ok {
+		t.Fatalf("future-dated endpoint spot stored: %#v", got["spot"])
+	}
+	if _, ok := got["zero_gamma"]; ok {
+		t.Fatalf("future-dated endpoint zero_gamma stored: %#v", got["zero_gamma"])
+	}
+	if n := dcc.IngestSnapshot().RejectedStale["SPX:classic_zero"]; n != 1 {
+		t.Fatalf("RejectedStale[SPX:classic_zero] = %d, want 1", n)
+	}
+}
+
 // A stale endpoint alone leaves the ticker with no timestamp, so the sample is
 // rejected downstream rather than written at a time the data does not have.
 func TestOnlyStaleEndpointLeavesNoRowTime(t *testing.T) {

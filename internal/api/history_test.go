@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -249,7 +250,7 @@ func TestSpoolToTempFileBoundedMemory(t *testing.T) {
 	runtime.ReadMemStats(&before)
 
 	// A reader that produces `size` bytes without holding them in RAM.
-	f, written, err := spoolToTempFile(io.LimitReader(zeroReader{}, size), size+1)
+	f, written, err := spoolToTempFile("", io.LimitReader(zeroReader{}, size), size+1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,9 +279,30 @@ func TestSpoolToTempFileBoundedMemory(t *testing.T) {
 
 // The cap still rejects an oversized archive without buffering it.
 func TestSpoolToTempFileRejectsOversize(t *testing.T) {
-	_, _, err := spoolToTempFile(io.LimitReader(zeroReader{}, 2048), 1024)
+	_, _, err := spoolToTempFile("", io.LimitReader(zeroReader{}, 2048), 1024)
 	if err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("err = %v, want an oversize error", err)
+	}
+}
+
+// A configured spool directory must be created and used, so archive temp files
+// can live beside the data drive instead of a RAM-backed system /tmp.
+func TestSpoolToTempFileUsesConfiguredDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spool")
+	f, written, err := spoolToTempFile(dir, strings.NewReader("archive"), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := f.Name()
+	defer func() {
+		f.Close()
+		os.Remove(path)
+	}()
+	if written != int64(len("archive")) {
+		t.Fatalf("written = %d", written)
+	}
+	if filepath.Dir(path) != dir {
+		t.Fatalf("spool path = %s, want directory %s", path, dir)
 	}
 }
 

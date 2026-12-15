@@ -20,7 +20,15 @@ func (a *App) watchMarketClose() {
 	if a.ctx == nil {
 		return
 	}
-	go a.marketCloseLoop(a.ctx)
+	ctx := a.bgCtx
+	if ctx == nil {
+		ctx = a.ctx
+	}
+	// This loop is deliberately not in bgWG: on quit it calls app.Quit(), and
+	// ServiceShutdown waits for bgWG before returning; waiting for a loop that
+	// is itself blocked in Quit deadlocks shutdown. It only touches the writer
+	// via fillTodayBeforeQuit, which joins bgWG itself.
+	go a.marketCloseLoop(ctx)
 }
 
 func (a *App) marketCloseLoop(ctx context.Context) {
@@ -57,7 +65,19 @@ func (a *App) fillTodayBeforeQuit() {
 	if settings == nil || !settings.EODBackfillEnabled || !settings.IntradayBackfillEnabled {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	if !a.recoveryAllowed() {
+		utils.Logf("[system] History gap fill before quit skipped: recovery is paused by the disk floor")
+		return
+	}
+	if !a.addBackground() {
+		return
+	}
+	defer a.bgWG.Done()
+	base := a.bgCtx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, 3*time.Minute)
 	defer cancel()
 	report := a.backfillManager.FillToday(ctx)
 	utils.Logf("[system] History gap fill before quit: %d tickers, %d requests, %d rows, %d ladders",
@@ -67,21 +87,72 @@ func (a *App) fillTodayBeforeQuit() {
 // watchBackfill recovers the last completed session at startup and runs the
 // archive pass after the configured evening time while the app is still open.
 //
-// The 30 s loop keeps running even when free space is below the floor. It holds
-// recovery instead of returning, records the pause durably, and resumes the
-// catch-up automatically once space returns: a session missed while the disk
-// was full must not be lost for the rest of the run.
+// The 30 s loop keeps running even when free space is below the floor (or the
+// floor is disabled, which is the default). It holds recovery instead of
+// returning, records the pause durably, and resumes the catch-up automatically
+// once space returns: a session missed while the disk was full must not be lost
+// for the rest of the run.
 func (a *App) watchBackfill() {
 	if a.ctx == nil || a.backfillManager == nil {
 		return
 	}
+	a.ensureRecoveryController()
+	ctx := a.bgCtx
+	if ctx == nil {
+		ctx = a.ctx
+	}
+	if !a.addBackground() {
+		return
+	}
+	go func() {
+		defer a.bgWG.Done()
+		a.backfillLoop(ctx)
+	}()
+}
+
+// addBackground registers a recovery goroutine unless shutdown has already
+// begun. Adding under bgLock makes the Add/Wait handoff safe.
+func (a *App) addBackground() bool {
+	a.bgLock.Lock()
+	defer a.bgLock.Unlock()
+	if a.bgStop {
+		return false
+	}
+	a.bgWG.Add(1)
+	return true
+}
+
+// ensureRecoveryController builds the shared disk-floor gate once. Direct
+// recovery entry points (settings enable, fill-before-quit) use the same gate
+// as the loop, so the "recovery paused" promise cannot be bypassed.
+func (a *App) ensureRecoveryController() *recoveryController {
+	a.recoveryLock.Lock()
+	defer a.recoveryLock.Unlock()
 	if a.recoveryController == nil {
 		a.recoveryController = newRecoveryController()
 		if settings := a.settingsManager.GetSettings(); settings != nil {
 			a.recoveryController.gate.restore(settings.DataDirectory)
 		}
 	}
-	go a.backfillLoop(a.ctx)
+	return a.recoveryController
+}
+
+// recoveryAllowed probes the configured disk floor without starting a pass. A
+// probe error keeps the previous pause state, matching recoveryGate.Check.
+func (a *App) recoveryAllowed() bool {
+	if a.backfillManager == nil || a.settingsManager == nil {
+		return false
+	}
+	settings := a.settingsManager.GetSettings()
+	if settings == nil {
+		return false
+	}
+	controller := a.ensureRecoveryController()
+	ok, err := controller.gate.Allowed(settings.DataDirectory, settings.MinFreeGB)
+	if err != nil {
+		utils.Logf("[system] Disk watermark check failed: %v", err)
+	}
+	return ok
 }
 
 func (a *App) backfillLoop(ctx context.Context) {
@@ -117,7 +188,13 @@ func (a *App) backfillLoop(ctx context.Context) {
 				a.backfillManager.FillMajorsCatchUp(ctx)
 			}
 			now := time.Now()
-			a.backfillManager.RunEODIfDue(ctx, now)
+			// CatchUp already attempted the same archive session in this
+			// iteration. Running RunEODIfDue immediately after it would make a
+			// second archive request after a startup failure, bypassing the
+			// fifteen-minute throttle. The next tick handles retries.
+			if !plan.RunCatchUp {
+				a.backfillManager.RunEODIfDue(ctx, now)
+			}
 			a.backfillManager.RunIntradayIfDue(ctx, now)
 			if !now.Before(nextIngestLog) {
 				nextIngestLog = now.Add(time.Minute)
@@ -140,11 +217,18 @@ func (a *App) backfillAfterEnable() {
 	if a.backfillManager == nil {
 		return
 	}
-	ctx := a.ctx
+	if !a.recoveryAllowed() {
+		utils.Logf("[system] Recovery for newly enabled ticker(s) skipped: disk floor is active")
+		return
+	}
+	ctx := a.bgCtx
+	if ctx == nil {
+		ctx = a.ctx
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	a.backfillManager.CatchUp(ctx)
+	a.backfillManager.CatchUpForced(ctx)
 }
 
 // BackfillStatusView flattens the last recovery pass and the disk-floor pause
@@ -166,8 +250,11 @@ func (a *App) BackfillStatus() interface{} {
 		return nil
 	}
 	view := BackfillStatusView{Report: a.backfillManager.Status()}
-	if a.recoveryController != nil {
-		info := a.recoveryController.gate.Status()
+	a.recoveryLock.Lock()
+	controller := a.recoveryController
+	a.recoveryLock.Unlock()
+	if controller != nil {
+		info := controller.gate.Status()
 		view.Paused = info.Paused
 		view.PauseReason = info.Reason
 		view.FreeGB = info.FreeGB
@@ -215,6 +302,7 @@ func (a *App) WriterHealth() interface{} {
 type HealthStatus struct {
 	Now        float64                 `json:"now"`
 	MarketOpen bool                    `json:"market_open"`
+	Tickers    []string                `json:"tickers"`
 	Writer     database.WriterHealth   `json:"writer"`
 	Ingest     coordinator.IngestStats `json:"ingest"`
 }
@@ -226,11 +314,17 @@ func (a *App) HealthStatus() HealthStatus {
 	h := HealthStatus{
 		Now:        float64(time.Now().Unix()),
 		MarketOpen: utils.IsMarketOpen(),
+		Tickers:    []string{},
 		Writer: database.WriterHealth{
 			LastCommitted: map[string]float64{},
 			WriteErrors:   map[string]int64{},
 		},
 		Ingest: newIngestSnapshot(),
+	}
+	if a.settingsManager != nil {
+		if settings := a.settingsManager.GetSettings(); settings != nil {
+			h.Tickers = getLiveTickers(settings)
+		}
 	}
 	if a.dataWriter != nil {
 		h.Writer = a.dataWriter.WriterHealthSnapshot()
@@ -294,10 +388,13 @@ func (a *App) requestQuit(reason string) {
 
 func (a *App) syncAutoStart(settings *config.Settings) {
 	enabled := settings != nil && settings.StartBeforeMarketOpen
+	_, offset := time.Now().Zone()
 	// A save that does not touch this setting must not spawn schtasks: the
-	// settings window now closes as soon as the save returns.
+	// settings window now closes as soon as the save returns. The local UTC
+	// offset is part of the cache key because a DST change moves the local
+	// clock the Windows task is written in.
 	a.autoStartLock.Lock()
-	if a.autoStartKnown && a.autoStartEnabled == enabled {
+	if a.autoStartKnown && a.autoStartEnabled == enabled && a.autoStartOffset == offset {
 		a.autoStartLock.Unlock()
 		return
 	}
@@ -309,19 +406,23 @@ func (a *App) syncAutoStart(settings *config.Settings) {
 	a.autoStartLock.Lock()
 	a.autoStartKnown = true
 	a.autoStartEnabled = enabled
+	a.autoStartOffset = offset
 	a.autoStartLock.Unlock()
 }
 
 // syncArchiveTask keeps the headless archive scheduled task in step with the
 // setting, only touching schtasks when the flag or the run time changed.
 func (a *App) syncArchiveTask(settings *config.Settings) {
-	enabled := settings != nil && settings.ArchiveTaskEnabled
+	// The headless runner exits immediately when EOD recovery is disabled, so a
+	// task enabled in that state would only wake up to do nothing.
+	enabled := settings != nil && settings.ArchiveTaskEnabled && settings.EODBackfillEnabled
 	timeStr := "17:15"
 	if settings != nil && strings.TrimSpace(settings.ArchiveTaskTime) != "" {
 		timeStr = strings.TrimSpace(settings.ArchiveTaskTime)
 	}
+	_, offset := time.Now().Zone()
 	a.archiveTaskLock.Lock()
-	if a.archiveTaskKnown && a.archiveTaskEnabled == enabled && a.archiveTaskTime == timeStr {
+	if a.archiveTaskKnown && a.archiveTaskEnabled == enabled && a.archiveTaskTime == timeStr && a.archiveTaskOffset == offset {
 		a.archiveTaskLock.Unlock()
 		return
 	}
@@ -334,5 +435,6 @@ func (a *App) syncArchiveTask(settings *config.Settings) {
 	a.archiveTaskKnown = true
 	a.archiveTaskEnabled = enabled
 	a.archiveTaskTime = timeStr
+	a.archiveTaskOffset = offset
 	a.archiveTaskLock.Unlock()
 }

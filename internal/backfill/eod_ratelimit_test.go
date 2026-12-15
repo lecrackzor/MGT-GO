@@ -228,6 +228,9 @@ func TestEODStoppedPassRecordsSkippedTickers(t *testing.T) {
 			t.Fatalf("%s is missing from Skipped after a stop; skipped = %v", ticker, report.Skipped)
 		}
 	}
+	if report.Tickers != 4 {
+		t.Fatalf("report.Tickers = %d, want 4 including dropped tickers", report.Tickers)
+	}
 }
 
 // A 401/403 stops the queue instead of spending the rest of the day's calls on

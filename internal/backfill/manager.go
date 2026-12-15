@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"market-terminal/internal/api"
@@ -48,6 +50,11 @@ var eodConcurrency = eodWorkers
 // visitCtxCheckEvery is how many archive samples the recovery visit processes
 // between context checks, so a quit stops mid-entry instead of after it.
 const visitCtxCheckEvery = 256
+
+// archiveRecoveryLockFile serializes archive passes across processes. The GUI
+// and the scheduled --archive-run can otherwise recover the same ticker-day at
+// the same time and write the same SQLite files independently.
+const archiveRecoveryLockFile = "eod-recovery.lock"
 
 // eodGate is the pass-wide rate-limit gate for the archive pass. The archive
 // worker used to ignore rateLimitedUntil, so it kept requesting through a 429
@@ -153,15 +160,19 @@ func (g *eodGate) wait(ctx context.Context) bool {
 func (m *Manager) recordDropped(mu *sync.Mutex, report *Report, ticker, reason string) {
 	mu.Lock()
 	report.Skipped = append(report.Skipped, ticker+": "+reason)
+	report.Tickers++
+	report.Failed++
 	report.LastError = reason
 	mu.Unlock()
 }
 
 // Report is the outcome of one recovery pass.
 type Report struct {
-	Phase       string    `json:"phase"`
-	Date        string    `json:"date"`
-	Running     bool      `json:"running"`
+	Phase   string `json:"phase"`
+	Date    string `json:"date"`
+	Running bool   `json:"running"`
+	// Tickers is how many queue entries this pass processed, including ones
+	// already settled, deferred by backoff, or dropped.
 	Tickers     int       `json:"tickers"`
 	Total       int       `json:"total,omitempty"`
 	Requests    int       `json:"requests"`
@@ -181,6 +192,14 @@ type Report struct {
 	// three days were truncated without saying which, and the archive rolls off,
 	// so the count alone cannot point anyone at the incomplete day.
 	Capped []string `json:"capped,omitempty"`
+	// Recovered and Failed split the ticks that actually attempted a download
+	// (tickers already settled are skipped); Deferred means the ticker-day is
+	// in per-ticker retry backoff. Busy means another process owned the archive
+	// lock, so no request was made.
+	Recovered int  `json:"recovered,omitempty"`
+	Failed    int  `json:"failed,omitempty"`
+	Deferred  int  `json:"deferred,omitempty"`
+	Busy      bool `json:"busy,omitempty"`
 }
 
 // Manager runs both recovery passes. It never assumes a Quant key: every
@@ -205,6 +224,11 @@ type Manager struct {
 	// or 403: the account cannot use it, so the sweep stops for the session
 	// instead of logging an error every interval.
 	intradayDenied bool
+
+	// majorsDenied is set when the Ninja majors feed answers 401/403. It stops
+	// further majors requests for the pass/session without disabling the
+	// separate archive or intraday-history routes.
+	majorsDenied bool
 
 	// storeMajors, when set, writes the session's historical major gamma
 	// levels for one ticker. The archive pass runs it for every enabled
@@ -242,6 +266,12 @@ func MajorsLookbackDays() int { return majorsLookbackDays }
 // majorsSweepInterval keeps the catch-up sweep from running on every startup.
 const majorsSweepInterval = 6 * time.Hour
 
+// majorsSweepWorkers bounds the catch-up request pool. Each fill is an
+// independent network request; four keeps a fresh install from spending a
+// startup's full lookback serially while staying well inside the API budget.
+// It is a var so tests can force serial calls when they need to observe order.
+var majorsSweepWorkers = 4
+
 // New builds a manager. A nil client or writer disables every pass, so the app
 // can run without recovery while the rest of the terminal keeps working.
 func New(client *api.Client, writer *database.DataWriter, settingsFn func() *config.Settings, logf func(string, string)) *Manager {
@@ -260,6 +290,46 @@ func (m *Manager) settings() *config.Settings {
 		return nil
 	}
 	return m.settingsFn()
+}
+
+// configureArchiveSpool keeps archive temp files beside the day folders. On
+// Linux /tmp is often a tmpfs, so the old system-temp default made every
+// in-flight archive consume RAM twice: once as the zip and once as parse heap.
+func (m *Manager) configureArchiveSpool(settings *config.Settings) {
+	if m == nil || m.client == nil || settings == nil {
+		return
+	}
+	dir := filepath.Join(database.DataRoot(settings.DataDirectory), ".spool")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		m.log("backfill", "archive spool directory %s unavailable; using system temp: %v", dir, err)
+		m.client.SetArchiveSpoolDir("")
+		return
+	}
+	m.client.SetArchiveSpoolDir(dir)
+	m.cleanArchiveSpool(dir)
+}
+
+// cleanArchiveSpool removes temp archives a killed process left behind. A
+// normal request deletes its file; only a crash leaves one, and the 6-hour
+// cutoff is far beyond the 10-minute request bound so an active download can
+// never be removed.
+func (m *Manager) cleanArchiveSpool(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-6 * time.Hour)
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "eod-archive-") || !strings.HasSuffix(name, ".zip") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 // SetMajorLevelStore installs the callback the recovery passes use to fill the
@@ -339,6 +409,10 @@ func (m *Manager) IncompleteDays() []IncompleteDayView {
 		return []IncompleteDayView{}
 	}
 	store := m.state(settings)
+	// The scheduled headless process may have settled or failed days since the
+	// GUI last ran a pass. This route is polled every few seconds, so refresh
+	// the on-disk ledger before answering instead of serving a stale cache.
+	store.reload()
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	out := make([]IncompleteDayView, 0)
@@ -434,10 +508,9 @@ func (m *Manager) liveTickers(settings *config.Settings) []string {
 // endpoints is the exact endpoint set the account can call, from the same tier
 // mapping the live collector uses.
 func (m *Manager) endpoints(settings *config.Settings) []string {
-	if settings.CollectAllEndpoints {
-		return api.GetEndpointsForTiers(settings.APISubscriptionTiers)
-	}
-	return api.GetChartEndpointsForTiers(settings.APISubscriptionTiers)
+	// PlannedEndpoints includes enabled profile ladders in chart-data mode, so
+	// intraday gap recovery covers the same endpoints the live planner polls.
+	return api.PlannedEndpoints(settings)
 }
 
 // intOr reads a positive setting, else the fallback.
@@ -452,34 +525,101 @@ func intOr(value, fallback int) int {
 // yet. The archive serves exactly one report — the latest session whose 17:00
 // ET export exists — so exactly one date is attempted, never two.
 func (m *Manager) CatchUp(ctx context.Context) {
+	m.catchUpAt(ctx, time.Now())
+}
+
+// CatchUpForced is CatchUp for an explicit user action such as enabling a new
+// ticker. It still targets the served archive session, but bypasses the
+// periodic-pass throttle so the newly enabled ticker's rows are recovered now.
+func (m *Manager) CatchUpForced(ctx context.Context) {
+	m.catchUpAtMode(ctx, time.Now(), true)
+}
+
+func (m *Manager) catchUpAt(ctx context.Context, now time.Time) {
+	m.catchUpAtMode(ctx, now, false)
+}
+
+func (m *Manager) catchUpAtMode(ctx context.Context, now time.Time, force bool) {
 	settings := m.settings()
 	if !m.enabled(settings) {
 		return
 	}
-	location := utils.GetMarketTimezone()
-	now := time.Now().In(location)
-	marketDate := utils.GetMarketDate()
+	now = now.In(utils.GetMarketTimezone())
+	hour, minute := parseClock(settings.EODBackfillTime, 17, 15)
 
-	// The archive for the market date exists only from 17:00 ET. Once it is
-	// out, it is the latest report, and any older session has already rolled
-	// off — attempting the day before would download the same archive once per
-	// ticker just to discover it has moved past that session.
-	archiveOpen := time.Date(marketDate.Year(), marketDate.Month(), marketDate.Day(), 17, 0, 0, 0, location)
-	if !now.Before(archiveOpen) {
-		m.RunEOD(ctx, marketDate)
+	// Use the same publication window as the periodic retry. The archive for
+	// today opens at max(17:00 ET, EODBackfillTime); an app starting in that
+	// gap must not attempt today's not-yet-published archive (or yesterday's
+	// after its window closed) just because the clock is after 17:00.
+	date, ok := archiveSessionServedAt(now, hour, minute)
+	if !ok {
 		return
 	}
-	// Before the close, the latest report is still the previous trading day.
-	previous := utils.GetLastTradingDay(marketDate.AddDate(0, 0, -1))
-	if !previous.Equal(marketDate) {
-		m.RunEOD(ctx, previous)
+	dateStr := date.Format("2006-01-02")
+	if !force && !m.passDue(dateStr, now, eodRetryInterval) {
+		// Respect the same 15-minute pass throttle the periodic loop observes.
+		return
 	}
+	_, started := m.runEOD(ctx, date)
+	if !started {
+		// Busy/running/begin refusal must not arm the throttle: the pass did
+		// not run, so the next tick should be free to try again.
+		return
+	}
+	m.mu.Lock()
+	if m.lastPass == nil {
+		m.lastPass = make(map[string]time.Time)
+	}
+	m.lastPass[dateStr] = now
+	m.mu.Unlock()
+}
+
+// passDue reports whether date's archive pass interval has elapsed.
+func (m *Manager) passDue(date string, now time.Time, interval time.Duration) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last, ok := m.lastPass[date]
+	return !ok || now.Sub(last) >= interval
 }
 
 // eodRetryInterval is the minimum gap between two archive attempts for the same
 // session. A failed ticker is retried at this cadence for the whole lifetime of
 // its archive, never faster.
 const eodRetryInterval = 15 * time.Minute
+
+// eodBackoffAfterAttempts and eodBackoffMax bound the per-ticker backoff. A
+// ticker that has already failed several times does not need the whole archive
+// downloaded again every fifteen minutes; the publication window is still
+// honored, but repeated failures back off geometrically.
+const (
+	eodBackoffAfterAttempts = 3
+	eodBackoffMax           = 4 * time.Hour
+)
+
+func eodTickerBackoff(attempts int) time.Duration {
+	if attempts < eodBackoffAfterAttempts {
+		return 0
+	}
+	delay := eodRetryInterval
+	for i := eodBackoffAfterAttempts; i < attempts; i++ {
+		delay *= 2
+		if delay >= eodBackoffMax {
+			return eodBackoffMax
+		}
+	}
+	return delay
+}
+
+// deferTickerRetry reports whether a ticker-day should wait out its backoff
+// instead of spending another archive download this pass.
+func (m *Manager) deferTickerRetry(store *stateStore, dateStr, ticker string, now time.Time) bool {
+	rec, ok := store.record(dateStr, ticker)
+	if !ok || rec.settled() || rec.LastAttempt == nil {
+		return false
+	}
+	delay := eodTickerBackoff(rec.Attempts)
+	return delay > 0 && now.Before(rec.LastAttempt.Add(delay))
+}
 
 // nextTradingDay returns the session after date, skipping weekends and full
 // NYSE closures.
@@ -508,6 +648,22 @@ func archiveRetryWindow(date time.Time, startHour, startMin int) (time.Time, tim
 	next := nextTradingDay(date)
 	end := time.Date(next.Year(), next.Month(), next.Day(), 17, 0, 0, 0, et)
 	return start, end
+}
+
+// ArchiveSessionServedAt is the exported form of archiveSessionServedAt for
+// the headless archive runner, so it targets the report the server is actually
+// serving instead of today's not-yet-published session after a missed run.
+func ArchiveSessionServedAt(now time.Time, archiveTime string) (time.Time, bool) {
+	hour, minute := parseClock(archiveTime, 17, 15)
+	return archiveSessionServedAt(now, hour, minute)
+}
+
+// ArchiveRetryWindow is the published window for date's archive at the
+// configured ET clock time. It lets the headless runner keep a missed-run
+// catch-up alive until the archive is superseded.
+func ArchiveRetryWindow(date time.Time, archiveTime string) (time.Time, time.Time) {
+	hour, minute := parseClock(archiveTime, 17, 15)
+	return archiveRetryWindow(date, hour, minute)
 }
 
 // archiveSessionServedAt returns the session whose end-of-day archive the
@@ -562,10 +718,13 @@ func (m *Manager) RunEODIfDue(ctx context.Context, now time.Time) {
 	if m.allSettled(settings, date) {
 		return
 	}
-	if !m.markPassAt(date.Format("2006-01-02"), now, eodRetryInterval) {
+	dateStr := date.Format("2006-01-02")
+	if !m.passDue(dateStr, now, eodRetryInterval) {
 		return
 	}
-	m.RunEOD(ctx, date)
+	if _, started := m.runEOD(ctx, date); started {
+		m.markPassAt(dateStr, now, eodRetryInterval)
+	}
 }
 
 func (m *Manager) markPass(date string, interval time.Duration) bool {
@@ -590,21 +749,23 @@ func (m *Manager) markPassAt(date string, now time.Time, interval time.Duration)
 // whatever is left.
 func (m *Manager) FillToday(ctx context.Context) Report {
 	_, closeAt := sessionBounds(utils.GetMarketDate())
-	return m.fillToday(ctx, closeAt)
+	report, _ := m.fillToday(ctx, closeAt)
+	return report
 }
 
 // fillToday sweeps today's gaps up to end (Unix seconds). end is the session
 // close at quit, or "now" for an intraday sweep, so a sweep never requests the
 // not-yet-elapsed remainder of the session.
-func (m *Manager) fillToday(ctx context.Context, end float64) Report {
+func (m *Manager) fillToday(ctx context.Context, end float64) (Report, bool) {
 	settings := m.settings()
 	if !m.enabled(settings) {
-		return Report{}
+		return Report{}, false
 	}
+	m.configureArchiveSpool(settings)
 	date := utils.GetMarketDate()
 	dateStr := date.Format("2006-01-02")
 	if !m.begin("intraday", dateStr) {
-		return m.Status()
+		return m.Status(), false
 	}
 	report := Report{Phase: "intraday", Date: dateStr, StartedAt: time.Now()}
 	tickers := m.liveTickers(settings)
@@ -618,6 +779,10 @@ func (m *Manager) fillToday(ctx context.Context, end float64) Report {
 		}
 		report.Tickers++
 		if err := m.fillTickerIntraday(ctx, settings, ticker, date, end, &report); err != nil {
+			if errors.Is(err, errMajorsRateLimited) {
+				report.LastError = err.Error()
+				break
+			}
 			if isSubscriptionDenied(err) {
 				// The intraday route is not on this account's plan. Stop the
 				// sweep, don't mark it as an error, and don't retry it again.
@@ -639,7 +804,7 @@ func (m *Manager) fillToday(ctx context.Context, end float64) Report {
 	}
 	m.log("backfill", "intraday gap fill %s: %d tickers, %d requests, %d rows, %d ladders, %d major levels",
 		dateStr, report.Tickers, report.Requests, report.Scalars, report.Ladders, report.Majors)
-	return m.finish(report)
+	return m.finish(report), true
 }
 
 // RunIntradayIfDue fills today's gaps on an interval while the market is open.
@@ -663,11 +828,14 @@ func (m *Manager) RunIntradayIfDue(ctx context.Context, now time.Time) {
 		return
 	}
 	interval := time.Duration(intOr(settings.IntradayBackfillIntervalMinutes, 30)) * time.Minute
-	if !m.markPass("intraday-"+now.Format("2006-01-02"), interval) {
+	key := "intraday-" + now.Format("2006-01-02")
+	if !m.passDue(key, now, interval) {
 		return
 	}
 	// Bound the sweep to the current moment so it only recovers elapsed gaps.
-	m.fillToday(ctx, float64(now.Unix()))
+	if _, started := m.fillToday(ctx, float64(now.Unix())); started {
+		m.markPassAt(key, now, interval)
+	}
 }
 
 // backOff pauses the intraday sweep after a rate limit. Retry-After wins when
@@ -736,13 +904,23 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	if len(gaps) == 0 {
 		// No missing bars to recover, but a bar can exist without its major
 		// level. Top those up anyway; the fill only touches empty columns.
-		report.Majors += m.fillTickerMajors(ctx, ticker, date, nil)
+		// A majors error is not an intraday-history authorization failure, so
+		// handle it here instead of letting fillToday disable that route.
+		n, majorsErr := m.fillTickerMajors(ctx, ticker, date, nil)
+		if stop := m.handleMajorsFillError(majorsErr); stop != nil {
+			return stop
+		}
+		report.Majors += n
 		return nil
 	}
 	gaps = splitGaps(gaps, 8*3600)
 	cadence := database.ProfileSampleSeconds(settings)
 	profilePath := database.ProfileDBPath(chartPath)
 	budget := settings.IntradayFillMaxRequestsPerCategory
+	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
+	if err != nil {
+		return err
+	}
 
 	scalars := make(map[float64]map[string]interface{})
 	scalarRanks := make(map[float64]map[string]int)
@@ -750,10 +928,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	lastFill := make(map[string]float64)
 
 	for _, category := range api.HistoryCategoriesForEndpoints(m.endpoints(settings)) {
-		live, err := liveProfileTimestamps(profilePath, category.Endpoint, open, closeAt)
-		if err != nil {
-			return err
-		}
+		live := liveByEndpoint[category.Endpoint]
 		requests := 0
 		for _, span := range gaps {
 			if ctx.Err() != nil {
@@ -802,10 +977,48 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 		}
 	}
 
+	beforeScalars, beforeLadders := report.Scalars, report.Ladders
 	if err := m.writeRecovered(ticker, date, settings, scalars, fills, report, database.RowSourceIntraday); err != nil {
 		return err
 	}
-	report.Majors += m.fillTickerMajors(ctx, ticker, date, nil)
+	if report.Scalars > beforeScalars || report.Ladders > beforeLadders {
+		// New bars invalidate an earlier "majors complete" record; the next
+		// fill/sweep must see that these rows still need levels. Compare this
+		// ticker's delta, not the sweep-wide cumulative counters.
+		m.state(settings).forgetMajorsState(date.Format("2006-01-02"), ticker)
+	}
+	n, majorsErr := m.fillTickerMajors(ctx, ticker, date, nil)
+	if stop := m.handleMajorsFillError(majorsErr); stop != nil {
+		return stop
+	}
+	report.Majors += n
+	return nil
+}
+
+// errMajorsRateLimited tells fillToday to stop the current sweep without
+// marking the separate intraday-history route as unauthorized.
+var errMajorsRateLimited = errors.New("majors feed rate limited")
+
+// handleMajorsFillError applies a majors-feed failure without treating it as an
+// intraday-history authorization failure: a majors 429 backs off the sweep, and
+// a majors 401/403 stops further majors requests while leaving the history route
+// alone.
+func (m *Manager) handleMajorsFillError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isRateLimited(err) {
+		m.backOff(err)
+		return errMajorsRateLimited
+	}
+	if isSubscriptionDenied(err) {
+		m.mu.Lock()
+		m.majorsDenied = true
+		m.mu.Unlock()
+		m.log("backfill", "major levels are not authorized for this account: %v", err)
+		return nil
+	}
+	m.log("backfill", "major levels fill failed: %v", err)
 	return nil
 }
 
@@ -817,10 +1030,16 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 // A non-nil store records the outcome. Only a completed past session should be
 // passed a store: the current session still gains rows, so settling it would
 // stop the next sweep from covering them.
-func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time.Time, store *stateStore) int {
+func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time.Time, store *stateStore) (int, error) {
 	fill := m.majorLevelStore()
 	if fill == nil || ctx.Err() != nil {
-		return 0
+		return 0, nil
+	}
+	m.mu.Lock()
+	denied := m.majorsDenied
+	m.mu.Unlock()
+	if denied {
+		return 0, nil
 	}
 	dateStr := date.Format("2006-01-02")
 	if store != nil && !m.majorsIsDryRun() {
@@ -828,7 +1047,7 @@ func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time
 		// second request returns the same coverage or less; the remaining
 		// empty rows are ones it never served (pre-market, or pruned).
 		if _, settled := store.majorsState(dateStr, ticker); settled {
-			return 0
+			return 0, nil
 		}
 	}
 	res, err := fill(ctx, ticker, date)
@@ -839,7 +1058,7 @@ func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time
 			// session the feed genuinely no longer serves.
 			store.forgetMajorsState(dateStr, ticker)
 		}
-		return 0
+		return 0, err
 	}
 	if store != nil && !m.majorsIsDryRun() {
 		reason := "complete"
@@ -855,7 +1074,7 @@ func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time
 			At:      time.Now(),
 		})
 	}
-	return res.Filled
+	return res.Filled, nil
 }
 
 // FillMajorsCatchUp fills historical major levels for every enabled ticker on
@@ -866,33 +1085,79 @@ func (m *Manager) FillMajorsCatchUp(ctx context.Context) int {
 	if !m.enabled(settings) || m.majorLevelStore() == nil {
 		return 0
 	}
-	if !m.markPass("majors-catchup-"+utils.GetMarketDate().Format("2006-01-02"), majorsSweepInterval) {
+	key := "majors-catchup-" + utils.GetMarketDate().Format("2006-01-02")
+	now := time.Now()
+	if !m.passDue(key, now, majorsSweepInterval) {
 		return 0
 	}
-	return m.SweepMajors(ctx, majorsLookbackDays)
+	n, started, aborted := m.sweepMajorsStarted(ctx, majorsLookbackDays)
+	if started && !aborted {
+		m.markPassAt(key, now, majorsSweepInterval)
+	}
+	return n
 }
 
 // fillMajorsCatchUpLocked is the sweep for a caller that already holds the
 // pass (the nightly archive roundup), so it does not need the interval gate.
 func (m *Manager) fillMajorsCatchUpLocked(ctx context.Context) int {
-	if !m.enabled(m.settings()) || m.majorLevelStore() == nil {
+	settings := m.settings()
+	if !m.enabled(settings) || m.majorLevelStore() == nil {
 		return 0
 	}
-	return m.SweepMajors(ctx, majorsLookbackDays)
+	n, _ := m.sweepMajors(ctx, settings, majorsLookbackDays)
+	return n
 }
 
 // SweepMajors fills levels for every enabled ticker on each past session within
 // the last `days` calendar days that the ledger has not settled, and reports how
 // many timestamps gained a value. Weekends are skipped and the current session
 // is never touched: it is still gaining rows and the live fill covers it.
-//
-// A session is settled once it is complete, partial, or no longer served. The
-// feed only shrinks, so re-asking can only return less; only a failed request
-// leaves the day unsettled for the next sweep.
 func (m *Manager) SweepMajors(ctx context.Context, days int) int {
+	n, _, _ := m.sweepMajorsStarted(ctx, days)
+	return n
+}
+
+// sweepMajorsStarted is SweepMajors plus whether the cross-process lock was
+// acquired and whether a rate/subscription limit aborted it, so a caller only
+// arms its interval throttle after useful work started and completed.
+func (m *Manager) sweepMajorsStarted(ctx context.Context, days int) (int, bool, bool) {
 	settings := m.settings()
 	if !m.enabled(settings) || m.majorLevelStore() == nil || days <= 0 {
-		return 0
+		return 0, false, false
+	}
+	m.mu.Lock()
+	backoff := m.rateLimitedUntil
+	denied := m.majorsDenied
+	m.mu.Unlock()
+	if denied || time.Now().Before(backoff) {
+		return 0, false, false
+	}
+	// The majors ledger lives beside the archive ledger, so a separate process
+	// sweeping it at the same time as an archive pass would race the same file.
+	// An archive pass already holds this lock and calls sweepMajors directly.
+	lockPath := filepath.Join(database.DataRoot(settings.DataDirectory), archiveRecoveryLockFile)
+	lock, err := acquireProcessLock(lockPath)
+	if err != nil {
+		m.log("backfill", "major levels catch-up not started: %v", err)
+		return 0, false, false
+	}
+	defer lock.Release()
+	m.state(settings).reload()
+	n, aborted := m.sweepMajors(ctx, settings, days)
+	return n, true, aborted
+}
+
+// sweepMajors is the body of the sweep, for callers that already own the
+// cross-process recovery lock.
+func (m *Manager) sweepMajors(ctx context.Context, settings *config.Settings, days int) (int, bool) {
+	if !m.enabled(settings) || m.majorLevelStore() == nil || days <= 0 {
+		return 0, false
+	}
+	m.mu.Lock()
+	denied := m.majorsDenied
+	m.mu.Unlock()
+	if denied {
+		return 0, false
 	}
 	store := m.state(settings)
 	tickers := m.tickers(settings)
@@ -900,8 +1165,51 @@ func (m *Manager) SweepMajors(ctx context.Context, days int) int {
 	now := time.Now().In(et)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, et)
 
-	total := 0
+	type majorJob struct {
+		ticker string
+		day    time.Time
+	}
+	jobs := make(chan majorJob)
+	var wg sync.WaitGroup
+	var total atomic.Int64
+	var stop atomic.Bool
+	var aborted atomic.Bool
+	workers := majorsSweepWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if stop.Load() || ctx.Err() != nil {
+					continue
+				}
+				n, err := m.fillTickerMajors(ctx, job.ticker, job.day, store)
+				if err != nil {
+					if isRateLimited(err) {
+						m.setRateLimitedUntil(eodBackoffDelay(err))
+						aborted.Store(true)
+						stop.Store(true)
+					} else if isSubscriptionDenied(err) {
+						m.mu.Lock()
+						m.majorsDenied = true
+						m.mu.Unlock()
+						aborted.Store(true)
+						stop.Store(true)
+					}
+					continue
+				}
+				if n > 0 {
+					total.Add(int64(n))
+				}
+			}
+		}()
+	}
+
 	checked := 0
+enqueue:
 	for offset := 1; offset <= days; offset++ {
 		day := today.AddDate(0, 0, -offset)
 		if day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
@@ -909,35 +1217,69 @@ func (m *Manager) SweepMajors(ctx context.Context, days int) int {
 		}
 		dateStr := day.Format("2006-01-02")
 		for _, ticker := range tickers {
-			if ctx.Err() != nil {
-				return total
+			if stop.Load() || ctx.Err() != nil {
+				break enqueue
 			}
 			if _, settled := store.majorsState(dateStr, ticker); settled {
 				continue
 			}
 			checked++
-			total += m.fillTickerMajors(ctx, ticker, day, store)
+			jobs <- majorJob{ticker: ticker, day: day}
 		}
 	}
+	close(jobs)
+	wg.Wait()
+
 	if checked > 0 {
 		m.log("backfill", "major levels catch-up: %d ticker-day(s) checked, %d timestamp(s) filled",
-			checked, total)
+			checked, int(total.Load()))
 	}
-	return total
+	return int(total.Load()), aborted.Load()
 }
 
 // RunEOD recovers one session from the end-of-day archive. It is the authority
 // for a day: the archive replaces nothing, it only adds what is missing.
 func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
+	report, _ := m.runEOD(ctx, date)
+	return report
+}
+
+// runEOD is RunEOD plus whether a pass actually started (false for busy,
+// already-running, or lock/spool refusal), used to avoid arming a retry
+// throttle for work that never began.
+func (m *Manager) runEOD(ctx context.Context, date time.Time) (Report, bool) {
 	settings := m.settings()
 	if !m.enabled(settings) {
-		return Report{}
+		return Report{}, false
 	}
 	dateStr := date.Format("2006-01-02")
-	if !m.begin("eod", dateStr) {
-		return m.Status()
+
+	// One archive pass per data root, across processes. The in-process
+	// `running` flag below cannot see the scheduled headless process.
+	lockPath := filepath.Join(database.DataRoot(settings.DataDirectory), archiveRecoveryLockFile)
+	lock, err := acquireProcessLock(lockPath)
+	if err != nil {
+		now := time.Now()
+		report := Report{Phase: "eod", Date: dateStr, StartedAt: now, FinishedAt: now, LastError: err.Error()}
+		if errors.Is(err, ErrProcessLockBusy) {
+			report.Busy = true
+		} else {
+			report.Failed = 1
+		}
+		m.mu.Lock()
+		m.report = report
+		m.mu.Unlock()
+		m.log("backfill", "archive pass %s not started: %v", dateStr, err)
+		return report, false
 	}
+	defer lock.Release()
+	m.configureArchiveSpool(settings)
 	store := m.state(settings)
+	store.reload()
+
+	if !m.begin("eod", dateStr) {
+		return m.Status(), false
+	}
 	queue := m.tickers(settings)
 	report := Report{Phase: "eod", Date: dateStr, StartedAt: time.Now(), Total: len(queue)}
 	m.log("backfill", "archive pass %s starting: %d ticker(s) to check", dateStr, len(queue))
@@ -947,6 +1289,7 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	var wg sync.WaitGroup
 	jobs := make(chan string)
 	gate := &eodGate{}
+	passNow := time.Now()
 	for worker := 0; worker < eodConcurrency; worker++ {
 		wg.Add(1)
 		go func() {
@@ -967,6 +1310,13 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 					m.recordDropped(&mu, &report, ticker, gate.dropReason(ctx))
 					continue
 				}
+				if m.deferTickerRetry(store, dateStr, ticker, passNow) {
+					mu.Lock()
+					report.Tickers++
+					report.Deferred++
+					mu.Unlock()
+					continue
+				}
 				got, majors := m.processTickerEOD(ctx, settings, store, ticker, date, gate)
 				scalars, ladders, bytes, requests, err := got.scalars, got.ladders, got.bytes, got.requests, got.err
 				mu.Lock()
@@ -983,7 +1333,10 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 				done := report.Tickers
 				if err != nil {
 					report.Skipped = append(report.Skipped, ticker+": "+err.Error())
+					report.Failed++
 					report.LastError = err.Error()
+				} else if scalars > 0 || ladders > 0 {
+					report.Recovered++
 				}
 				m.publishProgress("eod", dateStr, report.StartedAt, done, len(queue), report.Requests, report.Scalars, report.Ladders, report.LadderBytes)
 				mu.Unlock()
@@ -1020,8 +1373,8 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	close(jobs)
 	wg.Wait()
 
-	m.log("backfill", "archive pass %s: %d tickers, %d scalars, %d ladders (%d KB), %d major levels",
-		dateStr, report.Tickers, report.Scalars, report.Ladders, report.LadderBytes/1024, report.Majors)
+	m.log("backfill", "archive pass %s: %d tickers processed, %d recovered, %d failed, %d deferred, %d scalars, %d ladders (%d KB), %d major levels",
+		dateStr, report.Tickers, report.Recovered, report.Failed, report.Deferred, report.Scalars, report.Ladders, report.LadderBytes/1024, report.Majors)
 	// The archive only covers its own day. Older sessions that still have
 	// empty level columns are picked up here, while the feed still serves
 	// them, and each one is settled in the ledger so it is not asked again.
@@ -1030,7 +1383,7 @@ func (m *Manager) RunEOD(ctx context.Context, date time.Time) Report {
 	if !gate.blocked() {
 		m.fillMajorsCatchUpLocked(ctx)
 	}
-	return m.finish(report)
+	return m.finish(report), true
 }
 
 // processTickerEOD is one ticker's unit of archive work: recover the archive,
@@ -1065,7 +1418,22 @@ func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Setting
 	// The majors feed is independent of the archive, so this runs even when the
 	// ledger already considers the day settled: a day recovered before this
 	// fill existed still has empty columns.
-	majors = m.fillTickerMajors(ctx, ticker, date, store)
+	majors, majorsErr := m.fillTickerMajors(ctx, ticker, date, store)
+	if majorsErr != nil {
+		if isRateLimited(majorsErr) {
+			delay := eodBackoffDelay(majorsErr)
+			if gate != nil {
+				gate.pause(delay)
+			}
+			m.setRateLimitedUntil(delay)
+			m.log("backfill", "archive pass %s: majors rate limited for %s; pausing workers for %v", date.Format("2006-01-02"), ticker, delay)
+		} else if isSubscriptionDenied(majorsErr) {
+			m.mu.Lock()
+			m.majorsDenied = true
+			m.mu.Unlock()
+			m.log("backfill", "archive pass %s: majors access denied for %s: %v", date.Format("2006-01-02"), ticker, majorsErr)
+		}
+	}
 	return result, majors
 }
 
@@ -1079,7 +1447,7 @@ type recoveryResult struct {
 	err      error
 }
 
-func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) recoveryResult {
+func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Settings, store *stateStore, ticker string, date time.Time) (result recoveryResult) {
 	dateStr := date.Format("2006-01-02")
 	if rec, ok := store.record(dateStr, ticker); ok && rec.Source == "eod" && rec.settled() {
 		// A settled ledger record means this ticker-day is done: either
@@ -1093,39 +1461,20 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return recoveryResult{err: ctx.Err()}
 	}
 
-	// report is the ticker's running tally. Ladders are written as the archive
-	// is parsed, so every write below updates it as it happens: a panic or a
-	// cancel still reports — and the ledger still records — what reached disk.
-	report := &Report{}
-
-	// fail records that this ticker-day was attempted and did not settle, then
-	// returns the error. The day stays retryable: the note only adds evidence.
-	// A pass cancellation is not this ticker's failure, so it is left alone and
-	// stays a drop in the worker's report instead of a false attempt. Ladders
-	// already flushed before the failure stay on disk; the retry rewrites them
-	// as ON CONFLICT DO NOTHING, so the partial write is idempotent.
-	fail := func(err error) recoveryResult {
-		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-			store.attempt(dateStr, ticker, err.Error())
-		}
-		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+	// Rows committed by an earlier interrupted pass are already on disk. Keep
+	// their totals so settling this day records the whole day, not just the
+	// rows the retry happened to add.
+	prev, hasPrev := store.record(dateStr, ticker)
+	baseScalars, baseLadders, baseBytes := 0, 0, int64(0)
+	if hasPrev && !prev.settled() {
+		baseScalars, baseLadders, baseBytes = prev.Scalars, prev.Ladders, prev.LadderBytes
 	}
 
-	open, closeAt := sessionBounds(date)
-	cadence := database.ProfileSampleSeconds(settings)
-	profilePath := database.ProfileDBPath(database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill"))
-
-	scalars := make(map[float64]map[string]interface{})
-	scalarRanks := make(map[float64]map[string]int)
-	// fills is a per-endpoint ring, not the whole day. Each endpoint holds at
-	// most database.ProfileFillChunkRows ladders; the moment a ring is full its
-	// chunk is staged for the next transaction and the ring reset. Buffering
-	// every recovered ladder until the archive finished is what made a 12-worker
-	// pass peak near 24 GB RSS: ~66k ladders per ticker, each carrying a gzip
-	// blob, times 12 tickers in flight.
-	fills := make(map[string][]database.LadderFill)
-	live := make(map[string][]float64)
-	lastFill := make(map[string]float64)
+	// report is the ticker's running tally for this attempt. Ladders are
+	// written as the archive is parsed, so every write below updates it as it
+	// happens: a panic or a cancel still reports — and the ledger still
+	// records — what reached disk.
+	report := &Report{}
 
 	// One fill session per ticker-day holds a single transaction open for the
 	// whole parse: the rings are flushed into it as they fill, so the day still
@@ -1142,20 +1491,104 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			session.Close()
 		}
 	}()
+	// A panic bypasses fail(), so record whatever the session had already
+	// checkpointed before Close rolls back the open tail. The next attempt
+	// then resumes from the real committed totals instead of the pre-attempt
+	// ledger values. Return the counts to processTickerEOD instead of
+	// re-panicking, or the pass report would show zero recovered rows.
+	defer func() {
+		if r := recover(); r != nil {
+			ladders := report.Ladders
+			bytes := report.LadderBytes
+			if session != nil {
+				committed := session.CommittedResult()
+				ladders = committed.Written
+				bytes = committed.Bytes
+			}
+			if report.Scalars > 0 || ladders > 0 || bytes > 0 {
+				store.progress(dateStr, ticker, report.Scalars, ladders, bytes)
+			}
+			err := fmt.Errorf("panic recovering %s: %v", ticker, r)
+			if ctx.Err() == nil {
+				store.attempt(dateStr, ticker, err.Error())
+			}
+			m.log("backfill", "archive pass: recovered from panic on %s: %v", ticker, r)
+			result = recoveryResult{
+				scalars:  report.Scalars,
+				ladders:  ladders,
+				bytes:    bytes,
+				requests: 1,
+				capHit:   report.LadderCapHit,
+				err:      err,
+			}
+		}
+	}()
+
+	// fail records that this ticker-day was attempted and did not settle, then
+	// returns the error. The day stays retryable: the note only adds evidence.
+	// A pass cancellation is not this ticker's failure, so it is left alone and
+	// stays a drop in the worker's report instead of a false attempt. A
+	// per-request cancellation (for example an idle stream timeout) while the
+	// pass context is still live IS this ticker's failure and is recorded, so
+	// the attempt remains visible in the ledger. Ladders already flushed
+	// before the failure stay on disk; the retry rewrites them as ON CONFLICT
+	// DO NOTHING, so the partial write is idempotent.
+	fail := func(err error) recoveryResult {
+		ladders := report.Ladders
+		bytes := report.LadderBytes
+		if session != nil {
+			committed := session.CommittedResult()
+			ladders = committed.Written
+			bytes = committed.Bytes
+		}
+		if report.Scalars > 0 || ladders > 0 || bytes > 0 {
+			store.progress(dateStr, ticker, report.Scalars, ladders, bytes)
+		}
+		if ctx.Err() == nil {
+			store.attempt(dateStr, ticker, err.Error())
+		}
+		return recoveryResult{scalars: report.Scalars, ladders: ladders, bytes: bytes, requests: 1, capHit: report.LadderCapHit, err: err}
+	}
+
+	open, closeAt := sessionBounds(date)
+	cadence := database.ProfileSampleSeconds(settings)
+	profilePath := database.ProfileDBPath(database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill"))
+	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
+	if err != nil {
+		return fail(err)
+	}
+
+	scalars := make(map[float64]map[string]interface{})
+	scalarRanks := make(map[float64]map[string]int)
+	// fills is a per-endpoint ring, not the whole day. Each endpoint holds at
+	// most database.ProfileFillChunkRows ladders; the moment a ring is full its
+	// chunk is staged for the next transaction and the ring reset. Buffering
+	// every recovered ladder until the archive finished is what made a 12-worker
+	// pass peak near 24 GB RSS: ~66k ladders per ticker, each carrying a gzip
+	// blob, times 12 tickers in flight.
+	fills := make(map[string][]database.LadderFill)
+	lastFill := make(map[string]float64)
+
 	var ladderBytes int64
 	capHit := false
 
 	// flushFills hands one endpoint's buffered chunk to the session.
 	flushFills := func(endpoint string) error {
 		chunk := fills[endpoint]
-		if len(chunk) == 0 || capHit {
+		if capHit {
+			// Once the cap is hit no later chunk can be written; drop the
+			// buffered ring so the rest of the parse cannot grow memory.
+			fills[endpoint] = nil
+			return nil
+		}
+		if len(chunk) == 0 {
 			return nil
 		}
 		if session == nil {
 			if sessionErr != nil {
 				return sessionErr
 			}
-			session, sessionErr = m.writer.OpenFillLadderSession(ticker, date, settings.EODMaxLadderMB, 0)
+			session, sessionErr = m.writer.OpenFillLadderSession(ticker, date, settings.EODMaxLadderMB, baseBytes)
 			if sessionErr != nil {
 				return sessionErr
 			}
@@ -1186,18 +1619,18 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		}
 		rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
 		mergeScalars(scalars, scalarRanks, sample.Timestamp, endpoint, rowScalars, settings.APISubscriptionTiers)
+		if capHit {
+			// The ladder cap is final for this ticker-day; keep merging scalars,
+			// but do not build or buffer any more ladder payloads.
+			return nil
+		}
 		if endpoint == "" || !config.KeepProfileEndpoint(settings, endpoint) {
 			return nil
 		}
 		// The archive is 1 Hz while ladders are sampled on the cadence, so most
 		// samples are discarded. Run the cheap coverage and cadence checks first
 		// and build the ladder payload only for a sample that is kept.
-		timestamps, known := live[endpoint]
-		if !known {
-			timestamps, _ = liveProfileTimestamps(profilePath, endpoint, open, closeAt)
-			live[endpoint] = timestamps
-		}
-		if covered(timestamps, sample.Timestamp, cadence) {
+		if covered(liveByEndpoint[endpoint], sample.Timestamp, cadence) {
 			return nil
 		}
 		if last, ok := lastFill[endpoint]; ok && sample.Timestamp-last < cadence-0.05 {
@@ -1262,13 +1695,23 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			return fmt.Errorf("archive still serves %s", served)
 		case got.After(want):
 			// The window closed. This day cannot be recovered without a Quant
-			// key, so record it once instead of burning requests.
-			store.set(dateStr, ticker, record{Source: "eod", ArchiveDate: served, At: time.Now(), Skipped: true, Reason: "archive moved past this session"})
+			// key, so record it once instead of burning requests. Keep any rows
+			// an earlier partial pass already committed.
+			store.set(dateStr, ticker, record{
+				Source:      "eod",
+				ArchiveDate: served,
+				Scalars:     baseScalars,
+				Ladders:     baseLadders,
+				LadderBytes: baseBytes,
+				At:          time.Now(),
+				Skipped:     true,
+				Reason:      "archive moved past this session",
+			})
 		}
 		return fmt.Errorf("archive is for %s", served)
 	}
 
-	_, err := m.client.ReadEODArchiveObserved(ctx, ticker, dateStr, rejectDate, visitWithHook)
+	_, err = m.client.ReadEODArchiveObserved(ctx, ticker, dateStr, rejectDate, visitWithHook)
 	if err != nil {
 		// A rate limit, a not-yet-published archive, a 404 or a 503 is transient,
 		// so the day is not settled and the next scheduled pass retries. The
@@ -1286,10 +1729,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	sort.Strings(endpoints)
 	for _, endpoint := range endpoints {
 		if err := flushFills(endpoint); err != nil {
-			if ctx.Err() == nil {
-				store.attempt(dateStr, ticker, err.Error())
-			}
-			return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+			return fail(err)
 		}
 	}
 	// Commit the fill session: every chunk flushed during the parse becomes
@@ -1299,25 +1739,24 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		report.Ladders = res.Written
 		report.LadderBytes = res.Bytes
 		if err != nil {
-			if ctx.Err() == nil {
-				store.attempt(dateStr, ticker, err.Error())
-			}
-			return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+			return fail(err)
 		}
 	}
 	// The scalars map is small (one row per second, ~20 fields) and is written
 	// once here; only the ladders needed streaming.
 	if err := m.writeRecovered(ticker, date, settings, scalars, nil, report, database.RowSourceEOD); err != nil {
-		if ctx.Err() == nil {
-			store.attempt(dateStr, ticker, err.Error())
-		}
-		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: err}
+		return fail(err)
+	}
+	if report.Scalars > 0 || report.Ladders > 0 {
+		// Rows just written did not exist when an earlier majors fill settled
+		// this day; clear that record so processTickerEOD fills the new bars.
+		store.forgetMajorsState(dateStr, ticker)
 	}
 	// A settled day is never retried. If the pass recovered nothing — every
 	// sample filtered out, or a payload whose timestamp key was missing — that
 	// is a silent parse failure, not a completed download, so leave the day
 	// open and let the next pass retry instead of recording success.
-	if report.Scalars+report.Ladders == 0 {
+	if baseScalars+report.Scalars+baseLadders+report.Ladders == 0 {
 		err := fmt.Errorf("archive for %s recovered no rows", dateStr)
 		if ctx.Err() == nil {
 			store.attempt(dateStr, ticker, err.Error())
@@ -1334,12 +1773,12 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	store.set(dateStr, ticker, record{
 		Source:      "eod",
 		ArchiveDate: dateStr,
-		Scalars:     report.Scalars,
-		Ladders:     report.Ladders,
-		LadderBytes: report.LadderBytes,
+		Scalars:     baseScalars + report.Scalars,
+		Ladders:     baseLadders + report.Ladders,
+		LadderBytes: baseBytes + report.LadderBytes,
 		// A capped day is recorded as capped, not left open. The per-day byte
 		// cap is a deliberate bound on how much one ticker-day may add; retrying
-		// would download the whole archive again and, because the cap is applied
+		// would download the whole archive again, and because the cap is applied
 		// per batch, keep adding another cap's worth until the archive rolls off.
 		// So it stays settled, but the record carries the truncation so a capped
 		// day is not mistaken for a complete one.
@@ -1353,17 +1792,18 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 // writeRecovered writes the chart rows first, then the ladders into the
 // additive fill table. Neither write can change a live row or a live chain.
 func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config.Settings, scalars map[float64]map[string]interface{}, fills []database.LadderFill, report *Report, source int) error {
-	rows := flattenScalars(scalars)
-	if len(rows) > 0 {
-		written, err := m.writer.WriteBackfillScalars(ticker, date, rows, source)
-		if err != nil {
-			return fmt.Errorf("chart rows: %w", err)
-		}
-		report.Scalars += written
-	}
+	// Ladders first: if the scalar write then fails, the chart still has a gap,
+	// so the next intraday sweep retries the pair. The reverse order would make
+	// the chart look covered and leave the ladders missing forever.
 	if len(fills) > 0 {
-		res, err := m.writer.WriteFillLadders(ticker, date, fills, settings.EODMaxLadderMB)
+		spent, err := m.writer.FillLadderBytes(ticker, date)
 		if err != nil {
+			return fmt.Errorf("read existing ladder bytes: %w", err)
+		}
+		res, err := m.writer.WriteFillLadderChunks(ticker, date, [][]database.LadderFill{fills}, settings.EODMaxLadderMB, spent)
+		if err != nil {
+			// The write is one transaction; a returned error means its rows
+			// were rolled back and must not be counted as recovered.
 			return fmt.Errorf("ladders: %w", err)
 		}
 		report.Ladders += res.Written
@@ -1372,6 +1812,14 @@ func (m *Manager) writeRecovered(ticker string, date time.Time, settings *config
 			report.LadderCapHit += 1
 			m.log("backfill", "ladder cap hit for %s on %s: kept %d ladders (%d KB), the rest of this day's ladders were dropped",
 				ticker, date.Format("2006-01-02"), res.Written, res.Bytes/1024)
+		}
+	}
+	rows := flattenScalars(scalars)
+	if len(rows) > 0 {
+		written, err := m.writer.WriteBackfillScalars(ticker, date, rows, source)
+		report.Scalars += written
+		if err != nil {
+			return fmt.Errorf("chart rows: %w", err)
 		}
 	}
 	return nil

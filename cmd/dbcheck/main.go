@@ -20,9 +20,11 @@ import (
 	"sort"
 	"strings"
 	"time"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	_ "modernc.org/sqlite"
 
+	"market-terminal/internal/database"
 	"market-terminal/internal/utils"
 )
 
@@ -192,15 +194,8 @@ func parseDayFolder(name string, loc *time.Location) (time.Time, bool) {
 	return date, true
 }
 
-// sessionBounds returns the 09:30-16:00 ET window (13:00 on an early close) as
-// unix seconds. A row outside it belongs to another session.
-func sessionBounds(date time.Time) (float64, float64) {
-	openAt, closeAt := utils.MarketOpenCloseTimes(date)
-	return float64(openAt.Unix()), float64(closeAt.Unix())
-}
-
 func openReadOnly(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", path))
+	return sql.Open("sqlite", database.ImmutableDSN(path))
 }
 
 func tableExists(db *sql.DB, name string) (bool, error) {
@@ -247,7 +242,8 @@ func auditChart(path, ticker string, folder dayFolder) fileReport {
 		rep.LastET = time.Unix(int64(*rep.LastTS), 0).In(loc).Format(time.RFC3339)
 	}
 
-	openAt, closeAt := sessionBounds(folder.date)
+	// Out-of-session uses the same 60 s clock-skew slack as ingest.
+	openAt, closeAt := utils.SessionBoundsWithSkew(folder.date)
 	if err := db.QueryRow(
 		`SELECT count(*) FROM ticker_data WHERE timestamp < ? OR timestamp > ?`,
 		openAt, closeAt,
@@ -262,25 +258,59 @@ func auditChart(path, ticker string, folder dayFolder) fileReport {
 		return rep
 	}
 
+	// Stored order is what detects an unsorted write sequence. A sorted query
+	// cannot report non-monotonic rows by construction; WITHOUT ROWID tables
+	// are physically ordered by their timestamp key, so only rowid tables can
+	// expose insertion order.
+	withoutRowID, err := tableWithoutRowID(db, "ticker_data")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
+	if !withoutRowID {
+		orderRows, err := db.Query(`SELECT timestamp FROM ticker_data ORDER BY rowid`)
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		var prevStored float64
+		havePrevStored := false
+		for orderRows.Next() {
+			var ts float64
+			if err := orderRows.Scan(&ts); err != nil {
+				orderRows.Close()
+				rep.Error = err.Error()
+				return rep
+			}
+			if havePrevStored && ts < prevStored {
+				rep.NonMonotonic++
+			}
+			prevStored, havePrevStored = ts, true
+		}
+		if err := orderRows.Err(); err != nil {
+			orderRows.Close()
+			rep.Error = err.Error()
+			return rep
+		}
+		orderRows.Close()
+	}
+
 	rows, err := db.Query(`SELECT timestamp FROM ticker_data ORDER BY timestamp ASC`)
 	if err != nil {
 		rep.Error = err.Error()
 		return rep
 	}
 	defer rows.Close()
-	var prev float64
-	havePrev := false
 	for rows.Next() {
 		var ts float64
 		if err := rows.Scan(&ts); err != nil {
 			rep.Error = err.Error()
 			return rep
 		}
-		if havePrev && ts <= prev {
-			rep.NonMonotonic++
-		}
-		prev, havePrev = ts, true
-		if time.Unix(int64(ts), 0).In(loc).Format("2006-01-02") != folder.dateS {
+		// Cross-date is decided by the market date (the writer's 8:30 ET
+		// rollover), not the raw ET calendar date. A 07:59 next-day pre-open
+		// row belongs to the same market day as its folder.
+		if utils.GetMarketDateForDate(time.Unix(int64(ts), 0).In(loc)).Format("2006-01-02") != folder.dateS {
 			rep.CrossDateRows++
 		}
 	}
@@ -295,6 +325,18 @@ func auditChart(path, ticker string, folder dayFolder) fileReport {
 // auditProfiles reads one <T>.profiles.db and reports its ladders. A live
 // endpoint whose newest rows are all deltas with no full ladder in reach cannot
 // be rebuilt; that is ladder_keyframe_missing.
+func tableWithoutRowID(db *sql.DB, table string) (bool, error) {
+	var ddl sql.NullString
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&ddl)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(strings.ToUpper(ddl.String), "WITHOUT ROWID"), nil
+}
+
 func auditProfiles(path, ticker string, folder dayFolder) fileReport {
 	rep := fileReport{File: path, Folder: folder.name, Ticker: ticker, Date: folder.dateS, Kind: "profiles"}
 	db, err := openReadOnly(path)
@@ -315,6 +357,11 @@ func auditProfiles(path, ticker string, folder dayFolder) fileReport {
 		rep.Error = err.Error()
 		return rep
 	}
+	fill2, err := tableExists(db, "endpoint_profile_fill2")
+	if err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
 	if live {
 		reps, err := endpointsOf(db, "endpoint_profile")
 		if err != nil {
@@ -323,10 +370,6 @@ func auditProfiles(path, ticker string, folder dayFolder) fileReport {
 		}
 		for _, ep := range reps {
 			endpoints[ep] = struct{}{}
-		}
-		if rep.LadderKeyframeMissing, err = missingKeyframes(db); err != nil {
-			rep.Error = err.Error()
-			return rep
 		}
 	}
 	if fill {
@@ -339,13 +382,27 @@ func auditProfiles(path, ticker string, folder dayFolder) fileReport {
 			endpoints[ep] = struct{}{}
 		}
 	}
+	if fill2 {
+		reps, err := endpointsOf(db, "endpoint_profile_fill2")
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		for _, ep := range reps {
+			endpoints[ep] = struct{}{}
+		}
+	}
+	if rep.LadderKeyframeMissing, err = missingKeyframes(db, live, fill2); err != nil {
+		rep.Error = err.Error()
+		return rep
+	}
 	for ep := range endpoints {
 		rep.Endpoints = append(rep.Endpoints, ep)
 	}
 	sort.Strings(rep.Endpoints)
 
-	for _, table := range []string{"endpoint_profile", "endpoint_profile_fill"} {
-		if !tableIn(table, live, fill) {
+	for _, table := range []string{"endpoint_profile", "endpoint_profile_fill", "endpoint_profile_fill2"} {
+		if !tableIn(table, live, fill, fill2) {
 			continue
 		}
 		var n int64
@@ -358,11 +415,15 @@ func auditProfiles(path, ticker string, folder dayFolder) fileReport {
 	return rep
 }
 
-func tableIn(name string, live, fill bool) bool {
-	if name == "endpoint_profile" {
+func tableIn(name string, live, fill, fill2 bool) bool {
+	switch name {
+	case "endpoint_profile":
 		return live
+	case "endpoint_profile_fill":
+		return fill
+	default:
+		return fill2
 	}
-	return fill
 }
 
 func endpointsOf(db *sql.DB, table string) ([]string, error) {
@@ -382,22 +443,31 @@ func endpointsOf(db *sql.DB, table string) ([]string, error) {
 	return out, rows.Err()
 }
 
-// missingKeyframes counts live endpoints whose delta chain has no full ladder
-// within the scan window, so the ladder cannot be rebuilt.
-func missingKeyframes(db *sql.DB) (int, error) {
-	eps, err := endpointsOf(db, "endpoint_profile")
-	if err != nil {
-		return 0, err
-	}
+// missingKeyframes counts live endpoints and fill2 chains whose delta run has
+// no full ladder within the scan window, so the ladder cannot be rebuilt.
+func missingKeyframes(db *sql.DB, live, fill2 bool) (int, error) {
 	missing := 0
-	for _, ep := range eps {
-		ok, err := hasKeyframe(db, ep)
+	if live {
+		eps, err := endpointsOf(db, "endpoint_profile")
 		if err != nil {
 			return 0, err
 		}
-		if !ok {
-			missing++
+		for _, ep := range eps {
+			ok, err := hasKeyframe(db, ep)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				missing++
+			}
 		}
+	}
+	if fill2 {
+		n, err := missingFill2Keyframes(db)
+		if err != nil {
+			return 0, err
+		}
+		missing += n
 	}
 	return missing, nil
 }
@@ -418,7 +488,11 @@ func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
 			return false, err
 		}
 		scanned++
-		if !isProfileDelta(payload) {
+		delta, err := payloadIsDelta(payload)
+		if err != nil {
+			return false, fmt.Errorf("endpoint %s: %w", endpoint, err)
+		}
+		if !delta {
 			return true, nil
 		}
 	}
@@ -427,6 +501,57 @@ func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
 	}
 	// Every row scanned (up to the limit) is a delta: no keyframe in reach.
 	return scanned == 0, nil
+}
+
+// missingFill2Keyframes counts fill2 chains whose oldest row is a delta. A
+// writer chunk opens each chain with a full ladder and holds at most 41 rows,
+// inside the loader's 42-row window; a chain starting on a delta therefore has
+// no reachable keyframe.
+func missingFill2Keyframes(db *sql.DB) (int, error) {
+	rows, err := db.Query(`
+		SELECT f.endpoint, f.chain, f.payload
+		FROM endpoint_profile_fill2 f
+		JOIN (
+			SELECT endpoint, chain, MIN(timestamp) AS first_ts
+			FROM endpoint_profile_fill2
+			GROUP BY endpoint, chain
+		) m ON f.endpoint = m.endpoint AND f.chain = m.chain AND f.timestamp = m.first_ts
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	missing := 0
+	for rows.Next() {
+		var endpoint string
+		var chain int64
+		var payload []byte
+		if err := rows.Scan(&endpoint, &chain, &payload); err != nil {
+			return 0, err
+		}
+		delta, err := payloadIsDelta(payload)
+		if err != nil {
+			return 0, fmt.Errorf("fill2 %s/%d: %w", endpoint, chain, err)
+		}
+		if delta {
+			missing++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return missing, nil
+}
+
+// payloadIsDelta decompresses a stored ladder and reports whether it is a delta
+// against an earlier row. The payload on disk is gzip-framed; unmarshalling the
+// raw blob always failed and made the old check treat every row as a keyframe.
+func payloadIsDelta(blob []byte) (bool, error) {
+	raw, err := database.DecompressFillPayload(blob)
+	if err != nil {
+		return false, err
+	}
+	return isProfileDelta(raw), nil
 }
 
 // isProfileDelta reports a stored ladder that is a delta against an earlier row.

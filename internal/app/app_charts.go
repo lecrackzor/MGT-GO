@@ -3,11 +3,13 @@ package app
 import (
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"market-terminal/internal/config"
+	"market-terminal/internal/utils"
 )
 
 // createWindowFunc is set from main.go to create windows
@@ -87,14 +89,18 @@ func (a *App) unregisterChartTicker(ticker string) {
 
 // releaseTickerDisplay drops high-priority polling only when neither window is open.
 func (a *App) releaseTickerDisplay(ticker string) {
-	a.chartWindowsLock.RLock()
+	// Keep the map check and the unregister under one write lock. Without it,
+	// a close callback can pass the "no window" check, a new window can
+	// register, and the callback then unregisters the new window's display.
+	a.chartWindowsLock.Lock()
 	_, chartOpen := a.chartWindows[ticker]
 	_, profileOpen := a.profileWindows[ticker]
-	a.chartWindowsLock.RUnlock()
 	if chartOpen || profileOpen {
+		a.chartWindowsLock.Unlock()
 		return
 	}
 	a.unregisterChartTicker(ticker)
+	a.chartWindowsLock.Unlock()
 }
 
 // closeProfileWindows closes every detached profile window on shutdown. The
@@ -107,6 +113,8 @@ func (a *App) closeProfileWindows() {
 		toClose[ticker] = window
 	}
 	a.profileWindows = make(map[string]*application.WebviewWindow)
+	a.profileWindowDates = make(map[string]string)
+	a.profileWindowLive = make(map[string]bool)
 	a.chartWindowsLock.Unlock()
 	for ticker, window := range toClose {
 		if window != nil {
@@ -125,6 +133,8 @@ func (a *App) watchChartWindow(ticker string, window *application.WebviewWindow)
 		a.chartWindowsLock.Lock()
 		if current, ok := a.chartWindows[ticker]; ok && current == window {
 			delete(a.chartWindows, ticker)
+			delete(a.chartWindowDates, ticker)
+			delete(a.chartWindowLive, ticker)
 		}
 		a.chartWindowsLock.Unlock()
 		a.releaseTickerDisplay(ticker)
@@ -157,6 +167,8 @@ func (a *App) OpenChartWindow(ticker string, dateStr string) error {
 	existingWindow := a.chartWindows[ticker]
 	if existingWindow != nil {
 		delete(a.chartWindows, ticker)
+		delete(a.chartWindowDates, ticker)
+		delete(a.chartWindowLive, ticker)
 	}
 	a.chartWindowsLock.Unlock()
 	if existingWindow != nil {
@@ -172,13 +184,7 @@ func (a *App) openChartWindow(ticker string, dateStr string, dockProfile bool) e
 	if !config.ValidTicker(ticker) {
 		return fmt.Errorf("unknown ticker %q", ticker)
 	}
-	page := fmt.Sprintf("/chart.html?ticker=%s", url.QueryEscape(ticker))
-	if dateStr != "" {
-		page += "&date=" + url.QueryEscape(dateStr)
-	}
-	if dockProfile {
-		page += "&dock=1"
-	}
+	page, resolvedDate, live := chartWindowPage(ticker, dateStr, dockProfile)
 
 	// Create new window using chart.html file with ticker and date parameters
 	// The chart.html file will be served by the asset server
@@ -210,6 +216,11 @@ func (a *App) openChartWindow(ticker string, dateStr string, dockProfile bool) e
 		return nil
 	}
 	a.chartWindows[ticker] = window
+	a.chartWindowDates[ticker] = resolvedDate
+	if a.chartWindowLive == nil {
+		a.chartWindowLive = make(map[string]bool)
+	}
+	a.chartWindowLive[ticker] = live
 	a.chartWindowsLock.Unlock()
 
 	a.RegisterTickerDisplay(ticker)
@@ -235,18 +246,32 @@ func (a *App) OpenProfileWindow(ticker string, dateStr string) error {
 	if a.appRef == nil {
 		return fmt.Errorf("application not initialized")
 	}
+	// An empty date means today: resolve it for the window key, but omit the
+	// date parameter so the profile page keeps following the session rollover.
+	page, requestedDate, live := profileWindowPage(ticker, dateStr)
 	a.chartWindowsLock.RLock()
 	existing := a.profileWindows[ticker]
+	existingDate := a.profileWindowDates[ticker]
+	existingLive := a.profileWindowLive[ticker]
 	a.chartWindowsLock.RUnlock()
 	if existing != nil {
-		existing.Restore()
-		existing.Focus()
-		return nil
-	}
-
-	page := fmt.Sprintf("/profile.html?ticker=%s", url.QueryEscape(ticker))
-	if dateStr != "" {
-		page += "&date=" + url.QueryEscape(dateStr)
+		// Focus an existing window when it is showing the requested date (or
+		// both are live session windows). Silently focusing an old fixed date
+		// after the user picked another day is worse than replacing it.
+		if (existingLive && live) || existingDate == requestedDate {
+			existing.Restore()
+			existing.Focus()
+			return nil
+		}
+		a.chartWindowsLock.Lock()
+		if a.profileWindows[ticker] == existing {
+			delete(a.profileWindows, ticker)
+			delete(a.profileWindowDates, ticker)
+			delete(a.profileWindowLive, ticker)
+		}
+		a.chartWindowsLock.Unlock()
+		existing.Close()
+		a.releaseTickerDisplay(ticker)
 	}
 	width, height := a.profileWindowSize()
 	x, y := a.profileWindowOrigin(width, height)
@@ -277,18 +302,72 @@ func (a *App) OpenProfileWindow(ticker string, dateStr string) error {
 		return nil
 	}
 	a.profileWindows[ticker] = window
+	a.profileWindowDates[ticker] = requestedDate
+	if a.profileWindowLive == nil {
+		a.profileWindowLive = make(map[string]bool)
+	}
+	a.profileWindowLive[ticker] = live
 	a.chartWindowsLock.Unlock()
 	a.RegisterTickerDisplay(ticker)
 	return nil
 }
 
+// profileWindowPage builds the profile URL, its resolved date key, and whether
+// it is a live "today" window that follows the 08:30 ET rollover.
+func profileWindowPage(ticker, dateStr string) (page, resolvedDate string, live bool) {
+	rawDate := strings.TrimSpace(dateStr)
+	resolvedDate = resolveProfileWindowDate(rawDate)
+	live = rawDate == ""
+	page = fmt.Sprintf("/profile.html?ticker=%s", url.QueryEscape(ticker))
+	if !live {
+		page += "&date=" + url.QueryEscape(resolvedDate)
+	}
+	return page, resolvedDate, live
+}
+
+// chartWindowPage builds the chart URL and its resolved date key. An empty date
+// means "today": the URL omits the date so the chart keeps following market-date
+// rollover, while the key stored for AttachProfileToChart is the date at open.
+func chartWindowPage(ticker, dateStr string, dockProfile bool) (string, string, bool) {
+	rawDate := strings.TrimSpace(dateStr)
+	resolvedDate := resolveProfileWindowDate(rawDate)
+	live := rawDate == ""
+	page := fmt.Sprintf("/chart.html?ticker=%s", url.QueryEscape(ticker))
+	if !live {
+		page += "&date=" + url.QueryEscape(resolvedDate)
+	}
+	if dockProfile {
+		page += "&dock=1"
+	}
+	return page, resolvedDate, live
+}
+
+// resolveProfileWindowDate turns the UI's optional date argument into the date
+// key stored for a profile window. Empty means the current market date.
+func resolveProfileWindowDate(dateStr string) string {
+	dateStr = strings.TrimSpace(dateStr)
+	if dateStr == "" {
+		return utils.GetMarketDate().Format("2006-01-02")
+	}
+	return dateStr
+}
+
 // CloseProfileWindow closes the profile-only window for a ticker, if one is open.
 func (a *App) CloseProfileWindow(ticker string) error {
-	a.chartWindowsLock.RLock()
+	// Drop the map entry before Close. The closing callback then cannot observe
+	// a half-closed window, and a quick reopen does not try to restore/focus a
+	// window that is being destroyed.
+	a.chartWindowsLock.Lock()
 	existing := a.profileWindows[ticker]
-	a.chartWindowsLock.RUnlock()
+	if existing != nil {
+		delete(a.profileWindows, ticker)
+		delete(a.profileWindowDates, ticker)
+		delete(a.profileWindowLive, ticker)
+	}
+	a.chartWindowsLock.Unlock()
 	if existing != nil {
 		existing.Close()
+		a.releaseTickerDisplay(ticker)
 	}
 	return nil
 }
@@ -298,15 +377,45 @@ func (a *App) AttachProfileToChart(ticker string, dateStr string) error {
 	if a.appRef == nil {
 		return fmt.Errorf("application not initialized")
 	}
+	requestedDate := resolveProfileWindowDate(dateStr)
+	// requestedDate is a fixed date unless the source profile window is live;
+	// the latter attaches to a live chart regardless of the date string the
+	// profile page reports.
 	a.chartWindowsLock.RLock()
 	existing := a.chartWindows[ticker]
+	existingDate := a.chartWindowDates[ticker]
+	existingLive := a.chartWindowLive[ticker]
+	profileLive := a.profileWindowLive[ticker]
 	a.chartWindowsLock.RUnlock()
 	if existing != nil {
-		existing.Restore()
-		existing.Focus()
-		return nil
+		if profileLive && existingLive {
+			existing.Restore()
+			existing.Focus()
+			return nil
+		}
+		if !profileLive && existingDate == requestedDate {
+			existing.Restore()
+			existing.Focus()
+			return nil
+		}
+		// The open chart is showing another date (or a fixed date while the
+		// profile is live); replace it so the docked profile and chart agree.
+		a.chartWindowsLock.Lock()
+		if a.chartWindows[ticker] == existing {
+			delete(a.chartWindows, ticker)
+			delete(a.chartWindowDates, ticker)
+			delete(a.chartWindowLive, ticker)
+		}
+		a.chartWindowsLock.Unlock()
+		existing.Close()
+		a.releaseTickerDisplay(ticker)
 	}
-	return a.openChartWindow(ticker, dateStr, true)
+	chartDate := requestedDate
+	if profileLive {
+		// A live profile attaches to a live chart that follows session rollover.
+		chartDate = ""
+	}
+	return a.openChartWindow(ticker, chartDate, true)
 }
 
 func (a *App) watchProfileWindow(ticker string, window *application.WebviewWindow) {
@@ -314,6 +423,8 @@ func (a *App) watchProfileWindow(ticker string, window *application.WebviewWindo
 		a.chartWindowsLock.Lock()
 		if current, ok := a.profileWindows[ticker]; ok && current == window {
 			delete(a.profileWindows, ticker)
+			delete(a.profileWindowDates, ticker)
+			delete(a.profileWindowLive, ticker)
 		}
 		a.chartWindowsLock.Unlock()
 		a.releaseTickerDisplay(ticker)

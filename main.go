@@ -7,7 +7,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"time"
 	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -25,7 +28,19 @@ var frontend embed.FS
 func scheduledStartShouldExit(args []string) bool {
 	for _, arg := range args {
 		if arg == "--scheduled-start" {
-			return utils.SessionSkipsOpen(utils.NowMarketTime())
+			now := utils.NowMarketTime()
+			if utils.SessionSkipsOpen(now) {
+				return true
+			}
+			// A Persistent/StartWhenAvailable task can catch up at any boot
+			// time. A pre-open launch is only useful in the short window before
+			// the open; an extra DST-offset trigger that lands an hour early or
+			// late exits instead of opening the terminal at the wrong hour.
+			open, _ := utils.MarketOpenCloseTimes(now)
+			if now.Before(open.Add(-15 * time.Minute)) {
+				return true
+			}
+			return !now.Before(open)
 		}
 	}
 	return false
@@ -49,11 +64,28 @@ func versionRequested(args []string) bool {
 	return false
 }
 
+// installCrashOutput writes unrecovered panics/fatal errors to a log file. The
+// scheduled-start unit's exit-status-2 crash left no stack in journald; stderr
+// goes nowhere for a desktop service, so capture it explicitly.
+func installCrashOutput() {
+	dir := "logs"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "crash.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return
+	}
+	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+	_ = f.Close() // SetCrashOutput duplicates the descriptor
+}
+
 func main() {
 	if versionRequested(os.Args[1:]) {
 		fmt.Println(app.Version)
 		return
 	}
+	installCrashOutput()
 	if archiveRunRequested(os.Args[1:]) {
 		archiverun.Run()
 		return
@@ -198,10 +230,27 @@ func main() {
 		}
 
 		if r.URL.Path == "/api/market-hours-local" {
-			// Get market hours in local timezone
-			openTime, closeTime := appInstance.GetMarketHoursLocal()
+			// Get market hours for the requested date (ET clock strings; the
+			// frontend converts to its own timezone). Default is the current
+			// market date.
+			marketDate := utils.GetMarketDate()
+			if dateStr := strings.TrimSpace(r.URL.Query().Get("date")); dateStr != "" {
+				d, err := utils.ParseDateInET(dateStr)
+				if err != nil {
+					http.Error(w, "invalid date", http.StatusBadRequest)
+					return
+				}
+				marketDate = d
+			}
+			openET, closeET := utils.MarketOpenCloseTimes(marketDate)
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]string{"open": openTime, "close": closeTime})
+			// Early-close days change these hours; never let the webview reuse a
+			// previous session's cached values.
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(map[string]string{
+				"open":  openET.Format("15:04"),
+				"close": closeET.Format("15:04"),
+			})
 			return
 		}
 
@@ -209,6 +258,9 @@ func main() {
 			// Get settings (for chart windows to access colors)
 			settings := appInstance.GetSettings()
 			w.Header().Set("Content-Type", "application/json")
+			// Chart/profile windows fetch this route directly; a cached response
+			// would keep stale settings after the Settings window saves.
+			w.Header().Set("Cache-Control", "no-store")
 			json.NewEncoder(w).Encode(settings)
 			return
 		}

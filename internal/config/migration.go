@@ -94,9 +94,11 @@ func MigrateOldSettings(oldSettingsPath string, newConfigPath string) (bool, err
 		return false, fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	// Save new YAML config
+	// Save new YAML config. SaveSettingsWithOptions keeps only a key already on
+	// disk when saveAPIKey=false, and during migration that file does not exist
+	// yet, so pass the migration key explicitly.
 	manager := NewSettingsManager(newConfigPath)
-	if err := manager.SaveSettings(newSettings); err != nil {
+	if err := manager.SaveSettingsWithOptions(newSettings, apiKey != ""); err != nil {
 		return false, fmt.Errorf("failed to save new config: %w", err)
 	}
 

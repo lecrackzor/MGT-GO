@@ -48,7 +48,7 @@ func BackfillLadderPayload(profiles map[string]interface{}) []byte {
 	if len(obj) == 0 {
 		return nil
 	}
-	payload := marshalObject(obj)
+	payload := normalizeProfile(marshalObject(obj))
 	if !hasStrikeLadder(payload) {
 		return nil
 	}
@@ -96,6 +96,12 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 		dw.pool.Discard(path)
 		return 0, fmt.Errorf("failed to open database: %w", err)
 	}
+	// A chunked recovery write can outlive the pool's three-minute idle
+	// timeout; pin the exact handle for the whole write.
+	if err := dw.pinForWrite(path, db); err != nil {
+		return 0, err
+	}
+	defer dw.pool.Unpin(path)
 
 	columns := make([]string, 0)
 	seen := map[string]bool{}
@@ -156,7 +162,7 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 		insertSQL, cleanKeys := insertMissingSQL(keys)
 		stmt, err := tx.Prepare(insertSQL)
 		if err != nil {
-			return inserted, fmt.Errorf("failed to prepare backfill statement: %w", err)
+			return 0, fmt.Errorf("failed to prepare backfill statement: %w", err)
 		}
 		for _, row := range groups[signature] {
 			args := make([]interface{}, 0, len(cleanKeys)+1)
@@ -167,7 +173,7 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 			result, err := stmt.Exec(args...)
 			if err != nil {
 				stmt.Close()
-				return inserted, fmt.Errorf("failed to insert recovered row at %v: %w", row.Timestamp, err)
+				return 0, fmt.Errorf("failed to insert recovered row at %v: %w", row.Timestamp, err)
 			}
 			if count, err := result.RowsAffected(); err == nil && count > 0 {
 				inserted++
@@ -176,7 +182,7 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 		stmt.Close()
 	}
 	if err := tx.Commit(); err != nil {
-		return inserted, fmt.Errorf("failed to commit recovered rows: %w", err)
+		return 0, fmt.Errorf("failed to commit recovered rows: %w", err)
 	}
 	return inserted, nil
 }
@@ -188,6 +194,8 @@ func insertMissingSQL(fields []string) (string, []string) {
 	placeholders := []string{"?"}
 	seen := map[string]bool{"timestamp": true, "profiles_blob": true}
 	clean := make([]string, 0, len(fields))
+	updates := make([]string, 0, len(fields))
+	guards := make([]string, 0, len(fields))
 	for _, field := range fields {
 		sanitized := sanitizeFieldName(field)
 		if sanitized == "" || seen[sanitized] {
@@ -197,10 +205,43 @@ func insertMissingSQL(fields []string) (string, []string) {
 		columns = append(columns, sanitized)
 		placeholders = append(placeholders, "?")
 		clean = append(clean, field)
+		if sanitized == "src" {
+			// New rows get provenance from the INSERT, but an existing row's
+			// src is never relabeled or counted as recovered just for this.
+			continue
+		}
+		switch {
+		case IsLevelField(field):
+			// Repair NULL and legacy placeholder-zero level cells.
+			updates = append(updates, fmt.Sprintf("%s = CASE WHEN ticker_data.%s IS NULL OR ticker_data.%s = 0 THEN excluded.%s ELSE ticker_data.%s END",
+				sanitized, sanitized, sanitized, sanitized, sanitized))
+			guards = append(guards, fmt.Sprintf("((ticker_data.%s IS NULL OR ticker_data.%s = 0) AND excluded.%s IS NOT NULL AND excluded.%s <> 0)",
+				sanitized, sanitized, sanitized, sanitized))
+		case field == SpotField:
+			updates = append(updates, fmt.Sprintf("%s = CASE WHEN ticker_data.%s IS NULL OR ticker_data.%s <= 0 THEN excluded.%s ELSE ticker_data.%s END",
+				sanitized, sanitized, sanitized, sanitized, sanitized))
+			guards = append(guards, fmt.Sprintf("((ticker_data.%s IS NULL OR ticker_data.%s <= 0) AND excluded.%s IS NOT NULL AND excluded.%s > 0)",
+				sanitized, sanitized, sanitized, sanitized))
+		default:
+			updates = append(updates, fmt.Sprintf("%s = COALESCE(ticker_data.%s, excluded.%s)", sanitized, sanitized, sanitized))
+			// COALESCE changes a row only when the stored value is NULL and the
+			// incoming value is not. Without this WHERE guard SQLite reports the
+			// no-op conflict as one affected row, inflating recovered counts.
+			guards = append(guards, fmt.Sprintf("(ticker_data.%s IS NULL AND excluded.%s IS NOT NULL)", sanitized, sanitized))
+		}
+	}
+	onConflict := "ON CONFLICT(timestamp) DO NOTHING"
+	if len(updates) > 0 {
+		// A live/intraday row can already exist with this timestamp but lack
+		// columns only the archive carries. Preserve every known live value and
+		// fill the NULLs; a plain DO NOTHING would leave those gaps permanent.
+		onConflict = "ON CONFLICT(timestamp) DO UPDATE SET " + strings.Join(updates, ", ") +
+			" WHERE " + strings.Join(guards, " OR ")
 	}
 	return fmt.Sprintf(
-		"INSERT INTO ticker_data (%s) VALUES (%s) ON CONFLICT(timestamp) DO NOTHING",
+		"INSERT INTO ticker_data (%s) VALUES (%s) %s",
 		strings.Join(columns, ", "),
 		strings.Join(placeholders, ", "),
+		onConflict,
 	), clean
 }

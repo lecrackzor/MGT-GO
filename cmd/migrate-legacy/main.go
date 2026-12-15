@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"market-terminal/internal/database"
 )
@@ -55,11 +56,15 @@ func main() {
 			problems++
 			continue
 		}
-		if rep.Skipped != "" {
+		if rep.Skipped != "" && !rep.OrphanedProfile {
 			continue // already clean or unmigratable; not counted as a problem
 		}
 		if !*apply {
-			fmt.Printf("[%d/%d] %s  (would migrate %d blob rows)\n", i+1, len(files), path, rep.BlobRows)
+			if rep.OrphanedProfile {
+				fmt.Printf("[%d/%d] %s  (would recover orphaned .migrating profile)\n", i+1, len(files), path)
+			} else {
+				fmt.Printf("[%d/%d] %s  (would migrate %d blob rows)\n", i+1, len(files), path, rep.BlobRows)
+			}
 			migrated++
 			continue
 		}
@@ -67,6 +72,11 @@ func main() {
 		rep, err = database.MigrateLegacyChart(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s: ERROR %v\n", i+1, len(files), path, err)
+			problems++
+			continue
+		}
+		if rep.Skipped != "" {
+			fmt.Fprintf(os.Stderr, "[%d/%d] %s: ERROR %s\n", i+1, len(files), path, rep.Skipped)
 			problems++
 			continue
 		}

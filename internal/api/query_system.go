@@ -50,7 +50,9 @@ func (qs *QuerySystem) SetSettings(settings *config.Settings) {
 // An endpoint is skipped in chart-only mode when every plot it provides is hidden.
 var endpointPlotsMap = map[string][]string{
 	"classic_zero": {"spot", "zero_gamma", "major_pos_vol", "major_neg_vol", "major_pos_oi", "major_neg_oi"},
+	"state_zero":   {"spot", "zero_gamma", "major_pos_vol", "major_neg_vol", "major_pos_oi", "major_neg_oi"},
 	"gamma_zero":   {"zero_gamma", "major_long_gamma", "major_short_gamma", "major_positive", "major_negative"},
+	"orderflow":    {"spot", "major_long_gamma", "major_short_gamma", "major_positive", "major_negative"},
 }
 
 // BuildValidatedQueries selects endpoints for the given tickers and returns

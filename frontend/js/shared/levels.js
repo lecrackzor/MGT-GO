@@ -58,10 +58,8 @@
             var n = measureNumber(values[i]);
             if (!Number.isFinite(n)) continue;
             if (!Number.isFinite(t)) {
-                // No time: fall back to appending without eviction.
-                win.push({ t: NaN, v: n });
-                sum += n;
-                out[i] = sum / win.length;
+                // A NaN timestamp cannot be placed or evicted from a time
+                // window; upstream points skip it too, so leave this slot empty.
                 continue;
             }
             if (startedAt == null) startedAt = t;
@@ -70,6 +68,9 @@
             while (win.length && (t - win[0].t) > windowSeconds) {
                 sum -= win.shift().v;
             }
+            // The eviction loop emptied the old window and only this sample is
+            // left: a gap happened, so the warm-up starts a fresh window here.
+            if (win.length === 1) startedAt = t;
             var elapsed = t - startedAt;
             out[i] = (dropWarmup && elapsed < windowSeconds) ? null : (sum / win.length);
         }

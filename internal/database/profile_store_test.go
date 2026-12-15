@@ -617,3 +617,23 @@ func TestProfileAtLiveWidensPastLongDeltaRun(t *testing.T) {
 		t.Fatalf("chain = %d, want 45", chain)
 	}
 }
+
+// A sample that drops a ladder key must not leave the old ladder visible in
+// the delta chain. Force a full ladder so the absence is represented.
+func TestEncodeProfileForcesFullWhenLadderKeyDisappears(t *testing.T) {
+	prev := []byte(`{"_f":2,"strikes":[[100,1,0]],"mini_contracts":[[100,1,2,3]]}`)
+	next := []byte(`{"_f":2,"strikes":[[100,1,0]]}`)
+	stored, chain, skip, err := encodeProfile(prev, 0, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skip {
+		t.Fatal("sample with a removed ladder key was skipped")
+	}
+	if isProfileDelta(stored) {
+		t.Fatalf("removed key produced a delta: %s", stored)
+	}
+	if chain != 0 {
+		t.Fatalf("chain = %d, want a fresh full-ladder chain", chain)
+	}
+}

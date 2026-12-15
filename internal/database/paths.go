@@ -27,9 +27,19 @@ func DataRoot(dataDir string) string {
 	if err != nil {
 		return dataDir
 	}
-	// Tests and go run use another binary name. Only the installed app
-	// should pin its data folder to the executable directory.
-	if !strings.EqualFold(filepath.Base(exe), "market-terminal.exe") {
+	return dataRootForExecutable(dataDir, exe)
+}
+
+// dataRootForExecutable makes a relative data root follow the installed binary
+// on both Windows and Linux. Tests and `go run` use other executable names or
+// a go-build temp directory, so they keep the caller's relative directory.
+func dataRootForExecutable(dataDir, exe string) string {
+	base := filepath.Base(exe)
+	installed := strings.EqualFold(base, "market-terminal.exe") || strings.EqualFold(base, "market-terminal")
+	if !installed {
+		return dataDir
+	}
+	if strings.Contains(filepath.ToSlash(filepath.Dir(exe)), "/go-build") {
 		return dataDir
 	}
 	return filepath.Join(filepath.Dir(exe), dataDir)
@@ -85,6 +95,11 @@ func hasDayFolders(root string) bool {
 	}
 	return false
 }
+
+// IsDayFolderName reports whether name ends in the " MM.DD.YYYY" day suffix,
+// not merely the data-root prefix. Settings uses it to keep a "Tickers backup"
+// directory out of the disk-usage figure.
+func IsDayFolderName(name string) bool { return isDayFolderName(name) }
 
 func isDayFolderName(name string) bool {
 	if len(name) < 12 || name[len(name)-11] != ' ' {

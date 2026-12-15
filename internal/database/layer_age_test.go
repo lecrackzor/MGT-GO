@@ -1,6 +1,7 @@
 package database
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -41,6 +42,23 @@ func TestProfileSnapshotReportsLayerAge(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A leftover endpoint not in the requested layer set must not leak into
+	// layer_seen and keep the stale note alive.
+	profilePath := ProfileDBPath(dw.getDBPath("SPX", date))
+	pdb, err := sql.Open("sqlite", profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pdb.Exec(`PRAGMA busy_timeout=10000`); err != nil {
+		pdb.Close()
+		t.Fatal(err)
+	}
+	if _, err := pdb.Exec(`INSERT OR REPLACE INTO endpoint_seen (endpoint, vendor_ts, fetched_at) VALUES ('ghost_zero', ?, ?)`, at1002, at1030); err != nil {
+		pdb.Close()
+		t.Fatal(err)
+	}
+	pdb.Close()
+
 	dl := NewDataLoader(settings, func(string, string) {})
 	t.Cleanup(func() { _ = dl.Close() })
 	snap, err := dl.LoadProfile("SPX", date, &at1030, []string{"gamma_zero", "classic_zero"})
@@ -62,6 +80,9 @@ func TestProfileSnapshotReportsLayerAge(t *testing.T) {
 	}
 	if classicSeen := snap.LayerSeen["classic_zero"]; classicSeen != at1030 {
 		t.Fatalf("classic_zero layer_seen = %v, want 10:30", classicSeen)
+	}
+	if _, ok := snap.LayerSeen["ghost_zero"]; ok {
+		t.Fatalf("unrequested endpoint leaked into layer_seen: %#v", snap.LayerSeen)
 	}
 	// LayerTS records the served row for each.
 	if snap.LayerTS["gamma_zero"] != at1002 || snap.LayerTS["classic_zero"] != at1030 {

@@ -12,9 +12,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
+
+// SamePath reports whether a and b name the same file path after cleaning and
+// resolving to absolute paths (case-insensitively on Windows).
+func SamePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	if errA == nil {
+		a = absA
+	}
+	absB, errB := filepath.Abs(b)
+	if errB == nil {
+		b = absB
+	}
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
 
 // TrimReport is the result of compacting one profile file.
 type TrimReport struct {
@@ -50,16 +70,19 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 	if cadence <= 0 {
 		cadence = 5.0
 	}
+	if SamePath(src, dst) {
+		return nil, fmt.Errorf("source and destination are the same file: %s", src)
+	}
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		return nil, fmt.Errorf("stat source: %w", err)
 	}
 
-	read, err := sql.Open("sqlite", "file:"+src+"?mode=ro")
+	read, cleanup, err := openReadOnlyForTool(src)
 	if err != nil {
 		return nil, fmt.Errorf("open source: %w", err)
 	}
-	defer read.Close()
+	defer cleanup()
 
 	endpoints, err := listProfileEndpoints(read, nil)
 	if err != nil {
@@ -82,7 +105,7 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 		}
 	}
 
-	out, err := sql.Open("sqlite", dst+"?_txlock=immediate&_pragma=busy_timeout(10000)")
+	out, err := sql.Open("sqlite", WritableDSN(dst))
 	if err != nil {
 		return nil, fmt.Errorf("open dest: %w", err)
 	}
@@ -97,6 +120,9 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 			PRIMARY KEY (timestamp, endpoint)
 		) WITHOUT ROWID`); err != nil {
 		return nil, fmt.Errorf("create dest table: %w", err)
+	}
+	if _, err := out.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_ep_ts ON endpoint_profile(endpoint, timestamp)`); err != nil {
+		return nil, fmt.Errorf("create dest index: %w", err)
 	}
 
 	report := &TrimReport{Source: src, Dest: dst, SourceBytes: srcInfo.Size()}
@@ -131,6 +157,9 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 			) WITHOUT ROWID`); err != nil {
 			return nil, fmt.Errorf("create fill table: %w", err)
 		}
+		if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_fill_ep_ts ON endpoint_profile_fill(endpoint, timestamp)`); err != nil {
+			return nil, fmt.Errorf("create fill index: %w", err)
+		}
 		fillStmt, err := tx.Prepare(`INSERT INTO endpoint_profile_fill VALUES (?, ?, ?)`)
 		if err != nil {
 			return nil, fmt.Errorf("prepare fill insert: %w", err)
@@ -156,6 +185,11 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 			}
 			report.FillRows++
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			fillStmt.Close()
+			return nil, fmt.Errorf("read fill rows: %w", err)
+		}
 		rows.Close()
 		fillStmt.Close()
 	}
@@ -172,6 +206,12 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 				PRIMARY KEY (timestamp, endpoint)
 			) WITHOUT ROWID`); err != nil {
 			return nil, fmt.Errorf("create fill2 table: %w", err)
+		}
+		if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_fill2_ep_chain_ts ON endpoint_profile_fill2(endpoint, chain, timestamp)`); err != nil {
+			return nil, fmt.Errorf("create fill2 chain index: %w", err)
+		}
+		if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoint_profile_fill2_ep_ts ON endpoint_profile_fill2(endpoint, timestamp)`); err != nil {
+			return nil, fmt.Errorf("create fill2 index: %w", err)
 		}
 		fillStmt, err := tx.Prepare(`INSERT INTO endpoint_profile_fill2 VALUES (?, ?, ?, ?)`)
 		if err != nil {
@@ -199,8 +239,56 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 			}
 			report.Fill2Rows++
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			fillStmt.Close()
+			return nil, fmt.Errorf("read fill2 rows: %w", err)
+		}
 		rows.Close()
 		fillStmt.Close()
+	}
+
+	// endpoint_seen carries per-endpoint vendor/fetch times used for layer-age
+	// and staleness notes. Trimming used to drop it, losing that evidence.
+	if tableExists(read, "endpoint_seen") {
+		if _, err := tx.Exec(`
+			CREATE TABLE IF NOT EXISTS endpoint_seen (
+				endpoint TEXT PRIMARY KEY,
+				vendor_ts REAL NOT NULL,
+				fetched_at REAL NOT NULL
+			) WITHOUT ROWID`); err != nil {
+			return nil, fmt.Errorf("create endpoint_seen table: %w", err)
+		}
+		rows, err := read.Query(`SELECT endpoint, vendor_ts, fetched_at FROM endpoint_seen`)
+		if err != nil {
+			return nil, fmt.Errorf("read endpoint_seen: %w", err)
+		}
+		seenStmt, err := tx.Prepare(`INSERT INTO endpoint_seen (endpoint, vendor_ts, fetched_at) VALUES (?, ?, ?)`)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("prepare endpoint_seen insert: %w", err)
+		}
+		for rows.Next() {
+			var endpoint string
+			var vendorTS, fetchedAt float64
+			if err := rows.Scan(&endpoint, &vendorTS, &fetchedAt); err != nil {
+				rows.Close()
+				seenStmt.Close()
+				return nil, fmt.Errorf("scan endpoint_seen: %w", err)
+			}
+			if _, err := seenStmt.Exec(endpoint, vendorTS, fetchedAt); err != nil {
+				rows.Close()
+				seenStmt.Close()
+				return nil, fmt.Errorf("copy endpoint_seen: %w", err)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			seenStmt.Close()
+			return nil, fmt.Errorf("read endpoint_seen rows: %w", err)
+		}
+		rows.Close()
+		seenStmt.Close()
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -282,6 +370,10 @@ func trimEndpoint(read *sql.DB, stmt *sql.Stmt, endpoint string, cadence float64
 			cur = raw
 		}
 		snaps = append(snaps, snap{ts: ts, raw: append([]byte(nil), cur...)})
+	}
+	if err := rows.Err(); err != nil {
+		ep.Error = err.Error()
+		return ep
 	}
 	ep.Reconstructible = len(snaps)
 

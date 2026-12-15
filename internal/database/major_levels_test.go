@@ -52,8 +52,8 @@ func TestFillMajorLevelsFillsOnlyEmptyColumns(t *testing.T) {
 	writeRows(t, dw, ticker, date, ts)
 
 	// The second bar already holds a call level and must not be replaced, and
-	// its put column is left NULL and must still be filled. Under MGT-025 a
-	// stored 0 is a real level, so "missing" is NULL: seed it directly.
+	// its put column is left NULL and must still be filled. A non-zero stored
+	// level is real, so seed one directly.
 	path := dw.getDBPath(ticker, date)
 	seedDB, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -225,15 +225,15 @@ func TestFillMajorLevelsLeavesMissingSideNull(t *testing.T) {
 	}
 }
 
-// MGT-025: a stored 0 is a real level, not "unknown". A bar that already holds
-// 0 must not be offered to the fill and must not be rewritten, so a day of
-// genuine zero levels can settle as complete.
-func TestStoredZeroMajorLevelIsNotMissing(t *testing.T) {
+// major_call_gamma and major_put_gamma are LevelFields: a stored 0 reads as a
+// placeholder gap, so the fill must offer it to the feed and replace it with a
+// real level instead of leaving a permanent gap.
+func TestStoredZeroMajorLevelIsTreatedAsMissing(t *testing.T) {
 	dw, dl, ticker, date := majorLevelSetup(t)
 	base := float64(date.Add(10 * time.Hour).Unix())
 	writeRows(t, dw, ticker, date, []float64{base})
 
-	// Seed a genuine zero on both columns.
+	// Seed legacy placeholder zeros on both columns.
 	if _, err := dw.FillMajorLevels(ticker, date, []MajorLevel{{Timestamp: base, Call: 0, Put: 0}}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -242,17 +242,16 @@ func TestStoredZeroMajorLevelIsNotMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pending) != 0 {
-		t.Fatalf("a stored 0 was reported missing: %v", pending)
+	if len(pending) != 1 || pending[0] != base {
+		t.Fatalf("a stored placeholder 0 was not reported missing: %v", pending)
 	}
 
-	// A second fill must not rewrite the stored zero.
-	filled, err := dw.FillMajorLevels(ticker, date, []MajorLevel{{Timestamp: base, Call: 999, Put: 999}})
+	filled, err := dw.FillMajorLevels(ticker, date, []MajorLevel{{Timestamp: base, Call: 999, Put: 998}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filled != 0 {
-		t.Fatalf("filled = %d, want 0 (a stored 0 is not refilled)", filled)
+	if filled != 1 {
+		t.Fatalf("filled = %d, want 1 (the placeholder-zero bar)", filled)
 	}
 
 	path := dw.getDBPath(ticker, date)
@@ -265,8 +264,12 @@ func TestStoredZeroMajorLevelIsNotMissing(t *testing.T) {
 	if err := db.QueryRow(`SELECT major_call_gamma, major_put_gamma FROM ticker_data WHERE timestamp = ?`, base).Scan(&call, &put); err != nil {
 		t.Fatal(err)
 	}
-	if !call.Valid || call.Float64 != 0 || !put.Valid || put.Float64 != 0 {
-		t.Fatalf("stored level = call %+v put %+v, want 0/0 kept", call, put)
+	if !call.Valid || call.Float64 != 999 || !put.Valid || put.Float64 != 998 {
+		t.Fatalf("stored level = call %+v put %+v, want 999/998 repaired", call, put)
+	}
+	// Once repaired, another pass is a no-op.
+	if pending, err := dl.LoadBarsMissingMajorLevels(ticker, date); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after repair = %v err=%v", pending, err)
 	}
 }
 

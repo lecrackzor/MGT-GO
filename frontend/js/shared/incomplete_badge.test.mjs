@@ -72,6 +72,56 @@ test('a failed fetch leaves the badge untouched rather than claiming complete', 
     assert.strictEqual(el.textContent, '1 incomplete');
 });
 
+test('a malformed 200 response leaves the badge untouched', async () => {
+    const el = fakeElement();
+    el.style.display = '';
+    el.textContent = '1 incomplete';
+    const view = await updateIncompleteBadge(el, fakeFetch({ wrong: [] }));
+    assert.strictEqual(view, null);
+    assert.strictEqual(el.textContent, '1 incomplete');
+});
+
+test('a null entry is not rendered as a complete ledger', async () => {
+    const el = fakeElement();
+    el.style.display = '';
+    el.textContent = '1 incomplete';
+    const view = await updateIncompleteBadge(el, fakeFetch({ incomplete: [null] }));
+    assert.strictEqual(view, null);
+    assert.strictEqual(el.textContent, '1 incomplete');
+});
+
+test('empty-object, array and field-missing entries are rejected', async () => {
+    const bad = [
+        {},
+        [],
+        { date: '2026-11-17' },
+        { date: '2026-11-17', ticker: 'SPX' },
+        { ticker: 'SPX', status: 'capped' },
+        { date: '', ticker: 'SPX', status: 'capped' },
+        { date: '2026-11-17', ticker: 'SPX', status: null },
+    ];
+    for (const entry of bad) {
+        const view = describeIncomplete({ incomplete: [entry] });
+        assert.strictEqual(view.invalid, true, `entry ${JSON.stringify(entry)} must be invalid`);
+        assert.strictEqual(view.hidden, true);
+    }
+
+    const mixed = describeIncomplete({
+        incomplete: [{ date: '2026-11-17', ticker: 'SPX', status: 'capped' }, {}],
+    });
+    assert.strictEqual(mixed.invalid, true, 'one bad entry invalidates the whole payload');
+
+    const el = fakeElement();
+    el.style.display = '';
+    el.textContent = '1 incomplete';
+    el.className = 'header-chip err';
+    const view = await updateIncompleteBadge(el, fakeFetch({ incomplete: [{}] }));
+    assert.strictEqual(view, null);
+    assert.strictEqual(el.style.display, '');
+    assert.strictEqual(el.textContent, '1 incomplete');
+    assert.strictEqual(el.className, 'header-chip err');
+});
+
 test('describeIncomplete accepts a bare array as well as the route envelope', () => {
     const view = describeIncomplete(SEEDED.incomplete);
     assert.strictEqual(view.text, '3 incomplete');

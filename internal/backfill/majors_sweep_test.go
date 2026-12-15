@@ -3,6 +3,7 @@ package backfill
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,8 +34,11 @@ func majorsHarness(t *testing.T, result MajorsResult, fail error) (*Manager, *[]
 	t.Cleanup(func() { client.Close() })
 	manager := New(client, writer, func() *config.Settings { return settings }, func(string, string) {})
 	var calls []string
+	var callsMu sync.Mutex
 	manager.SetMajorLevelStore(func(ctx context.Context, ticker string, date time.Time) (MajorsResult, error) {
+		callsMu.Lock()
 		calls = append(calls, date.Format("2006-01-02")+"|"+ticker)
+		callsMu.Unlock()
 		return result, fail
 	})
 	return manager, &calls
@@ -76,6 +80,25 @@ func TestSweepCoversEveryEnabledTickerAndSkipsWeekend(t *testing.T) {
 	}
 	if !sawArchiveOnly {
 		t.Fatal("archive-only ticker was not swept")
+	}
+}
+
+// The majors sweep writes the same ledger as archive recovery. It must wait
+// for, rather than race, a process that owns the recovery lock.
+func TestSweepMajorsSkipsWhileArchiveLockIsHeld(t *testing.T) {
+	manager, calls := majorsHarness(t, MajorsResult{Filled: 1}, nil)
+	settings := manager.settings()
+	lock, err := acquireProcessLock(filepath.Join(database.DataRoot(settings.DataDirectory), archiveRecoveryLockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+
+	if n := manager.SweepMajors(context.Background(), 1); n != 0 {
+		t.Fatalf("sweep filled %d timestamps while the lock was held", n)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("sweep made %d call(s) while the lock was held", len(*calls))
 	}
 }
 
@@ -142,7 +165,7 @@ func TestSettledDayIsSkippedByTheArchiveFillToo(t *testing.T) {
 	for yesterday.Weekday() == time.Saturday || yesterday.Weekday() == time.Sunday {
 		yesterday = yesterday.AddDate(0, 0, -1)
 	}
-	manager.fillTickerMajors(context.Background(), "AAPL", yesterday, manager.state(manager.settings()))
+	_, _ = manager.fillTickerMajors(context.Background(), "AAPL", yesterday, manager.state(manager.settings()))
 	if len(*calls) != first {
 		t.Fatalf("a settled day was requested again by the archive fill")
 	}

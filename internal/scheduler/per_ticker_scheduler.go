@@ -24,6 +24,7 @@ type PerTickerScheduler struct {
 	stopChan         chan struct{}
 	isRunning        bool
 	allowAfterHours  bool // Allow data collection outside market hours
+	loopWG           sync.WaitGroup
 	fetchWG          sync.WaitGroup
 }
 
@@ -120,9 +121,12 @@ func (pts *PerTickerScheduler) Stop() {
 	log.Printf("PerTickerScheduler: Stopped")
 }
 
-// Wait blocks until in-flight fetches started by triggerFetch return.
-// Call it after Stop and before closing the database.
+// Wait blocks until every ticker loop has exited and all in-flight fetches
+// started by triggerFetch have returned. Call it after Stop and before closing
+// the database: waiting only for fetches leaves a loop that can still wake
+// from its timer and start a new fetch against the closed writer.
 func (pts *PerTickerScheduler) Wait() {
+	pts.loopWG.Wait()
 	pts.fetchWG.Wait()
 }
 
@@ -130,6 +134,22 @@ func (pts *PerTickerScheduler) Wait() {
 // session rollover that fires before the open.
 func shouldPoll(marketOpen, allowAfterHours bool) bool {
 	return marketOpen || allowAfterHours
+}
+
+// closedMarketInterval is the loop wait while the session is closed. Normally
+// 60 seconds, shortened to wake just after the next open instead of up to a
+// minute late. The small margin keeps the timer safely after the open instant.
+func closedMarketInterval(now time.Time) float64 {
+	const idle = 60.0
+	nextOpen := utils.NextSessionOpen(now)
+	if nextOpen.IsZero() {
+		return idle
+	}
+	wait := nextOpen.Sub(now).Seconds()
+	if wait > 0 && wait <= idle {
+		return wait + 0.05
+	}
+	return idle
 }
 
 // TriggerImmediatePolling triggers immediate polling for all enabled tickers
@@ -213,7 +233,11 @@ func (pts *PerTickerScheduler) spawnTickerGoroutine(ticker string) {
 	pts.tickerGoroutines[ticker] = goroutine
 
 	// Start goroutine
-	go pts.runTickerGoroutine(ticker, goroutine)
+	pts.loopWG.Add(1)
+	go func() {
+		defer pts.loopWG.Done()
+		pts.runTickerGoroutine(ticker, goroutine)
+	}()
 
 	log.Printf("PerTickerScheduler: Spawned goroutine for %s", ticker)
 }
@@ -282,10 +306,12 @@ func (pts *PerTickerScheduler) runTickerGoroutine(ticker string, goroutine *Tick
 		var interval float64
 
 		if !marketIsOpen && !pts.allowAfterHours {
-			// Market is closed - check again in 60 seconds
-			interval = 60.0
+			// Market is closed - check again in 60 seconds, but wake at the
+			// next session open so the first poll is not delayed by up to a
+			// full minute.
+			interval = closedMarketInterval(time.Now())
 			if marketIsOpen != lastMarketState {
-				pts.logf("scheduler", "Ticker %s: Market is closed, using 60s interval for next check", ticker)
+				pts.logf("scheduler", "Ticker %s: Market is closed, next check in %.1fs", ticker, interval)
 				lastMarketState = marketIsOpen
 			}
 		} else {

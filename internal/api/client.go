@@ -40,6 +40,13 @@ type Client struct {
 	// the effective budget is visible even when the API sends no headers.
 	limiterMu     sync.RWMutex
 	limiterStatus func() string
+
+	// archiveIdleTimeout and archiveSpoolDir belong to EOD archive recovery.
+	// Both are fields so tests can shorten the idle bound and the recovery
+	// manager can keep spool files beside the data instead of in RAM-backed /tmp.
+	archiveMu          sync.RWMutex
+	archiveIdleTimeout time.Duration
+	archiveSpoolDir    string
 }
 
 // SetLimiterStatus installs a callback that returns the limiter's current view
@@ -75,13 +82,14 @@ func NewClient(apiKey string, debugPrint func(string, string)) *Client {
 	}
 
 	client := &Client{
-		apiKey:           apiKey,
-		baseURL:          config.APIBaseURL,
-		httpClient:       httpClient,
-		userAgent:        "MarketTerminalGexbot/1.0",
-		debugPrint:       debugPrint,
-		sessionStartTime: time.Now(),
-		stop:             make(chan struct{}),
+		apiKey:             apiKey,
+		baseURL:            config.APIBaseURL,
+		httpClient:         httpClient,
+		userAgent:          "MarketTerminalGexbot/1.0",
+		debugPrint:         debugPrint,
+		archiveIdleTimeout: archiveReadIdleTimeout,
+		sessionStartTime:   time.Now(),
+		stop:               make(chan struct{}),
 	}
 
 	// Log request usage once a minute so burn rate against the monthly
@@ -152,6 +160,41 @@ func (c *Client) SetBaseURL(base string) {
 	c.baseURL = strings.TrimRight(base, "/")
 }
 
+// SetArchiveIdleTimeout overrides the idle bound used while spooling an EOD
+// archive. A non-positive value restores the production default. It exists so
+// recovery tests can exercise a stalled archive without waiting a minute.
+func (c *Client) SetArchiveIdleTimeout(d time.Duration) {
+	if d <= 0 {
+		d = archiveReadIdleTimeout
+	}
+	c.archiveMu.Lock()
+	c.archiveIdleTimeout = d
+	c.archiveMu.Unlock()
+}
+
+func (c *Client) archiveIdle() time.Duration {
+	c.archiveMu.RLock()
+	defer c.archiveMu.RUnlock()
+	if c.archiveIdleTimeout <= 0 {
+		return archiveReadIdleTimeout
+	}
+	return c.archiveIdleTimeout
+}
+
+// SetArchiveSpoolDir places EOD archive temp files in dir instead of the
+// system temp directory. An empty value restores the system default.
+func (c *Client) SetArchiveSpoolDir(dir string) {
+	c.archiveMu.Lock()
+	c.archiveSpoolDir = strings.TrimSpace(dir)
+	c.archiveMu.Unlock()
+}
+
+func (c *Client) archiveSpool() string {
+	c.archiveMu.RLock()
+	defer c.archiveMu.RUnlock()
+	return c.archiveSpoolDir
+}
+
 // FetchEndpoint fetches data from a specific API endpoint.
 // ctx cancels a batch: a new attempt does not start after it is done, and a
 // request already inside Do is aborted with the context.
@@ -174,7 +217,7 @@ func (c *Client) FetchEndpoint(ctx context.Context, endpoint, ticker string) (ma
 	}
 
 	// Build URL
-	url := fmt.Sprintf(urlTemplate, c.baseURL, ticker)
+	url := fmt.Sprintf(urlTemplate, c.getBaseURL(), ticker)
 
 	// Retry logic for transient errors
 	maxRetries := 3

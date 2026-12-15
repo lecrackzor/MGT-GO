@@ -10,6 +10,38 @@ import (
 	"time"
 )
 
+// save must wait for the cross-process ledger lock; an intraday fill can save
+// outside the archive pass lock, so a local-only guard would let two processes
+// rename stale snapshots over each other.
+func TestSaveWaitsForLedgerLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eod-state.json")
+	store := newStateStore(path)
+	lock, err := acquireProcessLock(path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		store.save()
+		close(done)
+	}()
+	select {
+	case <-done:
+		lock.Release()
+		t.Fatal("save completed while the ledger lock was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	lock.Release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("save did not finish after the ledger lock was released")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("ledger was not written: %v", err)
+	}
+}
+
 // Concurrent set() calls must not interleave their marshal/write/rename. Pre-
 // fix the write happens outside the lock over one shared path+".tmp", so two
 // saves can rename out of order and leave an older, smaller snapshot on disk.

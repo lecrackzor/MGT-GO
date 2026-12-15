@@ -2,6 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/http"
 	"sort"
 	"time"
 
@@ -15,23 +19,33 @@ import (
 const (
 	majorsCacheTTL     = 60 * time.Second
 	majorsNegativeTTL  = 10 * time.Minute
+	majorsErrorBackoff = 15 * time.Second
 	majorsCacheMaxKeys = 64
 )
 
 type majorsEntry struct {
-	samples    []api.HistMajor
-	fetched    time.Time
-	newest     int64
-	negative   bool
-	negativeAt time.Time
-	flight     chan struct{}
+	samples     []api.HistMajor
+	fetched     time.Time
+	lastAttempt time.Time // completion time of the latest fetch (success or failure), for LRU pruning
+	newest      int64
+	negative    bool
+	negativeAt  time.Time
+	retryAt     time.Time
+	flight      chan struct{}
+}
+
+// majorsCacheKey includes a short fingerprint of the API key so changing the
+// Ninja key does not inherit another key's negative cache or backoff.
+func majorsCacheKey(apiKey, ticker string, date time.Time) string {
+	sum := sha256.Sum256([]byte(apiKey))
+	return ticker + "|" + date.Format("2006-01-02") + "|" + fmt.Sprintf("%x", sum[:4])
 }
 
 // historicalMajors returns the session's major gamma samples, cached per
-// ticker and date. A second chart of the same ticker never starts a second
-// download, and a stale cache keeps a poll from blocking.
+// ticker, date and API key. A second chart of the same ticker never starts a
+// second download, and a stale cache keeps a poll from blocking.
 func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date time.Time, start, end int64) ([]api.HistMajor, error) {
-	key := ticker + "|" + date.Format("2006-01-02")
+	key := majorsCacheKey(apiKey, ticker, date)
 
 	a.majorsMu.Lock()
 	if a.majorsCache == nil {
@@ -47,7 +61,25 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		a.majorsMu.Unlock()
 		return nil, nil
 	}
-	if len(entry.samples) > 0 && now.Sub(entry.fetched) < majorsCacheTTL {
+	if !entry.retryAt.IsZero() && now.Before(entry.retryAt) {
+		// A recent fetch failed transiently. Serve cached samples if there are
+		// any; otherwise surface the error so a caller does not mistake a
+		// backoff for an unavailable session and settle it.
+		if len(entry.samples) > 0 {
+			cached := append([]api.HistMajor(nil), entry.samples...)
+			a.majorsMu.Unlock()
+			return cached, nil
+		}
+		err := a.majorsErr[key]
+		a.majorsMu.Unlock()
+		if err == nil {
+			err = errors.New("historical majors refresh backing off")
+		}
+		return nil, err
+	}
+	if !entry.fetched.IsZero() && now.Sub(entry.fetched) < majorsCacheTTL {
+		// A successful empty response is a valid cached answer too; otherwise
+		// a chart of an old/pruned session would poll the feed every 1.5s.
 		cached := append([]api.HistMajor(nil), entry.samples...)
 		a.majorsMu.Unlock()
 		return cached, nil
@@ -76,6 +108,10 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		cached := append([]api.HistMajor(nil), entry.samples...)
 		err := a.majorsErr[key]
 		a.majorsMu.Unlock()
+		if err != nil && len(cached) > 0 {
+			a.logMajorsRefreshError(ticker, err)
+			return cached, nil
+		}
 		return cached, err
 	}
 
@@ -93,7 +129,11 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		err     error
 	)
 	if from <= end {
-		samples, err = a.apiClient.FetchHistoricalMajors(ctx, apiKey, ticker, from, end)
+		if a.majorsFetch != nil {
+			samples, err = a.majorsFetch(ctx, apiKey, ticker, from, end)
+		} else {
+			samples, err = a.apiClient.FetchHistoricalMajors(ctx, apiKey, ticker, from, end)
+		}
 	}
 
 	a.majorsMu.Lock()
@@ -102,21 +142,27 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		entry = &majorsEntry{}
 		a.majorsCache[key] = entry
 	}
+	completed := time.Now()
 	if err != nil {
-		// A ticker the feed does not carry is remembered for ten minutes; a
-		// transient failure keeps the previous samples and retries next poll.
-		if len(entry.samples) == 0 {
+		// Only an explicit "not carried" response is remembered for ten
+		// minutes. A rate limit, 5xx or network failure keeps any cached
+		// samples and retries after a short backoff instead of hiding the
+		// ticker for ten minutes (or hammering the feed every chart poll).
+		if len(entry.samples) == 0 && majorsNotCarried(err) {
 			entry.negative = true
-			entry.negativeAt = now
+			entry.negativeAt = completed
 		}
+		entry.retryAt = completed.Add(majorsErrorBackoff)
 	} else {
 		entry.negative = false
+		entry.retryAt = time.Time{}
 		entry.samples = mergeMajors(entry.samples, samples)
-		entry.fetched = time.Now()
+		entry.fetched = completed
 		if n := len(entry.samples); n > 0 {
 			entry.newest = entry.samples[n-1].Timestamp
 		}
 	}
+	entry.lastAttempt = completed
 	if a.majorsErr == nil {
 		a.majorsErr = make(map[string]error)
 	}
@@ -126,7 +172,30 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 	a.pruneMajorsCacheLocked()
 	cached := append([]api.HistMajor(nil), entry.samples...)
 	a.majorsMu.Unlock()
+	if err != nil && len(cached) > 0 {
+		// Keep serving the cached session on a transient refresh failure; the
+		// retryAt backoff still limits how often the feed is asked.
+		a.logMajorsRefreshError(ticker, err)
+		return cached, nil
+	}
 	return cached, err
+}
+
+func (a *App) logMajorsRefreshError(ticker string, err error) {
+	if err == nil || a.debugPrint == nil {
+		return
+	}
+	a.debugPrint(fmt.Sprintf("GetChartData: historical majors refresh for %s: %v", ticker, err), "error")
+}
+
+// majorsNotCarried reports whether the feed explicitly says it does not carry
+// the ticker (400/404), as opposed to a transient failure.
+func majorsNotCarried(err error) bool {
+	var req *api.RequestError
+	if errors.As(err, &req) {
+		return req.StatusCode == http.StatusBadRequest || req.StatusCode == http.StatusNotFound
+	}
+	return false
 }
 
 // pruneMajorsCacheLocked keeps the cache bounded. Entries still in flight are
@@ -141,7 +210,10 @@ func (a *App) pruneMajorsCacheLocked() {
 		if entry.flight != nil {
 			continue
 		}
-		stamp := entry.fetched
+		stamp := entry.lastAttempt
+		if stamp.IsZero() {
+			stamp = entry.fetched
+		}
 		if stamp.IsZero() {
 			stamp = entry.negativeAt
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"market-terminal/internal/api"
@@ -77,7 +78,7 @@ func isLevelValue(v float64) bool {
 // run, and a row already holding a level is never rewritten.
 func (a *App) storeMajorLevels(ticker string, date time.Time, samples []api.HistMajor) (backfill.MajorsResult, error) {
 	result := backfill.MajorsResult{Samples: len(samples)}
-	if a.dataWriter == nil || a.dataLoader == nil || len(samples) == 0 {
+	if a.dataWriter == nil || a.dataLoader == nil {
 		return result, nil
 	}
 	pending, err := a.dataLoader.LoadBarsMissingMajorLevels(ticker, date)
@@ -85,6 +86,11 @@ func (a *App) storeMajorLevels(ticker string, date time.Time, samples []api.Hist
 		return result, err
 	}
 	if len(pending) == 0 {
+		return result, nil
+	}
+	if len(samples) == 0 {
+		// An empty 200 for a session that still has empty rows is not complete.
+		result.Pending = len(pending)
 		return result, nil
 	}
 	levels := majorLevelsFromSamples(pending, samples)
@@ -100,10 +106,13 @@ func (a *App) storeMajorLevels(ticker string, date time.Time, samples []api.Hist
 		return result, err
 	}
 	// Re-read so the report is what the file actually holds, not an
-	// assumption from the counts.
-	if left, errLeft := a.dataLoader.LoadBarsMissingMajorLevels(ticker, date); errLeft == nil {
-		result.Pending = len(left)
+	// assumption from the counts. A failed read must not be reported as
+	// "complete"; the day stays unsettled and retries.
+	left, errLeft := a.dataLoader.LoadBarsMissingMajorLevels(ticker, date)
+	if errLeft != nil {
+		return result, errLeft
 	}
+	result.Pending = len(left)
 	return result, nil
 }
 
@@ -114,7 +123,7 @@ func (a *App) syncMajorLevels(ctx context.Context, ticker string, date time.Time
 		return backfill.MajorsResult{}, nil
 	}
 	settings := a.settingsManager.GetSettings()
-	if settings == nil {
+	if settings == nil || strings.TrimSpace(settings.NinjaAPIKey) == "" {
 		return backfill.MajorsResult{}, nil
 	}
 	start, end := usSessionBounds(date)
@@ -128,14 +137,26 @@ func (a *App) syncMajorLevels(ctx context.Context, ticker string, date time.Time
 // startMajorLevelsSync tops up the levels for every live ticker while the
 // market is open, so a ticker whose chart is never opened still keeps its
 // series. Archive-only tickers are covered by the archive pass at the close.
-func (a *App) startMajorLevelsSync() {
+func (a *App) startMajorLevelsSync(ctx context.Context) {
 	if a.settingsManager == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !a.addBackground() {
+		return
+	}
 	go func() {
+		defer a.bgWG.Done()
 		ticker := time.NewTicker(majorLevelInterval)
 		defer ticker.Stop()
-		for range ticker.C {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 			settings := a.settingsManager.GetSettings()
 			if settings == nil || !utils.IsMarketOpen() {
 				continue
@@ -143,7 +164,7 @@ func (a *App) startMajorLevelsSync() {
 			date := utils.GetMarketDate()
 			day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
 			for _, name := range config.GetLiveTickers(settings.TickerConfigs) {
-				res, err := a.syncMajorLevels(context.Background(), name, day)
+				res, err := a.syncMajorLevels(ctx, name, day)
 				if err != nil {
 					// Always logged: this is the only trace of a failed fill.
 					utils.Logf("[majors] %s %s: %v", name, day.Format("2006-01-02"), err)

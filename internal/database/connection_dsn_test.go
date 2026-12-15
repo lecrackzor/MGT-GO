@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A4: NewDBConnection on a missing path must error and must not create a file.
@@ -64,6 +65,129 @@ func TestImmutableDSNDoesNotDecodePercent(t *testing.T) {
 	}
 	if !strings.Contains(dsn, "%2541") {
 		t.Fatalf("dsn did not escape %% to %%25: %s", dsn)
+	}
+}
+
+// A user-controlled directory may contain URI syntax. The write and read DSNs
+// must encode it so SQLite opens the literal path instead of a fragment/query.
+func TestSQLiteDSNsEncodeSpecialPaths(t *testing.T) {
+	dir := t.TempDir()
+	literal := filepath.Join(dir, "a#b?c%d db.db")
+	w, err := sql.Open("sqlite", WritableDSN(literal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`CREATE TABLE t(x)`); err != nil {
+		w.Close()
+		t.Fatalf("create through writable DSN: %v", err)
+	}
+	if _, err := w.Exec(`INSERT INTO t VALUES (7)`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+	if _, err := os.Stat(literal); err != nil {
+		t.Fatalf("literal path was not created: %v", err)
+	}
+
+	ro, err := sql.Open("sqlite", ReadOnlyDSN(literal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	var x int
+	if err := ro.QueryRow(`SELECT x FROM t`).Scan(&x); err != nil || x != 7 {
+		t.Fatalf("read through read-only DSN = %d, err=%v", x, err)
+	}
+}
+
+// A DELETE-mode archive is still readable through the loader. A read-only
+// connection must not try to switch it to WAL.
+func TestReadOnlyPoolReadsDeleteModeDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	w, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`CREATE TABLE ticker_data(timestamp REAL)`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`INSERT INTO ticker_data VALUES (1)`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+	pool := NewConnectionPool(2, time.Minute, time.Minute)
+	defer pool.Close()
+	db, err := pool.GetConnection(path, true)
+	if err != nil {
+		t.Fatalf("read-only DELETE-mode open: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM ticker_data`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("read-only DELETE-mode query = %d, %v", n, err)
+	}
+}
+
+// Audit tools must not silently ignore committed WAL rows.
+func TestNewDBConnectionRejectsLiveWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live.db")
+	w, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`PRAGMA wal_autocheckpoint=0`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`CREATE TABLE t(x)`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path + "-wal"); err != nil || info.Size() == 0 {
+		w.Close()
+		t.Fatalf("fixture has no live WAL: %v", err)
+	}
+	db, err := NewDBConnection(path)
+	if err == nil {
+		db.Close()
+		w.Close()
+		t.Fatal("NewDBConnection accepted a live WAL sidecar")
+	}
+	w.Close()
+}
+
+// A late HTTP request after shutdown must not reopen a pool whose cleanup
+// goroutine has stopped and whose close already checkpointed the WAL.
+func TestConnectionPoolRejectsOpenAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "SPY.db")
+	w, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`CREATE TABLE t(x)`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+
+	pool := NewConnectionPool(4, time.Minute, time.Minute)
+	if _, err := pool.GetConnection(path, true); err != nil {
+		pool.Close()
+		t.Fatalf("first checkout: %v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.GetConnection(path, true); err == nil {
+		pool.Close()
+		t.Fatal("GetConnection after Close reopened the pool")
 	}
 }
 

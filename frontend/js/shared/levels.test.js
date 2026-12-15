@@ -63,6 +63,29 @@ test('levelHistoryPoints skips null gaps and emits {time,value}', () => {
     assert.deepStrictEqual(pts.map((p) => p.value), [10, 12]);
 });
 
+test('movingAverageSeconds: a NaN time must not poison eviction', () => {
+    const times = [1000, NaN, 1100, 2000];
+    const values = [10, 9999, 20, 30];
+    const out = L.movingAverageSeconds(times, values, 300, false);
+    assert.strictEqual(out[0], 10);
+    assert.strictEqual(out[1], null, 'a sample with no time is not placed on a time axis');
+    assert.strictEqual(out[2], 15);
+    assert.strictEqual(out[3], 30, 'older samples must still be evicted after a NaN time');
+});
+
+test('movingAverageSeconds: dropWarmup restarts after a gap empties the window', () => {
+    const times = [1000, 1001, 1002, 1003, 2000, 2001, 2300];
+    const values = [10, 10, 10, 10, 50, 60, 70];
+    const out = L.movingAverageSeconds(times, values, 300, true);
+    // The original window has not warmed up yet; the 997s gap empties it, so
+    // the new window must warm up from 2000 instead of emitting 50 immediately.
+    assert.strictEqual(out[3], null);
+    assert.strictEqual(out[4], null, 'a sample after a gap starts a fresh warm-up');
+    assert.strictEqual(out[5], null);
+    // At 2300 the fresh window holds 50, 60 and 70 and is 300s old.
+    assert.strictEqual(out[6], 60);
+});
+
 test('levelHistoryPoints time window averages over seconds not samples', () => {
     // 10 samples at 1 Hz with value 10, then a single 20 well past the 300s
     // window: the last point averages only the 20, not the earlier cluster.

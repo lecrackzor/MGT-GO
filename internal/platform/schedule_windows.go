@@ -10,8 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"market-terminal/internal/utils"
+	"unicode/utf16"
 )
 
 const autoStartTaskName = "Market Terminal Gexbot"
@@ -20,24 +19,23 @@ const autoStartTaskName = "Market Terminal Gexbot"
 // before the open. It returns nil on the platforms where that task exists.
 func SyncAutoStart(enabled bool) error {
 	// This process is the running task. Replacing the task stops that run,
-	// which closes the window a moment after it appears.
-	if launchedByScheduler() {
+	// which closes the window a moment after it appears. Disabling is still
+	// allowed, so a scheduler-launched session can remove the task; only skip
+	// the rewrite when the task still exists (re-enabling in the same session
+	// must recreate it).
+	if enabled && launchedByScheduler() && scheduledTaskExists(autoStartTaskName) {
 		return nil
 	}
 	if !enabled {
-		cmd := hiddenCommand("schtasks", "/Delete", "/TN", autoStartTaskName, "/F")
-		out, err := cmd.CombinedOutput()
-		if err != nil && !containsTaskMissing(string(out)) {
-			return fmt.Errorf("remove start task: %w (%s)", err, out)
-		}
-		return nil
+		return deleteScheduledTask(autoStartTaskName, "start")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	launch := nextWeekdayLaunch(time.Now())
-	xmlPath, err := writeAutoStartTask(exe, launch)
+	now := time.Now()
+	triggers := PreOpenTriggers(now)
+	xmlPath, err := writeAutoStartTask(exe, triggers)
 	if err != nil {
 		return err
 	}
@@ -51,18 +49,37 @@ func SyncAutoStart(enabled bool) error {
 }
 
 func nextWeekdayLaunch(now time.Time) time.Time {
-	hour, minute := utils.PreOpenLaunchClock(now)
-	launch := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
-	if !now.Before(launch) {
-		launch = launch.Add(24 * time.Hour)
-	}
-	for launch.Weekday() == time.Saturday || launch.Weekday() == time.Sunday {
-		launch = launch.Add(24 * time.Hour)
-	}
-	return launch
+	hour, minute := PreOpenETClock(now)
+	return NextETWeekdayLaunch(now, hour, minute)
 }
 
-func writeAutoStartTask(exe string, launch time.Time) (string, error) {
+func weekdayXMLLines(days []time.Weekday) string {
+	var b strings.Builder
+	for _, day := range days {
+		b.WriteString("          <")
+		b.WriteString(day.String())
+		b.WriteString(" />\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func calendarTriggerXML(launch time.Time, days []time.Weekday) string {
+	return fmt.Sprintf(`    <CalendarTrigger>
+      <StartBoundary>%s</StartBoundary>
+      <ScheduleByWeek>
+        <WeeksInterval>1</WeeksInterval>
+        <DaysOfWeek>
+%s
+        </DaysOfWeek>
+      </ScheduleByWeek>
+    </CalendarTrigger>`, launch.Format("2006-01-02T15:04:05"), weekdayXMLLines(days))
+}
+
+func writeAutoStartTask(exe string, triggers []ScheduledTrigger) (string, error) {
+	blocks := make([]string, 0, len(triggers))
+	for _, trigger := range triggers {
+		blocks = append(blocks, calendarTriggerXML(trigger.Launch, trigger.Weekdays))
+	}
 	body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -80,22 +97,14 @@ func writeAutoStartTask(exe string, launch time.Time) (string, error) {
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <AllowHardTerminate>true</AllowHardTerminate>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
     <Enabled>true</Enabled>
   </Settings>
   <Triggers>
-    <CalendarTrigger>
-      <StartBoundary>%s</StartBoundary>
-      <ScheduleByWeek>
-        <WeeksInterval>1</WeeksInterval>
-        <DaysOfWeek>
-          <Monday />
-          <Tuesday />
-          <Wednesday />
-          <Thursday />
-          <Friday />
-        </DaysOfWeek>
-      </ScheduleByWeek>
-    </CalendarTrigger>
+%s
   </Triggers>
   <Actions Context="Author">
     <Exec>
@@ -105,7 +114,7 @@ func writeAutoStartTask(exe string, launch time.Time) (string, error) {
     </Exec>
   </Actions>
 </Task>
-`, launch.Format("2006-01-02T15:04:05"), xmlText(exe), xmlText(filepath.Dir(exe)))
+`, strings.Join(blocks, "\n"), xmlText(exe), xmlText(filepath.Dir(exe)))
 	path := filepath.Join(os.TempDir(), "market-terminal-autostart.xml")
 	encoded := utf16LEBOM(body)
 	if err := os.WriteFile(path, encoded, 0600); err != nil {
@@ -125,12 +134,12 @@ func xmlText(value string) string {
 }
 
 func utf16LEBOM(text string) []byte {
-	runes := []rune(text)
-	out := make([]byte, 2+len(runes)*2)
+	units := utf16.Encode([]rune(text))
+	out := make([]byte, 2+len(units)*2)
 	out[0], out[1] = 0xFF, 0xFE
-	for i, r := range runes {
-		out[2+i*2] = byte(r)
-		out[3+i*2] = byte(r >> 8)
+	for i, unit := range units {
+		out[2+i*2] = byte(unit)
+		out[3+i*2] = byte(unit >> 8)
 	}
 	return out
 }
@@ -157,9 +166,26 @@ func hasArg(arg string) bool {
 	return false
 }
 
-func containsTaskMissing(text string) bool {
-	lower := strings.ToLower(text)
-	return strings.Contains(lower, "cannot find") || strings.Contains(lower, "does not exist")
+// deleteScheduledTask removes a task without depending on localized schtasks
+// error text. It queries existence first and verifies absence after a failure.
+func deleteScheduledTask(name, label string) error {
+	if !scheduledTaskExists(name) {
+		return nil
+	}
+	cmd := hiddenCommand("schtasks", "/Delete", "/TN", name, "/F")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if !scheduledTaskExists(name) {
+		// The delete may have succeeded but returned a localized diagnostic.
+		return nil
+	}
+	return fmt.Errorf("remove %s task: %w (%s)", label, err, out)
+}
+
+func scheduledTaskExists(name string) bool {
+	return hiddenCommand("schtasks", "/Query", "/TN", name).Run() == nil
 }
 
 const archiveTaskName = "Market Terminal Gexbot Archive"
@@ -169,20 +195,16 @@ const archiveTaskName = "Market Terminal Gexbot Archive"
 // process downloads the day's archive for every enabled ticker then exits.
 func SyncArchive(enabled bool, timeStr string) error {
 	if !enabled {
-		cmd := hiddenCommand("schtasks", "/Delete", "/TN", archiveTaskName, "/F")
-		out, err := cmd.CombinedOutput()
-		if err != nil && !containsTaskMissing(string(out)) {
-			return fmt.Errorf("remove archive task: %w (%s)", err, out)
-		}
-		return nil
+		return deleteScheduledTask(archiveTaskName, "archive")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	hourET, minuteET := parseETClock(timeStr)
-	launch := nextArchiveLaunch(time.Now(), hourET, minuteET)
-	xmlPath, err := writeArchiveTask(exe, launch)
+	now := time.Now()
+	hourET, minuteET := archiveTimerClock(timeStr)
+	triggers := ETWeeklyTriggers(now, hourET, minuteET)
+	xmlPath, err := writeArchiveTask(exe, triggers)
 	if err != nil {
 		return err
 	}
@@ -195,38 +217,17 @@ func SyncArchive(enabled bool, timeStr string) error {
 	return nil
 }
 
-// nextArchiveLaunch is the next weekday occurrence of the archive clock time in
-// local time.
+// nextArchiveLaunch is the next ET-weekday occurrence of the archive clock
+// time, expressed in local time.
 func nextArchiveLaunch(now time.Time, hourET, minuteET int) time.Time {
-	hour, minute := utils.ArchiveTaskClock(now, hourET, minuteET)
-	launch := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
-	if !now.Before(launch) {
-		launch = launch.Add(24 * time.Hour)
-	}
-	for launch.Weekday() == time.Saturday || launch.Weekday() == time.Sunday {
-		launch = launch.Add(24 * time.Hour)
-	}
-	return launch
+	return NextETWeekdayLaunch(now, hourET, minuteET)
 }
 
-// parseETClock reads "HH:MM" as an Eastern Time clock, falling back to 17:15.
-func parseETClock(value string) (int, int) {
-	value = strings.TrimSpace(value)
-	parts := strings.SplitN(value, ":", 2)
-	if len(parts) != 2 {
-		return 17, 15
+func writeArchiveTask(exe string, triggers []ScheduledTrigger) (string, error) {
+	blocks := make([]string, 0, len(triggers))
+	for _, trigger := range triggers {
+		blocks = append(blocks, calendarTriggerXML(trigger.Launch, trigger.Weekdays))
 	}
-	var hour, minute int
-	if _, err := fmt.Sscanf(parts[0]+":"+parts[1], "%d:%d", &hour, &minute); err != nil {
-		return 17, 15
-	}
-	if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
-		return 17, 15
-	}
-	return hour, minute
-}
-
-func writeArchiveTask(exe string, launch time.Time) (string, error) {
 	body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -244,22 +245,14 @@ func writeArchiveTask(exe string, launch time.Time) (string, error) {
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <AllowHardTerminate>true</AllowHardTerminate>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
     <Enabled>true</Enabled>
   </Settings>
   <Triggers>
-    <CalendarTrigger>
-      <StartBoundary>%s</StartBoundary>
-      <ScheduleByWeek>
-        <WeeksInterval>1</WeeksInterval>
-        <DaysOfWeek>
-          <Monday />
-          <Tuesday />
-          <Wednesday />
-          <Thursday />
-          <Friday />
-        </DaysOfWeek>
-      </ScheduleByWeek>
-    </CalendarTrigger>
+%s
   </Triggers>
   <Actions Context="Author">
     <Exec>
@@ -269,7 +262,7 @@ func writeArchiveTask(exe string, launch time.Time) (string, error) {
     </Exec>
   </Actions>
 </Task>
-`, launch.Format("2006-01-02T15:04:05"), xmlText(exe), xmlText(filepath.Dir(exe)))
+`, strings.Join(blocks, "\n"), xmlText(exe), xmlText(filepath.Dir(exe)))
 	path := filepath.Join(os.TempDir(), "market-terminal-archive-task.xml")
 	encoded := utf16LEBOM(body)
 	if err := os.WriteFile(path, encoded, 0600); err != nil {

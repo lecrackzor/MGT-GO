@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ import (
 // The path is percent-encoded (% first, so a literal %41 in a filename is not
 // decoded into 'A') (A5). A Windows drive-letter path becomes file:///C:/... so
 // "C:" is not read as a URI authority.
-func ImmutableDSN(path string) string {
+func sqliteURIPath(path string) string {
 	p := filepath.ToSlash(path)
 	if !strings.HasPrefix(p, "/") {
 		// C:/dir/x.db -> /C:/dir/x.db so the URI authority is not "C:".
@@ -43,7 +44,44 @@ func ImmutableDSN(path string) string {
 	p = strings.ReplaceAll(p, " ", "%20")
 	p = strings.ReplaceAll(p, "?", "%3F")
 	p = strings.ReplaceAll(p, "#", "%23")
-	return "file://" + p + "?mode=ro&immutable=1"
+	return "file://" + p
+}
+
+func ImmutableDSN(path string) string {
+	return SQLiteURI(path) + "?mode=ro&immutable=1"
+}
+
+// ReadOnlyExistingDSN reads a checkpointed database without write access. A
+// WAL-mode file needs a writable -shm sidecar when opened mode=ro, so use
+// immutable only when there are no live WAL frames to read.
+func ReadOnlyExistingDSN(path string) string {
+	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
+		return ReadOnlyDSN(path)
+	}
+	return ImmutableDSN(path)
+}
+
+// SQLiteURI returns an absolute percent-encoded SQLite file URI. Every open
+// that takes a user-controlled path should use a URI helper so '#', '?' and
+// '%' in a directory name are not parsed as URI syntax.
+func SQLiteURI(path string) string {
+	if !filepath.IsAbs(path) {
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+	}
+	return sqliteURIPath(path)
+}
+
+// ReadOnlyDSN opens an existing SQLite file without creating or writing it.
+func ReadOnlyDSN(path string) string {
+	return SQLiteURI(path) + "?mode=ro"
+}
+
+// WritableDSN opens a SQLite file for the app's write path: immediate write
+// transactions and a busy handler on every pooled connection.
+func WritableDSN(path string) string {
+	return SQLiteURI(path) + "?_txlock=immediate&_pragma=busy_timeout(10000)"
 }
 
 // NewDBConnection opens path as a strictly read-only, immutable database. Any
@@ -54,6 +92,9 @@ func ImmutableDSN(path string) string {
 func NewDBConnection(path string) (*sql.DB, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("open read-only %s: %w", path, err)
+	}
+	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
+		return nil, fmt.Errorf("open read-only %s: live WAL sidecar (%d bytes); checkpoint it or audit a copy", path, info.Size())
 	}
 	db, err := sql.Open("sqlite", ImmutableDSN(path))
 	if err != nil {
@@ -72,6 +113,7 @@ type ConnectionPool struct {
 	cleanupInterval time.Duration
 	cleanupTimer    *time.Timer
 	stopCleanup     chan struct{}
+	closed          bool
 	closeOnce       sync.Once
 
 	// openGates serializes opening one file, so two callers never run
@@ -91,6 +133,7 @@ type pooledConnection struct {
 	db       *sql.DB
 	lastUsed time.Time
 	filepath string
+	readOnly bool
 	// pins is the number of live holders (a FillLadderSession) that keep the
 	// handle across an idle timeout. cleanupIdleConnections skips a pinned
 	// entry: the holder never re-enters GetConnection, so lastUsed cannot be
@@ -123,6 +166,10 @@ func NewConnectionPool(maxSize int, idleTimeout, cleanupInterval time.Duration) 
 // block every other file. The lock is taken again only to publish the handle.
 func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("database pool is closed")
+	}
 	if pc, exists := p.connections[filepath]; exists {
 		// A connection used in the last 30 seconds is reused without a ping.
 		// Discard removes it when a query fails, and the next checkout opens a new one.
@@ -185,6 +232,11 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 	}
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		db.Close()
+		return nil, fmt.Errorf("database pool is closed")
+	}
 	if cur, ok := p.connections[filepath]; ok {
 		cur.lastUsed = time.Now()
 		p.mu.Unlock()
@@ -195,6 +247,7 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 		db:       db,
 		lastUsed: time.Now(),
 		filepath: filepath,
+		readOnly: readOnly,
 	}
 	p.mu.Unlock()
 	return db, nil
@@ -232,7 +285,7 @@ func (p *ConnectionPool) openConnection(filepath string, readOnly bool) (*sql.DB
 	var err error
 
 	if readOnly {
-		db, err = sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", filepath))
+		db, err = sql.Open("sqlite", ReadOnlyDSN(filepath))
 	} else {
 		// _txlock=immediate takes the write lock at BEGIN. A deferred transaction
 		// that reads before it writes cannot use the busy handler on upgrade:
@@ -241,7 +294,7 @@ func (p *ConnectionPool) openConnection(filepath string, readOnly bool) (*sql.DB
 		// path and dropped whole samples while another handle held the lock.
 		// _pragma repeats busy_timeout on every physical connection the driver
 		// opens, not only the one the settings below happen to land on.
-		db, err = sql.Open("sqlite", filepath+"?_txlock=immediate&_pragma=busy_timeout(10000)")
+		db, err = sql.Open("sqlite", WritableDSN(filepath))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
@@ -272,10 +325,13 @@ func (p *ConnectionPool) configureConnection(db *sql.DB, readOnly bool) error {
 	}
 	defer conn.Close()
 
-	// Common settings
-	_, err = conn.ExecContext(nil, "PRAGMA journal_mode=WAL")
-	if err != nil {
-		return err
+	// A read-only handle cannot change journal mode and a DELETE-mode archive
+	// would fail with "attempt to write a readonly database". Only writers set WAL.
+	if !readOnly {
+		_, err = conn.ExecContext(nil, "PRAGMA journal_mode=WAL")
+		if err != nil {
+			return err
+		}
 	}
 
 	_, err = conn.ExecContext(nil, "PRAGMA synchronous=NORMAL")
@@ -392,22 +448,53 @@ func (p *ConnectionPool) Unpin(path string) {
 	}
 }
 
-// CheckpointAll runs a TRUNCATE WAL checkpoint on all open connections.
-// Called periodically by the writer's background flusher (and on Close)
-// to keep WAL files from growing unbounded.
+// CheckpointWAL runs a TRUNCATE checkpoint and verifies SQLite actually
+// finished it. The pragma returns (busy, log, checkpointed) and can report
+// busy=0 while a reader still blocks truncation, so an ignored error/result
+// would leave committed rows in a sidecar that immutable readers cannot see.
+func CheckpointWAL(db *sql.DB) error {
+	return CheckpointWALContext(context.Background(), db)
+}
+
+// checkpointQuerier is satisfied by both *sql.DB and *sql.Conn.
+type checkpointQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
+}
+
+func CheckpointWALContext(ctx context.Context, q checkpointQuerier) error {
+	var busy, logFrames, checkpointed int
+	if err := q.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("wal checkpoint: %w", err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("wal checkpoint busy: %d reader(s) still hold the file", busy)
+	}
+	if checkpointed != logFrames {
+		return fmt.Errorf("wal checkpoint incomplete: %d/%d frames", checkpointed, logFrames)
+	}
+	return nil
+}
+
+// CheckpointAll runs a verified TRUNCATE WAL checkpoint on all open
+// connections. Called periodically by the writer's background flusher (and on
+// Close) to keep WAL files from growing unbounded.
 func (p *ConnectionPool) CheckpointAll() {
-	// Snapshot handles under lock, checkpoint outside it
+	// Snapshot writable handles under lock, checkpoint outside it. A read-only
+	// handle cannot checkpoint; asking it to just returns a disk I/O error.
 	p.mu.RLock()
 	dbs := make([]*sql.DB, 0, len(p.connections))
 	for _, pc := range p.connections {
-		dbs = append(dbs, pc.db)
+		if !pc.readOnly {
+			dbs = append(dbs, pc.db)
+		}
 	}
 	p.mu.RUnlock()
 
 	for _, db := range dbs {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		// busy_timeout on the connection handles transient locks
-		db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+		if err := CheckpointWALContext(ctx, db); err != nil {
+			log.Printf("[database] WAL checkpoint failed: %v", err)
+		}
 		cancel()
 	}
 }
@@ -424,6 +511,7 @@ func (p *ConnectionPool) Close() error {
 func (p *ConnectionPool) closeConnections() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.closed = true
 
 	// Stop cleanup goroutine
 	close(p.stopCleanup)
@@ -434,25 +522,24 @@ func (p *ConnectionPool) closeConnections() error {
 	// Checkpoint WAL and close all connections
 	// This ensures WAL data is merged into main DB and WAL/SHM files are deleted
 	for _, pc := range p.connections {
-		// Perform WAL checkpoint before closing
-		// This merges WAL data into main DB and deletes .db-wal and .db-shm files
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, err := pc.db.Conn(ctx)
-		if err == nil {
-			// optimize refreshes the query planner's statistics before the last
-			// checkpoint, so the next session starts with a good plan.
-			_, _ = conn.ExecContext(ctx, "PRAGMA optimize")
-			// Execute WAL checkpoint (TRUNCATE mode moves WAL data to main DB and truncates WAL file)
-			_, err = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
-			if err != nil {
-				// Log but continue - checkpoint failure shouldn't prevent shutdown
-				// Note: We can't use debugPrint here as we don't have access to it
-				// The error will be visible in logs if logging is enabled at a higher level
+		if !pc.readOnly {
+			// Perform WAL checkpoint before closing. This merges WAL data into
+			// the main DB and deletes .db-wal and .db-shm files.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			conn, err := pc.db.Conn(ctx)
+			if err == nil {
+				// optimize refreshes the query planner's statistics before the
+				// last checkpoint, so the next session starts with a good plan.
+				_, _ = conn.ExecContext(ctx, "PRAGMA optimize")
+				if err := CheckpointWALContext(ctx, conn); err != nil {
+					// Shutdown continues, but the failure is visible and the WAL
+					// remains for the next process/checkpoint.
+					log.Printf("[database] shutdown WAL checkpoint failed: %v", err)
+				}
+				conn.Close()
 			}
-			conn.Close()
+			cancel()
 		}
-		cancel()
-
 		// Close the database connection
 		pc.db.Close()
 	}
@@ -471,6 +558,12 @@ func (p *ConnectionPool) Discard(filepath string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if pc, ok := p.connections[filepath]; ok {
+		if pc.pins > 0 {
+			// A live FillLadderSession still owns this handle. Closing it from
+			// an error path would make its next chunk fail through no fault of
+			// its own; Unpin/cleanup handles it after the holder is done.
+			return
+		}
 		pc.db.Close()
 		delete(p.connections, filepath)
 	}

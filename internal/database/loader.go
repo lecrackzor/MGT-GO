@@ -284,10 +284,10 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 }
 
 // sessionBounds returns the 09:30-16:00 ET window (13:00 on an early close) for
-// date as unix seconds. Rows stamped outside it belong to another session.
+// date as unix seconds, widened by the same clock-skew slack the ingest gate
+// accepts. Rows stamped outside it belong to another session.
 func sessionBounds(date time.Time) (float64, float64) {
-	openAt, closeAt := utils.MarketOpenCloseTimes(date)
-	return float64(openAt.Unix()), float64(closeAt.Unix())
+	return utils.SessionBoundsWithSkew(date)
 }
 
 // countOutOfSession counts rows whose timestamp falls before the open or after
@@ -331,17 +331,19 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 	// Absent means every row is missing a level, so the fill adds the columns
 	// and populates them.
 	clause := "1=1"
-	// Only NULL is "missing". A stored 0 is a real level, so a bar that already
-	// holds 0 is not asked for again and a day of all-zero levels can settle.
+	// Both columns are LevelFields: a stored 0 is the vendor placeholder and
+	// reads as a gap. Treat NULL or 0 as missing so a legacy fabricated zero
+	// can still be repaired from the feed (the fill only writes non-zero feed
+	// values or leaves the side NULL).
 	switch {
 	case !columns["major_call_gamma"] && !columns["major_put_gamma"]:
 		clause = "1=1"
 	case columns["major_call_gamma"] && columns["major_put_gamma"]:
-		clause = "(major_call_gamma IS NULL OR major_put_gamma IS NULL)"
+		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0 OR major_put_gamma IS NULL OR major_put_gamma = 0)"
 	case columns["major_call_gamma"]:
-		clause = "(major_call_gamma IS NULL)"
+		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0)"
 	default:
-		clause = "(major_put_gamma IS NULL)"
+		clause = "(major_put_gamma IS NULL OR major_put_gamma = 0)"
 	}
 	rows, err := db.Query("SELECT timestamp FROM ticker_data WHERE " + clause + " ORDER BY timestamp ASC")
 	if err != nil {
@@ -587,14 +589,31 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 	// stays null rather than pretending a stale number is current.
 	for _, col := range missing {
 		fieldCol := sanitizeFieldName(col)
-		q := fmt.Sprintf("SELECT %s, timestamp FROM ticker_data WHERE %s IS NOT NULL AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 1",
-			fieldCol, fieldCol)
-		var val, ts sql.NullFloat64
-		err := db.QueryRow(q, openAt, closeAt).Scan(&val, &ts)
-		if err != nil {
-			continue
+		filter := fieldCol + " IS NOT NULL"
+		if col == SpotField {
+			filter += " AND " + fieldCol + " > 0"
+		} else if IsLevelField(col) {
+			// Legacy placeholder zeros are not values; skip them in the search
+			// instead of returning a masked zero as the newest non-null row.
+			filter += " AND " + fieldCol + " <> 0"
 		}
-		if !val.Valid || !ts.Valid {
+		_, hasOwnerTS := tsColumns[col]
+		var val, rowValue, ownerValue sql.NullFloat64
+		if hasOwnerTS {
+			tsCol := sanitizeFieldName(col + "_ts")
+			q := fmt.Sprintf("SELECT %s, timestamp, %s FROM ticker_data WHERE %s AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 1",
+				fieldCol, tsCol, filter)
+			if err := db.QueryRow(q, openAt, closeAt).Scan(&val, &rowValue, &ownerValue); err != nil {
+				continue
+			}
+		} else {
+			q := fmt.Sprintf("SELECT %s, timestamp FROM ticker_data WHERE %s AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 1",
+				fieldCol, filter)
+			if err := db.QueryRow(q, openAt, closeAt).Scan(&val, &rowValue); err != nil {
+				continue
+			}
+		}
+		if !val.Valid || !rowValue.Valid {
 			continue
 		}
 		// A stored level 0 is the vendor placeholder, not a value; it cannot be
@@ -602,12 +621,18 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		if math.IsNaN(chartValue(col, val.Float64)) {
 			continue
 		}
-		if rowTS-ts.Float64 > MainWindowFallbackMaxAge {
-			dl.logf("loader", "LoadTickerData: %s %s fallback is %.0fs old, dropped", ticker, col, rowTS-ts.Float64)
+		// A fallback value's age is its own owner timestamp when present, not
+		// the newer row that happened to lack it.
+		asof := rowValue.Float64
+		if hasOwnerTS && ownerValue.Valid && ownerValue.Float64 > 0 {
+			asof = ownerValue.Float64
+		}
+		if rowTS-asof > MainWindowFallbackMaxAge {
+			dl.logf("loader", "LoadTickerData: %s %s fallback is %.0fs old, dropped", ticker, col, rowTS-asof)
 			continue
 		}
 		result[col] = []interface{}{val.Float64}
-		result[col+"_asof"] = []interface{}{ts.Float64}
+		result[col+"_asof"] = []interface{}{asof}
 	}
 
 	result["out_of_session"] = outOfSession
@@ -701,7 +726,7 @@ func (dl *DataLoader) migrateFile(path string) {
 	}
 	dl.colMu.Unlock()
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", SQLiteURI(path))
 	if err != nil {
 		return
 	}
@@ -752,11 +777,25 @@ type ProfileSnapshot struct {
 // profileKeyframeEvery rows back.
 func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, endpoints []string) (*ProfileSnapshot, error) {
 	empty := &ProfileSnapshot{Profiles: map[string]json.RawMessage{}, Missing: true}
+	filteredRequest := len(endpoints) > 0
 	endpoints = cleanEndpointNames(endpoints)
+	if filteredRequest && len(endpoints) == 0 {
+		// A request supplied only invalid endpoint names must not fall back to
+		// "no filter" and return every ladder.
+		return empty, nil
+	}
 	dbPath := dl.getDBPath(ticker, date)
+	openAt, closeAt := sessionBounds(date)
+	profileAt := at
+	if profileAt == nil {
+		profileAt = &closeAt
+	} else if *profileAt > closeAt {
+		clamped := closeAt
+		profileAt = &clamped
+	}
 	profilePath := ProfileDBPath(dbPath)
 	if info, err := os.Stat(profilePath); err == nil && info.Size() > 0 {
-		snap, err := dl.loadProfileFile(profilePath, at, endpoints)
+		snap, err := dl.loadProfileFile(profilePath, profileAt, endpoints, openAt)
 		if err != nil {
 			return nil, err
 		}
@@ -799,12 +838,16 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 		selectCols = append(selectCols, "zero_gamma")
 	}
 	query := "SELECT " + strings.Join(selectCols, ", ") +
-		" FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0"
-	args := []interface{}{}
-	if at != nil {
-		query += " AND timestamp <= ?"
-		args = append(args, *at)
+		" FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0" +
+		" AND timestamp >= ? AND timestamp <= ?"
+	upper := closeAt
+	if at != nil && *at < upper {
+		upper = *at
 	}
+	if upper < openAt {
+		return empty, nil
+	}
+	args := []interface{}{openAt, upper}
 	query += " ORDER BY timestamp DESC LIMIT 1"
 
 	row := db.QueryRow(query, args...)
@@ -868,7 +911,7 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 // An empty list reads every endpoint in the file.
 // Each endpoint keeps its own latest row, then deltas are applied back to the
 // last full ladder. A nil snapshot means the file has no rows for the request.
-func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []string) (*ProfileSnapshot, error) {
+func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []string, minTS float64) (*ProfileSnapshot, error) {
 	if err := prepareProfileStore(path); err != nil {
 		return nil, fmt.Errorf("failed to prepare profile file: %w", err)
 	}
@@ -898,7 +941,7 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 			dl.pool.Discard(path)
 			return nil, err
 		}
-		if body == nil {
+		if body == nil || rowTS < minTS {
 			continue
 		}
 		profiles[name] = json.RawMessage(dl.profileWithPriors(db, name, rowTS, body))
@@ -911,12 +954,24 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 	if len(profiles) == 0 {
 		return nil, nil
 	}
+	layerSeen := readEndpointSeen(db)
+	if len(layerSeen) > 0 {
+		// Only endpoints served for this request should drive the stale-layer
+		// note; a disabled/leftover endpoint in endpoint_seen must not flag it.
+		filtered := make(map[string]float64, len(profiles))
+		for name := range profiles {
+			if v, ok := layerSeen[name]; ok {
+				filtered[name] = v
+			}
+		}
+		layerSeen = filtered
+	}
 	return &ProfileSnapshot{
 		Timestamp: ts,
 		Profiles:  profiles,
 		Legacy:    profilesAreLegacy(profiles),
 		LayerTS:   layerTS,
-		LayerSeen: readEndpointSeen(db),
+		LayerSeen: layerSeen,
 	}, nil
 }
 
@@ -981,7 +1036,7 @@ func (dl *DataLoader) profileWithPriors(db profileQuery, endpoint string, rowTS 
 	changed := false
 	for _, shape := range profileLadderShapes {
 		rows, ok := decodeRows(obj[shape.key])
-		if !ok || ladderHasPriors(rows, shape.finalWidth) {
+		if !ok || ladderHasPriors(rows, profileLadderValues[shape.key]) {
 			continue
 		}
 		ladders := make([]map[string]float64, 0, len(shape.lookbacks))

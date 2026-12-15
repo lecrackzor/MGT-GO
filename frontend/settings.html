@@ -44,7 +44,7 @@
                     <label>Subscription Tiers</label>
                     <div class="check"><input type="checkbox" id="settings-tier-classic"><span class="txt">Classic — basic GEX data</span></div>
                     <div class="check"><input type="checkbox" id="settings-tier-state"><span class="txt">State — advanced state data</span></div>
-                    <div class="check"><input type="checkbox" id="settings-tier-orderflow"><span class="txt">Orderflow — order flow data</span></div>
+                    <div class="check"><input type="checkbox" id="settings-tier-orderflow"><span class="txt">Orderflow — orderflow feed and vanna/charm ladders</span></div>
                     <div class="help">Tier-gated layers are disabled in charts when the key can't serve them.</div>
                 </div>
                 <div class="field">
@@ -79,6 +79,14 @@
                     <label>Disk usage</label>
                     <div class="row"><span class="help" id="data-usage-total" style="margin:0">—</span></div>
                     <div class="help" id="data-usage-days">Counting day folders…</div>
+                </div>
+                <div class="field">
+                    <label>Free-space floor</label>
+                    <div class="check"><input type="checkbox" id="min-free-enabled"><span class="txt">Hold missed-data recovery when free space runs low</span></div>
+                    <div class="help">Off by default. When on, recovery pauses below the floor and resumes by itself when space returns. No data is ever deleted.</div>
+                    <div class="sub-rows">
+                        <div class="row"><label style="margin:0;width:180px">Minimum free space (GB)</label><input type="number" class="small" id="min-free-gb" min="1" value="20" style="width:80px"></div>
+                    </div>
                 </div>
                 <div class="field">
                     <label>Retention (days)</label>

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"market-terminal/internal/config"
 	"market-terminal/internal/utils"
 )
 
@@ -31,11 +30,13 @@ func FreeBytes(path string) (int64, error) {
 }
 
 // DiskWatermarkStatus reports whether the archive pass may start given the
-// configured free-space floor. It never deletes anything: a full disk is a
+// configured free-space floor. A floor of 0 or less disables the check: the
+// pass always starts, and a pause marker left by an earlier run is cleared by
+// the gate on the same check. It never deletes anything: a full disk is a
 // reason to stop writing, not to prune silently.
 func DiskWatermarkStatus(dataDir string, minFreeGB int) (ok bool, freeGB float64, minGB int, err error) {
 	if minFreeGB <= 0 {
-		minFreeGB = config.DefaultMinFreeGB
+		return true, 0, 0, nil
 	}
 	free, err := FreeBytes(DataRoot(dataDir))
 	if err != nil {

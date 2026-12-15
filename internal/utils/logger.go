@@ -24,12 +24,26 @@ type Logger struct {
 var globalLogger *Logger
 var globalLoggerOnce sync.Once
 
+// consoleLogger is the last-resort logger used when the log directory cannot
+// be created or opened. Without it, a failed InitLogger leaves a nil global
+// logger whose first Printf panics; scheduled runs can hit this when their
+// working directory is not writable.
+func consoleLogger() *Logger {
+	return &Logger{consoleLog: log.New(os.Stderr, "", log.LstdFlags)}
+}
+
 // InitLogger initializes the global logger
 func InitLogger(logDir string) error {
 	var err error
 	globalLoggerOnce.Do(func() {
 		globalLogger, err = NewLogger(logDir)
+		if err != nil {
+			globalLogger = consoleLogger()
+		}
 	})
+	if globalLogger == nil {
+		globalLogger = consoleLogger()
+	}
 	return err
 }
 
@@ -39,7 +53,13 @@ func GetLogger() *Logger {
 		// Initialize with default directory if not already initialized
 		globalLoggerOnce.Do(func() {
 			globalLogger, _ = NewLogger("./logs")
+			if globalLogger == nil {
+				globalLogger = consoleLogger()
+			}
 		})
+		if globalLogger == nil {
+			globalLogger = consoleLogger()
+		}
 	}
 	return globalLogger
 }

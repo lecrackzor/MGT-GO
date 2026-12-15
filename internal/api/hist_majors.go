@@ -56,11 +56,7 @@ func (c *Client) FetchHistoricalMajors(ctx context.Context, ninjaKey, ticker str
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		msg := string(raw)
-		if len(msg) > 200 {
-			msg = msg[:200]
-		}
-		return nil, fmt.Errorf("historical majors HTTP %d: %s", resp.StatusCode, msg)
+		return nil, historyStatusError(resp, "historical majors")
 	}
 	var rows []map[string]interface{}
 	if err := json.Unmarshal(raw, &rows); err != nil {

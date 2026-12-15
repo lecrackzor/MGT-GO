@@ -42,6 +42,20 @@ func TestDataRootRelativeStaysRelativeForTestBinary(t *testing.T) {
 	}
 }
 
+func TestDataRootForInstalledLinuxBinary(t *testing.T) {
+	got := dataRootForExecutable("Tickers", "/opt/market-terminal/market-terminal")
+	want := filepath.Join("/opt/market-terminal", "Tickers")
+	if got != want {
+		t.Fatalf("dataRootForExecutable() = %q, want %q", got, want)
+	}
+	if got := dataRootForExecutable("Tickers", "/tmp/go-build123/b001/exe/market-terminal"); got != "Tickers" {
+		t.Fatalf("go-run data root = %q, want relative Tickers", got)
+	}
+	if got := dataRootForExecutable("Tickers", "/usr/local/bin/paths.test"); got != "Tickers" {
+		t.Fatalf("test-binary data root = %q, want relative Tickers", got)
+	}
+}
+
 func TestDBPathRejectsTraversal(t *testing.T) {
 	root := t.TempDir()
 	day := time.Date(2026, 10, 16, 12, 0, 0, 0, utils.GetMarketTimezone())

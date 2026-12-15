@@ -158,7 +158,8 @@ CI runs those on Linux and builds for Windows on every push and pull request, in
 | `internal/database` | chart rows, profile ladders, retention, trimming |
 | `internal/scheduler` | per-ticker polling and rate limiting |
 | `internal/backfill` | intraday gap fill and end-of-day archive recovery |
-| `internal/platform` | console hiding and the Windows scheduled tasks |
+| `internal/majors` | shared historical major-gamma alignment and fill for GUI and headless archive passes |
+| `internal/platform` | console hiding and the pre-open / archive schedules (schtasks on Windows, systemd user timers on Linux) |
 | `frontend/` | window UI (main, chart, profile, settings) |
 | `cmd/trimprofiles` | offline compaction tool |
 

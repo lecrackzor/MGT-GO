@@ -33,7 +33,16 @@ const historyRequestTimeout = 10 * time.Minute
 // historyReadIdleTimeout aborts a body that stops producing bytes for this
 // long. A stream that sent headers and then went silent is a stalled
 // connection, not a slow download, so it must not wait out the full deadline.
-const historyReadIdleTimeout = 5 * time.Second
+// It is a variable so tests can shorten the window instead of sleeping for it.
+var historyReadIdleTimeout = 5 * time.Second
+
+// archiveReadIdleTimeout is the equivalent idle bound for the whole-session
+// EOD archive route. It is deliberately longer than the live history stream:
+// the archive endpoint can pause for several seconds while it assembles or
+// flushes a large zip, and a 5 s cutoff cancelled whole tickers with
+// "archive read failed: context canceled". The request deadline still bounds
+// a genuinely stuck download.
+const archiveReadIdleTimeout = 60 * time.Second
 
 // idleWatchdog wraps a response body and cancels the request when no bytes
 // arrive within idle. It keeps a live-but-slow stream alive because the timer
@@ -124,7 +133,9 @@ func (c *Client) FetchIntradayHistory(ctx context.Context, ticker, pkg, category
 	}
 
 	var samples []HistorySample
-	err = parseHistoryStream(ctx, newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel), func(sample HistorySample) error {
+	wd := newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel)
+	defer wd.stop()
+	err = parseHistoryStream(ctx, wd, func(sample HistorySample) error {
 		samples = append(samples, sample)
 		return nil
 	})
@@ -176,7 +187,7 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 	if err != nil {
 		return "", fmt.Errorf("archive request failed: %w", err)
 	}
-	body := newIdleWatchdog(resp.Body, historyReadIdleTimeout, cancel)
+	body := newIdleWatchdog(resp.Body, c.archiveIdle(), cancel)
 	defer body.Close()
 	if err := historyStatusError(resp, "hist/eod"); err != nil {
 		return "", err
@@ -200,7 +211,7 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 	// once; the file also lets zip.NewReader seek without a full copy. The cap
 	// still bounds it.
 	const maxArchiveBytes = 512 << 20
-	spooled, size, err := spoolToTempFile(body, maxArchiveBytes)
+	spooled, size, err := spoolToTempFile(c.archiveSpool(), body, maxArchiveBytes)
 	if err != nil {
 		return archiveDate, err
 	}
@@ -272,12 +283,19 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 	return archiveDate, nil
 }
 
-// spoolToTempFile copies body into a temp file, up to max bytes, and returns
-// the open file positioned at its start with its size. The caller owns the
-// file and must close and remove it. Reading to disk instead of RAM keeps a
-// 300 MB archive from costing 300 MB of heap per recovery worker.
-func spoolToTempFile(body io.Reader, max int64) (*os.File, int64, error) {
-	f, err := os.CreateTemp("", "eod-archive-*.zip")
+// spoolToTempFile copies body into a temp file under dir (or the system temp
+// directory when dir is empty), up to max bytes, and returns the open file
+// positioned at its start with its size. The caller owns the file and must
+// close and remove it. Reading to disk instead of RAM keeps a 300 MB archive
+// from costing 300 MB of heap per recovery worker; putting dir beside the data
+// keeps it off a RAM-backed /tmp as well.
+func spoolToTempFile(dir string, body io.Reader, max int64) (*os.File, int64, error) {
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, 0, fmt.Errorf("archive spool directory: %w", err)
+		}
+	}
+	f, err := os.CreateTemp(dir, "eod-archive-*.zip")
 	if err != nil {
 		return nil, 0, fmt.Errorf("archive temp file: %w", err)
 	}

@@ -36,6 +36,9 @@ type record struct {
 	Attempts    int        `json:"attempts,omitempty"`
 	LastError   string     `json:"last_error,omitempty"`
 	LastAttempt *time.Time `json:"last_attempt,omitempty"`
+	// Pending marks a record that holds partial progress from an interrupted
+	// pass. It keeps the day visibly unsettled until a complete pass settles it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // recordStatus is the single answer to "can this ticker-day be trusted?".
@@ -62,9 +65,9 @@ func (r record) status() recordStatus {
 	switch {
 	case r.Skipped:
 		return statusSkipped
-	case r.LastError != "":
-		// A failed attempt wins over Capped: an incomplete-and-failing day is
-		// first an unfinished one.
+	case r.Pending || r.LastError != "":
+		// A failed or partially written day wins over Capped: an
+		// incomplete-and-failing day is first an unfinished one.
 		return statusUnsettled
 	case r.Capped:
 		return statusCapped
@@ -116,11 +119,40 @@ type stateStore struct {
 	mu   sync.Mutex
 	path string
 	data stateFile
+	// dirty covers the window between an in-memory mutation and its successful
+	// save. reload must not lose a mutation that is still waiting to land.
+	dirty    bool
+	revision uint64
+	// epoch increments after every successful save so a reload that raced a
+	// save cannot replace the newer in-memory state with its stale read.
+	epoch uint64
+	// unsaved names the specific records mutated since the last successful
+	// save (including deletions). reload merges these over the disk snapshot so
+	// a transient save failure neither hides other processes' settlements nor
+	// overwrites them with a stale full in-memory copy.
+	unsaved map[dirtyEntry]bool
 	// saveMu serializes the whole marshal-write-rename so two saves cannot
 	// interleave, share a temp file, or rename out of order. It is separate
 	// from mu so a writer's disk I/O does not block readers of the in-memory
 	// ledger.
 	saveMu sync.Mutex
+}
+
+type dirtyEntry struct {
+	major  bool
+	date   string
+	ticker string
+}
+
+// markDirtyLocked records an in-memory mutation of one record (or its
+// deletion). The caller holds s.mu.
+func (s *stateStore) markDirtyLocked(entry dirtyEntry) {
+	s.revision++
+	s.dirty = true
+	if s.unsaved == nil {
+		s.unsaved = make(map[dirtyEntry]bool)
+	}
+	s.unsaved[entry] = true
 }
 
 func newStateStore(path string) *stateStore {
@@ -148,6 +180,79 @@ func newStateStore(path string) *stateStore {
 	return store
 }
 
+// reload replaces the in-memory ledger with the on-disk one. A second process
+// can settle ticker-days, and the GUI's cached store must see that before its
+// next pass; otherwise it re-downloads a day the other process already wrote.
+// A missing or malformed file leaves the current state untouched.
+func (s *stateStore) reload() {
+	s.mu.Lock()
+	if s.dirty {
+		s.mu.Unlock()
+		// save() merges the pending records over the disk snapshot and
+		// persists them; if it fails we stay visibly dirty and return.
+		s.save()
+		s.mu.Lock()
+		if s.dirty {
+			s.mu.Unlock()
+			return
+		}
+	}
+	revision := s.revision
+	epoch := s.epoch
+	s.mu.Unlock()
+
+	raw, err := os.ReadFile(s.path)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var loaded stateFile
+	if json.Unmarshal(raw, &loaded) != nil || loaded.Dates == nil {
+		return
+	}
+	if loaded.Majors == nil {
+		loaded.Majors = map[string]majorsRecord{}
+	}
+	s.mu.Lock()
+	// A local mutation or a completed save raced our read; the in-memory
+	// state is newer than this snapshot, so keep it and re-read next time.
+	if s.dirty || s.revision != revision || s.epoch != epoch {
+		s.mu.Unlock()
+		return
+	}
+	s.data = loaded
+	s.mu.Unlock()
+}
+
+// mergeUnsavedLocked overlays this store's unsaved records/deletions onto a
+// disk snapshot. The caller holds s.mu.
+func (s *stateStore) mergeUnsavedLocked(loaded *stateFile) {
+	if loaded.Dates == nil {
+		loaded.Dates = map[string]map[string]record{}
+	}
+	if loaded.Majors == nil {
+		loaded.Majors = map[string]majorsRecord{}
+	}
+	for entry := range s.unsaved {
+		if entry.major {
+			key := majorsKey(entry.date, entry.ticker)
+			if rec, ok := s.data.Majors[key]; ok {
+				loaded.Majors[key] = rec
+			} else {
+				delete(loaded.Majors, key)
+			}
+			continue
+		}
+		if rec, ok := s.data.Dates[entry.date][entry.ticker]; ok {
+			if loaded.Dates[entry.date] == nil {
+				loaded.Dates[entry.date] = map[string]record{}
+			}
+			loaded.Dates[entry.date][entry.ticker] = rec
+		} else if byTicker := loaded.Dates[entry.date]; byTicker != nil {
+			delete(byTicker, entry.ticker)
+		}
+	}
+}
+
 func (s *stateStore) record(date, ticker string) (record, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -167,6 +272,7 @@ func (s *stateStore) set(date, ticker string, rec record) {
 		s.data.Dates[date] = byTicker
 	}
 	byTicker[ticker] = rec
+	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
 	s.mu.Unlock()
 	s.save()
 }
@@ -191,12 +297,16 @@ func (s *stateStore) attempt(date, ticker, reason string) {
 	}
 	rec.Attempts++
 	rec.LastError = reason
+	// Pending stays set when this attempt follows committed partial progress;
+	// the counters still describe rows on disk. It is cleared only by a fresh
+	// settled record.
 	now := time.Now()
 	rec.LastAttempt = &now
 	if rec.Source == "" {
 		rec.Source = "eod"
 	}
 	byTicker[ticker] = rec
+	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
 	s.mu.Unlock()
 	s.save()
 }
@@ -207,6 +317,39 @@ func (s *stateStore) attempt(date, ticker, reason string) {
 func (s *stateStore) settled(date, ticker string) bool {
 	rec, ok := s.record(date, ticker)
 	return ok && rec.settled()
+}
+
+// progress records rows already committed by a pass that did not finish. The
+// next attempt adds them to its own counts, so a resumed recovery's ledger row
+// describes the whole day rather than only the last attempt. It deliberately
+// does not touch Attempts or LastError: attempt() owns those fields.
+func (s *stateStore) progress(date, ticker string, scalars, ladders int, ladderBytes int64) {
+	if scalars == 0 && ladders == 0 && ladderBytes == 0 {
+		return
+	}
+	s.mu.Lock()
+	byTicker, ok := s.data.Dates[date]
+	if !ok {
+		byTicker = make(map[string]record)
+		s.data.Dates[date] = byTicker
+	}
+	rec := byTicker[ticker]
+	if _, exists := byTicker[ticker]; exists && rec.settled() {
+		s.mu.Unlock()
+		return
+	}
+	if rec.Source == "" {
+		rec.Source = "eod"
+	}
+	rec.Scalars += scalars
+	rec.Ladders += ladders
+	rec.LadderBytes += ladderBytes
+	rec.Pending = true
+	rec.At = time.Now()
+	byTicker[ticker] = rec
+	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
+	s.mu.Unlock()
+	s.save()
 }
 
 func majorsKey(date, ticker string) string {
@@ -228,6 +371,7 @@ func (s *stateStore) setMajorsState(date, ticker string, rec majorsRecord) {
 		s.data.Majors = map[string]majorsRecord{}
 	}
 	s.data.Majors[majorsKey(date, ticker)] = rec
+	s.markDirtyLocked(dirtyEntry{major: true, date: date, ticker: ticker})
 	s.mu.Unlock()
 	s.save()
 }
@@ -237,6 +381,7 @@ func (s *stateStore) setMajorsState(date, ticker string, rec majorsRecord) {
 func (s *stateStore) forgetMajorsState(date, ticker string) {
 	s.mu.Lock()
 	delete(s.data.Majors, majorsKey(date, ticker))
+	s.markDirtyLocked(dirtyEntry{major: true, date: date, ticker: ticker})
 	s.mu.Unlock()
 	s.save()
 }
@@ -253,8 +398,13 @@ func removeOrphanTemps(path string) {
 	if err != nil {
 		return
 	}
+	// Do not remove a temp file another process is writing right now. A live
+	// save holds it for milliseconds; an orphan is hours old.
+	cutoff := time.Now().Add(-time.Hour)
 	for _, match := range matches {
-		_ = os.Remove(match)
+		if info, err := os.Stat(match); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(match)
+		}
 	}
 }
 
@@ -268,15 +418,63 @@ func (s *stateStore) save() {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 
+	// Serialize the read-merge-rename across processes. The archive pass lock
+	// covers recovery, but an intraday fill/forget can save outside it; without
+	// this lock two processes can each read the same old ledger and rename their
+	// stale snapshots over each other, losing a settlement.
+	lock, err := acquireProcessLockBlocking(s.path + ".lock")
+	if err != nil {
+		s.warn("could not lock ledger for save", err)
+		return
+	}
+	defer lock.Release()
+
+	// Start from the latest valid disk snapshot and overlay this store's unsaved
+	// records/deletions, so a save cannot discard a settlement another process
+	// wrote since this store last reloaded.
+	var disk stateFile
+	haveDisk := false
+	if rawDisk, readErr := os.ReadFile(s.path); readErr == nil && len(rawDisk) > 0 {
+		var loaded stateFile
+		if json.Unmarshal(rawDisk, &loaded) == nil && loaded.Dates != nil {
+			if loaded.Majors == nil {
+				loaded.Majors = map[string]majorsRecord{}
+			}
+			disk = loaded
+			haveDisk = true
+		}
+	}
+
 	s.mu.Lock()
+	revision := s.revision
+	snapshot := stateFile{
+		Dates:  map[string]map[string]record{},
+		Majors: map[string]majorsRecord{},
+	}
+	if haveDisk {
+		snapshot = disk
+		s.mergeUnsavedLocked(&snapshot)
+	} else {
+		// Deep-copy the maps so pruning a failed snapshot cannot mutate s.data.
+		for date, byTicker := range s.data.Dates {
+			cp := make(map[string]record, len(byTicker))
+			for ticker, rec := range byTicker {
+				cp[ticker] = rec
+			}
+			snapshot.Dates[date] = cp
+		}
+		for key, rec := range s.data.Majors {
+			snapshot.Majors[key] = rec
+		}
+	}
 	// The window is the union of both maps' dates: a majors record can exist
 	// for a session the archive ledger has no entry for, and pruning on the
 	// archive dates alone would delete it right after it was written.
-	seen := make(map[string]bool, len(s.data.Dates)+len(s.data.Majors))
-	for date := range s.data.Dates {
+	seen := make(map[string]bool, len(snapshot.Dates)+len(snapshot.Majors))
+	for date := range snapshot.Dates {
 		seen[date] = true
 	}
-	for key := range s.data.Majors {
+	for key := range snapshot.Majors {
 		if i := strings.IndexByte(key, '|'); i > 0 {
 			seen[key[:i]] = true
 		}
@@ -286,26 +484,17 @@ func (s *stateStore) save() {
 		dates = append(dates, date)
 	}
 	sort.Strings(dates)
-	kept := make(map[string]bool, len(dates))
 	for len(dates) > 45 {
-		kept[dates[0]] = false
-		delete(seen, dates[0])
+		seen[dates[0]] = false
+		delete(snapshot.Dates, dates[0])
 		dates = dates[1:]
 	}
-	for _, date := range dates {
-		kept[date] = true
-	}
-	for date := range s.data.Dates {
-		if !kept[date] {
-			delete(s.data.Dates, date)
+	for key := range snapshot.Majors {
+		if i := strings.IndexByte(key, '|'); i <= 0 || !seen[key[:i]] {
+			delete(snapshot.Majors, key)
 		}
 	}
-	for key := range s.data.Majors {
-		if i := strings.IndexByte(key, '|'); i <= 0 || !kept[key[:i]] {
-			delete(s.data.Majors, key)
-		}
-	}
-	raw, err := json.MarshalIndent(s.data, "", "  ")
+	raw, err := json.MarshalIndent(snapshot, "", "  ")
 	s.mu.Unlock()
 	if err != nil {
 		// Marshal failures are a programming error, not a transient disk fault;
@@ -331,6 +520,12 @@ func (s *stateStore) save() {
 		s.warn("could not be saved", err)
 		return
 	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		_ = os.Remove(tempName)
+		s.warn("could not be saved", err)
+		return
+	}
 	if err := temp.Close(); err != nil {
 		_ = os.Remove(tempName)
 		s.warn("could not be saved", err)
@@ -345,7 +540,17 @@ func (s *stateStore) save() {
 	if err := s.renameIntoPlace(tempName); err != nil {
 		_ = os.Remove(tempName)
 		s.warn("could not be saved", err)
+		return
 	}
+	s.mu.Lock()
+	s.epoch++
+	if s.revision == revision {
+		s.dirty = false
+		s.unsaved = nil
+		// The merged/pruned snapshot is now on disk; make memory match it.
+		s.data = snapshot
+	}
+	s.mu.Unlock()
 }
 
 // renameIntoPlace renames temp onto the ledger path, retrying a few times with

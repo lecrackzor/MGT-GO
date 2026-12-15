@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,6 +96,34 @@ func TestTrimProfileFileDownsamplesAndReencodes(t *testing.T) {
 	}
 	if !bytes.Contains(body, []byte(`"spot":20`)) {
 		t.Fatalf("last ladder lost its spot value: %s", body)
+	}
+}
+
+// Compacting in place (--out . with a relative source, or any path alias) must
+// never delete the source before it has been read.
+func TestTrimProfileFileRejectsSameSourceAndDestination(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "SPY.profiles.db")
+	db, err := sql.Open("sqlite", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE endpoint_profile (
+		timestamp REAL, endpoint TEXT, payload BLOB,
+		PRIMARY KEY(timestamp, endpoint)) WITHOUT ROWID`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	alias := filepath.Join(dir, ".", "SPY.profiles.db")
+	if _, err := TrimProfileFile(src, alias, 5.0); err == nil {
+		t.Fatal("same-path trim was not rejected")
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source was removed by same-path trim: %v", err)
+	}
+	if !SamePath(src, alias) {
+		t.Fatal("SamePath missed an equivalent path")
 	}
 }
 

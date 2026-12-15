@@ -53,6 +53,30 @@ func TestBuildValidatedQueriesChartOnlyAndHidden(t *testing.T) {
 	}
 }
 
+func TestChartOnlyHiddenPlotsCoversStateAndOrderflow(t *testing.T) {
+	stateHidden := []string{
+		"spot", "zero_gamma", "major_pos_vol", "major_neg_vol", "major_pos_oi", "major_neg_oi",
+		"major_long_gamma", "major_short_gamma", "major_positive", "major_negative",
+	}
+	state := &config.Settings{
+		APISubscriptionTiers: []string{"state"},
+		CollectAllEndpoints:  false,
+		HiddenPlots:          stateHidden,
+	}
+	if got := endpointsOf(NewQuerySystem(state, nil).BuildValidatedQueries([]string{"SPX"}, []string{"SPX"})); len(got) != 0 {
+		t.Fatalf("state chart-only all hidden still requests %v", got)
+	}
+
+	flow := &config.Settings{
+		APISubscriptionTiers: []string{"orderflow"},
+		CollectAllEndpoints:  false,
+		HiddenPlots:          []string{"spot", "major_long_gamma", "major_short_gamma", "major_positive", "major_negative"},
+	}
+	if got := endpointsOf(NewQuerySystem(flow, nil).BuildValidatedQueries([]string{"SPX"}, []string{"SPX"})); len(got) != 0 {
+		t.Fatalf("orderflow chart-only all hidden still requests %v", got)
+	}
+}
+
 func TestChartDataProfileFollowsCheckedLayers(t *testing.T) {
 	settings := &config.Settings{
 		APISubscriptionTiers: []string{"classic", "state"},

@@ -44,6 +44,23 @@ function priorityValue(raw) {
     return (v === 'high' || v === 'low') ? v : 'medium';
 }
 
+// Sort tickers by the saved order, putting unordered tickers at the end. Same
+// rule as main.js so the Settings table and the main table agree.
+function sortTickersByOrder(tickers, savedOrder) {
+    if (!savedOrder || savedOrder.length === 0) {
+        return tickers;
+    }
+    const orderMap = new Map();
+    savedOrder.forEach((ticker, index) => {
+        orderMap.set(ticker, index);
+    });
+    return [...tickers].sort((a, b) => {
+        const orderA = orderMap.has(a) ? orderMap.get(a) : savedOrder.length + tickers.indexOf(a);
+        const orderB = orderMap.has(b) ? orderMap.get(b) : savedOrder.length + tickers.indexOf(b);
+        return orderA - orderB;
+    });
+}
+
 // Rows currently shown (search filtering sets display:none). Bulk actions and
 // the header checkboxes only touch these, so a search narrows the change.
 function visibleTickerRows() {
@@ -124,7 +141,7 @@ function renderTickers(settings) {
         return;
     }
     const configs = settings.TickerConfigs || {};
-    ALL_TICKERS.forEach((ticker) => {
+    sortTickersByOrder(ALL_TICKERS, settings.TickerOrder).forEach((ticker) => {
         const cfg = configs[ticker] || {};
         const enabled = cfg.CollectionEnabled === true;
         const archiveOnly = cfg.ArchiveOnly === true;
@@ -189,14 +206,29 @@ function renderTickers(settings) {
 
     // drag reorder
     let dragRow = null;
+    let dragMoved = false;
     tbody.querySelectorAll('tr').forEach((row) => {
-        row.addEventListener('dragstart', () => { dragRow = row; row.classList.add('dragging'); });
-        row.addEventListener('dragend', () => { row.classList.remove('dragging'); dragRow = null; });
+        if (!row.dataset.ticker) return; // the "ticker list failed to load" placeholder row
+        row.addEventListener('dragstart', () => { dragRow = row; dragMoved = false; row.classList.add('dragging'); });
+        row.addEventListener('dragend', () => {
+            row.classList.remove('dragging');
+            if (dragMoved) markDirty();
+            dragRow = null;
+            dragMoved = false;
+        });
         row.addEventListener('dragover', (e) => {
             e.preventDefault();
+            if (!dragRow || dragRow === row) return;
             const after = getDragAfterElement(tbody, e.clientY);
-            if (after == null) tbody.appendChild(dragRow);
-            else tbody.insertBefore(dragRow, after);
+            if (after == null) {
+                if (tbody.lastElementChild !== dragRow) {
+                    tbody.appendChild(dragRow);
+                    dragMoved = true;
+                }
+            } else if (dragRow.nextElementSibling !== after) {
+                tbody.insertBefore(dragRow, after);
+                dragMoved = true;
+            }
         });
     });
 }
@@ -274,9 +306,39 @@ function renderGeneral(settings) {
     $('price-axis-location').value = (settings.PriceAxisLocation || 'left').toLowerCase() === 'right' ? 'right' : 'left';
 }
 
+// The free-space floor is off when its checkbox is clear; grey the number so
+// the off state reads as "disabled", not as a threshold of 0 GB.
+function syncMinFreeEnabled() {
+    const enabled = $('min-free-enabled').checked;
+    const input = $('min-free-gb');
+    if (!input) return;
+    input.disabled = !enabled;
+    input.style.opacity = enabled ? '1' : '0.45';
+}
+
+// The recovery parser silently falls back on 25:99-style values. Keep the
+// persisted value valid so the UI and the effective schedule cannot disagree.
+function clockOrDefault(value, fallback) {
+    const text = String(value || '').trim();
+    return /^([01]?\d|2[0-3]):[0-5]\d$/.test(text) ? text : fallback;
+}
+
+// Both nightly recovery and the headless archive cannot target today's export
+// before 17:00 ET; keep the persisted value canonical with the backend clamp.
+function archiveClockOrDefault(value, fallback) {
+    const text = clockOrDefault(value, fallback);
+    const [hour, minute] = text.split(':').map(Number);
+    if (!Number.isFinite(hour) || hour < 17) return '17:00';
+    return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
 function renderStorage(settings) {
     $('data-dir').value = settings.DataDirectory || 'Tickers';
     $('data-retention-days').value = settings.DataRetentionDays || 0;
+    const floorGB = Number(settings.MinFreeGB) || 0;
+    $('min-free-enabled').checked = floorGB > 0;
+    $('min-free-gb').value = floorGB > 0 ? floorGB : 20;
+    syncMinFreeEnabled();
     $('eod-backfill-enabled').checked = settings.EODBackfillEnabled === true;
     $('eod-backfill-time').value = settings.EODBackfillTime || '17:15';
     $('eod-max-ladder-mb').value = settings.EODMaxLadderMB || 0;
@@ -302,9 +364,22 @@ async function renderDataUsage() {
     }
     try {
         const usage = await App.GetDataUsage();
+        if (usage && usage.error) {
+            totalEl.textContent = '—';
+            daysEl.textContent = `Could not read disk usage: ${usage.error}`;
+            return;
+        }
         const totalGB = (Number(usage.total_bytes) || 0) / (1024 * 1024 * 1024);
         totalEl.textContent = `${totalGB.toFixed(2)} GB across ${usage.folder_count || 0} day folder(s)`;
-        const names = Object.keys(usage.folders || {}).sort().reverse().slice(0, 3);
+        const names = Object.keys(usage.folders || {}).sort((a, b) => {
+            // Folder names end in MM.DD.YYYY; lexicographic sorting puts
+            // 12.31.2026 ahead of 01.02.2027. Sort by the parsed date suffix.
+            const stamp = (name) => {
+                const m = String(name).match(/(\d{2})\.(\d{2})\.(\d{4})$/);
+                return m ? Number(m[3] + m[1] + m[2]) : 0;
+            };
+            return stamp(a) - stamp(b);
+        }).reverse().slice(0, 3);
         if (names.length === 0) {
             daysEl.textContent = 'No day folders yet';
             return;
@@ -360,10 +435,18 @@ function collect(settings) {
     settings.DataDirectory = $('data-dir').value || 'Tickers';
     const retention = parseInt($('data-retention-days').value, 10);
     settings.DataRetentionDays = (!isNaN(retention) && retention >= 0) ? retention : 0;
+    // Free-space floor: the checkbox is the disable switch. Off stores 0, the
+    // value that means "no floor"; on requires a positive number of GB.
+    if ($('min-free-enabled').checked) {
+        const floor = parseInt($('min-free-gb').value, 10);
+        settings.MinFreeGB = (!isNaN(floor) && floor > 0) ? floor : 20;
+    } else {
+        settings.MinFreeGB = 0;
+    }
 
     // backfill / recovery
     settings.EODBackfillEnabled = $('eod-backfill-enabled').checked;
-    settings.EODBackfillTime = ($('eod-backfill-time').value || '').trim() || '17:15';
+    settings.EODBackfillTime = archiveClockOrDefault($('eod-backfill-time').value, '17:15');
     const ladderMB = parseInt($('eod-max-ladder-mb').value, 10);
     settings.EODMaxLadderMB = (!isNaN(ladderMB) && ladderMB >= 0) ? ladderMB : 0;
     settings.IntradayBackfillEnabled = $('intraday-backfill-enabled').checked;
@@ -372,13 +455,16 @@ function collect(settings) {
     const minGap = parseInt($('intraday-fill-min-gap').value, 10);
     settings.IntradayFillMinGapSeconds = (!isNaN(minGap) && minGap >= 1) ? minGap : 45;
     settings.ArchiveTaskEnabled = $('archive-task-enabled').checked;
-    settings.ArchiveTaskTime = ($('archive-task-time').value || '').trim() || '17:15';
+    settings.ArchiveTaskTime = archiveClockOrDefault($('archive-task-time').value, '17:15');
 
     // tickers
     if (!settings.TickerConfigs) settings.TickerConfigs = {};
+    let tickerRowCount = 0;
     const order = [];
     $('ticker-selection').querySelectorAll('tr').forEach((tr) => {
         const ticker = tr.dataset.ticker;
+        if (!ticker) return; // the "ticker list failed to load" placeholder row
+        tickerRowCount++;
         order.push(ticker);
         const enabled = tr.querySelector('input.enabled-check').checked;
         const archiveOnly = tr.querySelector('input.archive-check').checked;
@@ -392,7 +478,9 @@ function collect(settings) {
         cfg.RefreshRateMs = refresh;
         settings.TickerConfigs[ticker] = cfg;
     });
-    settings.TickerOrder = order;
+    // With no ticker rows rendered the list failed to load: keep the saved
+    // order cloned from currentSettings instead of overwriting it with [].
+    if (tickerRowCount > 0) settings.TickerOrder = order;
 
     // colors & plots (merged): one Hide toggle drives both the default-visibility
     // list and the color "off" list so they stay in sync.
@@ -452,27 +540,38 @@ function settingsWithoutKey(s) {
 
 async function save() {
     if (!App) return;
-    let settings = currentSettings ? { ...currentSettings } : {};
-    // deep-copy maps so the "clean" snapshot is not mutated
-    settings = JSON.parse(JSON.stringify(settings));
-    collect(settings);
+    const saveButton = $('save');
+    try {
+        let settings = currentSettings ? { ...currentSettings } : {};
+        // deep-copy maps so the "clean" snapshot is not mutated
+        settings = JSON.parse(JSON.stringify(settings));
+        collect(settings);
 
-    // Save through the backend, then re-read the canonical (redacted) settings.
-    await App.SaveSettings(settings);
-    const fresh = await App.GetSettings();
-    if (fresh) {
-        currentSettings = fresh;
-        renderAll(fresh);
-    }
-    clearDirty();
-    broadcast(settings);
-    // Save is the window's commit action; close it so the next open shows the
-    // saved state instead of a stale form.
-    if (typeof App.CloseSettingsWindow === 'function') {
-        try {
-            await App.CloseSettingsWindow();
-        } catch (e) {
-            console.error('[Settings] CloseSettingsWindow failed:', e);
+        // Save through the backend, then re-read the canonical (redacted) settings.
+        await App.SaveSettings(settings);
+        const fresh = await App.GetSettings();
+        if (fresh) {
+            currentSettings = fresh;
+            renderAll(fresh);
+        }
+        clearDirty();
+        broadcast(settings);
+        // Save is the window's commit action; close it so the next open shows the
+        // saved state instead of a stale form.
+        if (typeof App.CloseSettingsWindow === 'function') {
+            try {
+                await App.CloseSettingsWindow();
+            } catch (e) {
+                console.error('[Settings] CloseSettingsWindow failed:', e);
+            }
+        }
+    } catch (e) {
+        // Keep the window open and the form dirty when the backend rejects the
+        // save, instead of an unhandled rejection that looks like a silent no-op.
+        console.error('[Settings] Save failed:', e);
+        if (saveButton) {
+            saveButton.textContent = 'Save failed';
+            setTimeout(() => { saveButton.textContent = 'Save'; }, 2000);
         }
     }
 }
@@ -487,6 +586,36 @@ function broadcast(settings) {
         const ch = new BroadcastChannel('market-terminal-settings');
         ch.postMessage({ type: 'settings-updated', settings: settingsWithoutKey(settings) });
         ch.close();
+    } catch (e) {}
+}
+
+// Keep the ticker order in step with a save made in another window (the main
+// window persists a drag reorder and broadcasts it). Only the order is applied:
+// the rest of this form may hold unsaved edits.
+function applyBroadcastSettings(settings) {
+    if (!settings || !Array.isArray(settings.TickerOrder)) return;
+    const order = settings.TickerOrder.slice();
+    if (currentSettings) currentSettings.TickerOrder = order;
+    const tbody = $('ticker-selection');
+    if (!tbody) return;
+    const rows = new Map();
+    tbody.querySelectorAll('tr').forEach((tr) => {
+        if (tr.dataset.ticker) rows.set(tr.dataset.ticker, tr);
+    });
+    if (rows.size === 0) return;
+    sortTickersByOrder(Array.from(rows.keys()), order).forEach((ticker) => {
+        const row = rows.get(ticker);
+        if (row) tbody.appendChild(row);
+    });
+}
+
+function wireSettingsChannel() {
+    try {
+        const channel = new BroadcastChannel('market-terminal-settings');
+        channel.onmessage = (event) => {
+            if (!event.data || event.data.type !== 'settings-updated') return;
+            applyBroadcastSettings(event.data.settings);
+        };
     } catch (e) {}
 }
 
@@ -513,6 +642,7 @@ const PANE_KEY = 'market-terminal-settings-pane';
 async function init() {
     wireSidebar();
     wireFooter();
+    wireSettingsChannel();
     restorePane();
     try {
         // Tickers and bindings are independent; load them together.
@@ -571,8 +701,26 @@ function wireFooter() {
         settings.IntradayBackfillIntervalMinutes = 30;
         settings.IntradayFillMinGapSeconds = 45;
         settings.EODMaxLadderMB = 200;
+        settings.ArchiveTaskEnabled = false;
+        settings.ArchiveTaskTime = '17:15';
+        settings.DataRetentionDays = 0;
+        settings.CollectAllEndpoints = true;
+        settings.EnableLogging = true;
+        settings.HideConsole = true;
+        settings.MinFreeGB = 0;
         settings.PriceAxisLocation = 'left';
-        settings.ProfileSettings = { ...(settings.ProfileSettings || {}), profile_side: 'right', side_width_percent: 28, show_priors: true, enabled: false };
+        settings.ProfileSettings = {
+            center_x: 0.5,
+            bar_width_percent: 22.0,
+            profile_x_percent: 62.0,
+            bar_direction: 'both',
+            show_priors: true,
+            show_reference_lines: true,
+            enabled: false,
+            profile_side: 'right',
+            side_width_percent: 28,
+            layers: { classic: true, state: false, gamma: false, delta: false, vanna: false, charm: false },
+        };
         // reset polling
         Object.keys(settings.TickerConfigs || {}).forEach((t) => {
             const c = settings.TickerConfigs[t];
@@ -604,13 +752,21 @@ function wireFooter() {
     $('ticker-search').addEventListener('input', (e) => {
         const term = e.target.value.toLowerCase();
         $('ticker-selection').querySelectorAll('tr').forEach((tr) => {
+            if (!tr.dataset.ticker) return; // the "ticker list failed to load" placeholder row
             tr.style.display = tr.dataset.ticker.toLowerCase().includes(term) ? '' : 'none';
         });
         syncBulkControls();
     });
 
+    // Off by default; ticking the box enables the number below it.
+    $('min-free-enabled').addEventListener('change', () => {
+        syncMinFreeEnabled();
+        markDirty();
+    });
+
     $('reset-polling-defaults').addEventListener('click', () => {
         $('ticker-selection').querySelectorAll('tr').forEach((tr) => {
+            if (!tr.dataset.ticker) return; // error/placeholder row has no controls
             tr.querySelector('input[type=number]').value = 0;
             tr.querySelector('select').value = 'medium';
         });

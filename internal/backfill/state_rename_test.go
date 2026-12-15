@@ -23,8 +23,12 @@ func TestStateStoreCleansOrphanTempsOnLoad(t *testing.T) {
 		path + ".456.tmp",
 		path + ".789.tmp",
 	}
+	old := time.Now().Add(-2 * time.Hour)
 	for _, orphan := range orphans {
 		if err := os.WriteFile(orphan, []byte(`{"dates":`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(orphan, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}

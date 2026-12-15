@@ -7,6 +7,7 @@ import {
 import { describeHealth } from './js/shared/health.js';
 import { updateIncompleteBadge } from './js/shared/incomplete_badge.js';
 import { cellView } from './js/shared/table_cell.js';
+import { settingsWithoutKey, redactCachedSettings } from './js/shared/settings_cache.js';
 
 // Import App bindings and Events - the import map will route @wailsio/runtime to our shim
 // We'll use dynamic import to handle any timing issues
@@ -115,23 +116,6 @@ let tickerData = {};
 // Settings cache in localStorage
 const SETTINGS_CACHE_KEY = 'market-terminal-settings-cache';
 
-// Drop the API key before anything is written to localStorage or another window.
-function settingsWithoutKey(settings) {
-    if (!settings || typeof settings !== 'object') {
-        return settings;
-    }
-    const copy = { ...settings };
-    if (typeof copy.APITKey === 'string' && copy.APITKey.length > 0) {
-        copy.HasAPIKey = true;
-    }
-    if (typeof copy.NinjaAPIKey === 'string' && copy.NinjaAPIKey.length > 0) {
-        copy.HasNinjaAPIKey = true;
-    }
-    delete copy.APITKey;
-    delete copy.NinjaAPIKey;
-    return copy;
-}
-
 function setAppStatus(message, isError) {
     const status = document.getElementById('status');
     if (!status) return;
@@ -145,13 +129,11 @@ function loadSettingsFromCache() {
         const cached = localStorage.getItem(SETTINGS_CACHE_KEY);
         if (cached) {
             const parsed = JSON.parse(cached);
-            if (parsed && parsed.settings && typeof parsed.settings.APITKey === 'string' && parsed.settings.APITKey.length > 0) {
-                parsed.settings = settingsWithoutKey(parsed.settings);
-                localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(parsed));
-            } else if (parsed && parsed.settings) {
-                parsed.settings = settingsWithoutKey(parsed.settings);
+            const redacted = redactCachedSettings(parsed);
+            if (redacted.changed) {
+                localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(redacted.entry));
             }
-            return parsed;
+            return redacted.entry;
         }
     } catch (error) {
         console.warn('[Settings Cache] Failed to load from cache:', error);
@@ -603,6 +585,7 @@ window.addEventListener('DOMContentLoaded', async () => {
         const settingsChannel = new BroadcastChannel('market-terminal-settings');
         settingsChannel.onmessage = (event) => {
             if (!event.data || event.data.type !== 'settings-updated') return;
+            if (event.data.settings) saveSettingsToCache(event.data.settings);
             // Settings changed in another window (the settings window). Refresh
             // the ticker table so enablement/order changes show up right away.
             refreshTickersFromSettings().catch((e) => console.warn('[Main] ticker refresh failed:', e));
@@ -773,19 +756,29 @@ async function initializeUI() {
         let tickers = await App.GetEnabledTickers();
         cachedEnabledTickers = tickers; // seed the 1s-loop cache
         
-        // Sort tickers by saved order if available
-        if (tickers && tickers.length > 0) {
-            try {
-                const settings = await App.GetSettings();
-                if (settings && settings.TickerOrder && settings.TickerOrder.length > 0) {
-                    const tickerOrder = settings.TickerOrder;
-                    tickers = sortTickersByOrder(tickers, tickerOrder);
+        // Fetch settings even when the ticker list is empty: the time display
+        // and market countdown read the local cache, and a fresh install has no
+        // cache until something writes it.
+        try {
+            const settings = await App.GetSettings();
+            if (settings) {
+                saveSettingsToCache(settings);
+                if (tickers && tickers.length > 0 && settings.TickerOrder && settings.TickerOrder.length > 0) {
+                    tickers = sortTickersByOrder(tickers, settings.TickerOrder);
                 }
-            } catch (e) {
-                console.warn('[InitializeUI] Could not load ticker order, using default:', e);
             }
+        } catch (e) {
+            console.warn('[InitializeUI] Could not load settings, using cache/defaults:', e);
         }
         
+        // The date selector and header/live loops do not depend on a non-empty
+        // ticker list. Start them before the empty-tickers return; otherwise an
+        // install with every ticker disabled keeps "Loading dates..." forever
+        // and never polls the health, backfill or incomplete badges.
+        await initializeDateSelector();
+        await logToBackend('INFO', '[InitializeUI] Date selector initialized');
+        startPeriodicUpdates();
+
         if (!tickers || tickers.length === 0) {
             console.warn('[InitializeUI] WARNING: No enabled tickers found');
             console.warn('[InitializeUI] This is why the table is empty!');
@@ -802,15 +795,6 @@ async function initializeUI() {
         // Initialize ticker table
         initializeTickerTable(tickers);
         await logToBackend('INFO', '[InitializeUI] Ticker table initialized');
-        
-        // Initialize date selector
-        await initializeDateSelector();
-        await logToBackend('INFO', '[InitializeUI] Date selector initialized');
-        
-        // Settings already initialized in initializeSettingsImmediate()
-        
-        // Start periodic updates
-        startPeriodicUpdates();
         
     } catch (error) {
         console.error('========================================');
@@ -939,10 +923,21 @@ async function saveTickerOrder() {
         // Save settings
         await App.SaveSettings(settings);
         saveSettingsToCache(settings);
+        broadcastSettings(settings);
     } catch (error) {
         console.error('[Ticker Order] Error saving order:', error);
         setAppStatus('Ticker order was not saved', true);
     }
+}
+
+// Let other windows (the open Settings window) pick up the saved ticker order
+// without leaking the API keys through the cache/broadcast payload.
+function broadcastSettings(settings) {
+    try {
+        const channel = new BroadcastChannel('market-terminal-settings');
+        channel.postMessage({ type: 'settings-updated', settings: settingsWithoutKey(settings) });
+        channel.close();
+    } catch (e) {}
 }
 
 // Sort tickers by saved order, putting unordered tickers at the end
@@ -1053,14 +1048,31 @@ async function updateHeaderStatus() {
                 chip.className = 'header-chip pending';
                 chip.textContent = `Backfill: ${d.phase || 'running'}…`;
                 chip.title = `${progress} — running (click to open the log)`;
+            } else if (d.busy) {
+                chip.className = 'header-chip pending';
+                chip.textContent = 'Backfill: busy';
+                chip.title = `Another recovery process owns the archive pass. ${d.last_error || ''} (click to open the log)`;
             } else if (d.last_error) {
                 chip.className = 'header-chip err';
                 chip.textContent = 'Backfill: error';
                 chip.title = `${d.last_error} (click to open the log)`;
+            } else if ((d.deferred ?? 0) > 0) {
+                chip.className = 'header-chip pending';
+                chip.textContent = 'Backfill: waiting';
+                chip.title = `${d.deferred} ticker-day(s) in retry backoff — ${progress} (click to open the log)`;
             } else if (d.phase && d.phase !== 'idle') {
-                chip.className = 'header-chip ok';
-                chip.textContent = `Backfill: ${d.date || d.phase} recovered`;
-                chip.title = `${progress} (click to open the log)`;
+                if ((d.recovered ?? 0) === 0) {
+                    // A pass can complete without writing rows (already settled,
+                    // or an intraday route the account cannot use). Do not paint
+                    // that as a green "recovered" result.
+                    chip.className = 'header-chip';
+                    chip.textContent = `Backfill: ${d.phase} checked`;
+                    chip.title = `${progress} — no rows added (click to open the log)`;
+                } else {
+                    chip.className = 'header-chip ok';
+                    chip.textContent = `Backfill: ${d.date || d.phase} recovered`;
+                    chip.title = `${progress} (click to open the log)`;
+                }
             } else {
                 chip.className = 'header-chip';
                 chip.textContent = 'Backfill: idle';
@@ -1181,7 +1193,7 @@ async function updateTickerData() {
         results.forEach(({ ticker, data, error }) => {
             if (error) {
                 console.error(`Error loading data for ${ticker}:`, error);
-                // Show error in table
+                clearTickerRow(ticker);
                 const row = document.getElementById(`${ticker}-spot`);
                 if (row) {
                     row.textContent = 'Error';
@@ -1194,14 +1206,31 @@ async function updateTickerData() {
                 if (!loggedNoData.has(noDataKey)) {
                     loggedNoData.add(noDataKey);
                 }
+                clearTickerRow(ticker);
                 const row = document.getElementById(`${ticker}-spot`);
                 if (row) {
                     row.textContent = 'No data';
+                    row.title = '';
                 }
             }
         });
     } catch (error) {
         console.error('Error updating ticker data:', error);
+    }
+}
+
+// Clear every value cell for a ticker when a fetch fails or the selected day
+// has no rows. Leaving yesterday's numbers under an error/No-data spot cell
+// makes the row look like mixed-date data.
+function clearTickerRow(ticker) {
+    for (const id of ['zero-gamma', 'pos-gamma', 'neg-gamma', 'net']) {
+        setCell(`${ticker}-${id}`, null, null);
+    }
+    setCell(`${ticker}-spot`, null, null);
+    const lastUpdate = document.getElementById(`${ticker}-last-update`);
+    if (lastUpdate) {
+        lastUpdate.textContent = '-';
+        lastUpdate.title = '';
     }
 }
 
@@ -1232,16 +1261,21 @@ function updateTickerRow(ticker, data) {
     const netAge = staleAge([spotAge, posAge, negAge]);
     setCell(`${ticker}-net`, netGamma, netAge);
     
-    // Get API timestamp from data (when the data was actually collected)
-    const timestamps = data.timestamp;
-    if (timestamps && Array.isArray(timestamps) && timestamps.length > 0) {
-        const latestTimestamp = timestamps[timestamps.length - 1];
-        // Convert Unix timestamp (seconds) to readable time
-        const date = new Date(latestTimestamp * 1000);
-        document.getElementById(`${ticker}-last-update`).textContent = formatTimeForDisplay(date);
-    } else {
-        // Fallback to current time if no timestamp available
-        document.getElementById(`${ticker}-last-update`).textContent = formatTimeForDisplay(new Date());
+    // Get API timestamp from data (when the data was actually collected).
+    // The table can be rebuilt by a settings broadcast while this update is
+    // in flight, so the row (and its cells) may already be gone.
+    const lastUpdate = document.getElementById(`${ticker}-last-update`);
+    if (lastUpdate) {
+        const timestamps = data.timestamp;
+        if (timestamps && Array.isArray(timestamps) && timestamps.length > 0) {
+            const latestTimestamp = timestamps[timestamps.length - 1];
+            // Convert Unix timestamp (seconds) to readable time
+            const date = new Date(latestTimestamp * 1000);
+            lastUpdate.textContent = formatTimeForDisplay(date);
+        } else {
+            // Fallback to current time if no timestamp available
+            lastUpdate.textContent = formatTimeForDisplay(new Date());
+        }
     }
 }
 

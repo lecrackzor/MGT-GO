@@ -101,6 +101,19 @@ func IsMarketOpenAt(now time.Time) bool {
 }
 
 // IsAfterHours checks if current time is after hours.
+// SessionSlackSeconds is how far outside [open, close] a vendor timestamp may
+// be stamped and still count as that session's bar. The first poll after the
+// open lands a second or two before 09:30 by clock skew; the ingest gate, the
+// loader and the audit tools must agree on the same window.
+const SessionSlackSeconds = 60
+
+// SessionBoundsWithSkew returns the session window in unix seconds widened by
+// SessionSlackSeconds on both ends.
+func SessionBoundsWithSkew(date time.Time) (float64, float64) {
+	openAt, closeAt := MarketOpenCloseTimes(date)
+	return float64(openAt.Unix()) - SessionSlackSeconds, float64(closeAt.Unix()) + SessionSlackSeconds
+}
+
 // After hours includes pre-market (before 9:25 AM), post-market (after 5 minutes past the close), weekends, and full closures.
 func IsAfterHours() bool {
 	now := NowMarketTime()
