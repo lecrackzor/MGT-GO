@@ -839,6 +839,22 @@ func (a *App) GetSettings() *config.Settings {
 	return config.RedactedSettings(a.settingsManager.GetSettings())
 }
 
+// SaveTickerOrder updates only the ticker display order. The main window used
+// to send a full settings snapshot read before the Settings window saved; that
+// stale copy overwrote the other window's fields. This touches one field from
+// the current settings under the manager's save path.
+func (a *App) SaveTickerOrder(order []string) error {
+	if a.settingsManager == nil {
+		return fmt.Errorf("settings are not ready")
+	}
+	next, err := config.CloneSettings(a.settingsManager.GetSettings())
+	if err != nil {
+		return err
+	}
+	next.TickerOrder = append([]string(nil), order...)
+	return a.SaveSettings(next)
+}
+
 // SaveSettings saves settings
 // Note: API key is preserved from existing settings (not overwritten by frontend)
 func (a *App) SaveSettings(settings *config.Settings) error {

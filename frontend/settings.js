@@ -347,7 +347,19 @@ function renderStorage(settings) {
     $('intraday-fill-min-gap').value = settings.IntradayFillMinGapSeconds || 45;
     $('archive-task-enabled').checked = settings.ArchiveTaskEnabled === true;
     $('archive-task-time').value = settings.ArchiveTaskTime || '17:15';
+    syncArchiveTaskAvailability();
     renderDataUsage();
+}
+
+// The headless archive task only exists while EOD recovery is on. Keep the
+// checkbox disabled and clear it when the dependency is off, so the window
+// cannot show an enabled task that was never installed.
+function syncArchiveTaskAvailability() {
+    const eod = $('eod-backfill-enabled');
+    const box = $('archive-task-enabled');
+    if (!eod || !box) return;
+    box.disabled = !eod.checked;
+    if (!eod.checked) box.checked = false;
 }
 
 // Show the on-disk size of the day folders, matching a directory listing.
@@ -454,7 +466,7 @@ function collect(settings) {
     settings.IntradayBackfillIntervalMinutes = (!isNaN(intervalMin) && intervalMin >= 1) ? intervalMin : 30;
     const minGap = parseInt($('intraday-fill-min-gap').value, 10);
     settings.IntradayFillMinGapSeconds = (!isNaN(minGap) && minGap >= 1) ? minGap : 45;
-    settings.ArchiveTaskEnabled = $('archive-task-enabled').checked;
+    settings.ArchiveTaskEnabled = $('eod-backfill-enabled').checked && $('archive-task-enabled').checked;
     settings.ArchiveTaskTime = archiveClockOrDefault($('archive-task-time').value, '17:15');
 
     // tickers
@@ -539,7 +551,7 @@ function settingsWithoutKey(s) {
 }
 
 async function save() {
-    if (!App) return;
+    if (!App || !currentSettings) return;
     const saveButton = $('save');
     try {
         let settings = currentSettings ? { ...currentSettings } : {};
@@ -667,25 +679,44 @@ function restorePane() {
 
 function wireSidebar() {
     const items = document.querySelectorAll('#sidebar .item');
-    items.forEach((it) => it.addEventListener('click', () => {
-        items.forEach((x) => x.classList.remove('active'));
+    function activate(it) {
+        items.forEach((x) => {
+            x.classList.remove('active');
+            x.setAttribute('aria-selected', 'false');
+        });
         it.classList.add('active');
+        it.setAttribute('aria-selected', 'true');
         document.querySelectorAll('.pane').forEach((p) => p.hidden = true);
         $('pane-' + it.dataset.pane).hidden = false;
         try { localStorage.setItem(PANE_KEY, it.dataset.pane); } catch (e) {}
-    }));
+    }
+    items.forEach((it) => {
+        // Keyboard users need real tab stops and Enter/Space activation.
+        it.tabIndex = 0;
+        it.setAttribute('role', 'tab');
+        it.setAttribute('aria-selected', it.classList.contains('active') ? 'true' : 'false');
+        it.addEventListener('click', () => activate(it));
+        it.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') {
+                ev.preventDefault();
+                activate(it);
+            }
+        });
+    });
 }
 
 function wireFooter() {
     $('save').addEventListener('click', save);
     $('cancel').addEventListener('click', cancel);
     $('reset-defaults').addEventListener('click', resetToDefaults);
+    $('eod-backfill-enabled').addEventListener('change', syncArchiveTaskAvailability);
     $('dialog-cancel').addEventListener('click', () => { $('dialog').style.display = 'none'; });
     $('dialog-confirm').addEventListener('click', async () => {
         $('dialog').style.display = 'none';
         // Reset non-secret fields to defaults, keep keys/tiers/tickers/data dir.
-        if (!App) return;
-        const settings = { ...currentSettings };
+        if (!App || !currentSettings) return;
+        try {
+        const settings = JSON.parse(JSON.stringify(currentSettings));
         settings.HiddenPlots = [];
         settings.ChartColors = getDefaultChartColors();
         settings.ChartColorsOff = [];
@@ -734,6 +765,12 @@ function wireFooter() {
         clearDirty();
         broadcast(settings);
         setSavedFlash();
+        } catch (err) {
+            // The shallow copy used to mutate the clean snapshot before the
+            // save could fail; report the failure and keep the form dirty.
+            console.error('[Settings] Reset failed:', err);
+            alert('Reset failed: ' + (err && err.message ? err.message : err));
+        }
     });
 
     // dirty tracking on any input change (excluding the search box and the bulk

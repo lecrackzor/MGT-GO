@@ -4276,7 +4276,13 @@ export function installStandaloneProfile() {
     }
 
     let clockGeneration = 0;
+    let clockBusy = false;
     async function refreshClock() {
+        // One refresh at a time: the 2 s timer used to supersede a response
+        // that took longer than 2 s, so a slow host never updated its clock.
+        if (clockBusy) return;
+        clockBusy = true;
+        try {
         const mine = ++clockGeneration;
         if (followSession) {
             try {
@@ -4356,6 +4362,9 @@ export function installStandaloneProfile() {
             }
             paintTransport();
         } catch (err) {}
+        } finally {
+            clockBusy = false;
+        }
     }
 
     function localPoint(ev) {

@@ -916,12 +916,10 @@ async function saveTickerOrder() {
         const rows = tbody.querySelectorAll('tr[data-ticker]');
         const order = Array.from(rows).map(row => row.dataset.ticker);
         
-        // Get current settings
+        // Save only the order. Sending a full snapshot read here could overwrite
+        // fields the Settings window saved after this read.
+        await App.SaveTickerOrder(order);
         const settings = await App.GetSettings();
-        settings.TickerOrder = order;
-        
-        // Save settings
-        await App.SaveSettings(settings);
         saveSettingsToCache(settings);
         broadcastSettings(settings);
     } catch (error) {

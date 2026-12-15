@@ -53,6 +53,17 @@ test('a live feed is green', () => {
     assert.match(d.text, /live/i);
 });
 
+test('an empty live-ticker list is neutral, not stalled from stale writer keys', () => {
+    const d = describeHealth(payload({
+        tickers: [],
+        writer: { last_committed: { OLD: 1 }, write_errors: {} },
+        ingest: { accepted: {}, rejected_stale: {}, rejected_out_of_session: {} },
+    }));
+    assert.strictEqual(d.level, '');
+    assert.strictEqual(d.stalled, false);
+    assert.match(d.text, /no live tickers/i);
+});
+
 test('a closed session is quiet, not an error', () => {
     const d = describeHealth(payload({ market_open: false }));
     assert.strictEqual(d.level, '');

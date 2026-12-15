@@ -30,7 +30,7 @@ function sumCounts(map) {
 function committedSamples(lastCommitted, expectedTickers) {
     const samples = [];
     if (!lastCommitted || typeof lastCommitted !== 'object') return samples;
-    const keys = Array.isArray(expectedTickers) && expectedTickers.length
+    const keys = Array.isArray(expectedTickers)
         ? expectedTickers
         : Object.keys(lastCommitted);
     for (const key of keys) {
@@ -104,6 +104,14 @@ export function describeHealth(payload, nowSeconds) {
     }
 
     if (payload.market_open) {
+        if (Array.isArray(payload.tickers) && payload.tickers.length === 0) {
+            return {
+                level: '',
+                stalled: false,
+                text: 'Feed: no live tickers',
+                title: 'No tickers are configured for live collection.',
+            };
+        }
         if (accepted === 0 && stale > 0) return clockSkew(stale);
         if (newest === null) {
             return {

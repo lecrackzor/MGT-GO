@@ -1230,6 +1230,7 @@ function captureWindow() {
                 if (live && typeof live.applyChartProfilePrefs === 'function') live.applyChartProfilePrefs();
                 if (!chartLiveResolved) {
                     chartIsLive = await resolveChartIsLive(dateStr);
+                    if (myUpdateId !== chartUpdateId) return;
                     chartLiveResolved = true;
                     if (!chartIsLive) {
                         autoFollowEnabled = false;
@@ -1264,6 +1265,7 @@ function captureWindow() {
                 if (myUpdateId !== chartUpdateId) return;
                 if (data && data.incremental !== true) lastFullChartFetchAt = Date.now();
                 await logToBackend('info', `[Chart] Received data: timestamp=${data?.timestamp?.length || 0}, spot=${data?.spot?.length || 0}, zero_gamma=${data?.zero_gamma?.length || 0}, major_pos_vol=${data?.major_pos_vol?.length || 0}, major_neg_vol=${data?.major_neg_vol?.length || 0}, dateStr=${data?.dateStr || 'N/A'}, incremental=${!!data?.incremental}`);
+                if (myUpdateId !== chartUpdateId) return;
                 // The loader excluded rows that fall outside this date's session.
                 // Say so in the header instead of silently dropping them.
                 showSessionValidity(data?.out_of_session);
@@ -1335,12 +1337,15 @@ function captureWindow() {
                     // append-only path, which would skip corrected older bars.
                     incrementalWindowShifted = true;
                 }
+                if (myUpdateId !== chartUpdateId) return;
                 if (typeof live.noteChartClock === 'function') live.noteChartClock();
                 
                 if (!data || !data.timestamp || data.timestamp.length === 0) {
+                    if (myUpdateId !== chartUpdateId) return;
                     chartDataCache = null;
                     lastChartTimestamp = null;
                     await logToBackend('warn', `[Chart] No data available: data=${!!data}, timestamp=${!!(data && data.timestamp)}, length=${data && data.timestamp ? data.timestamp.length : 0}`);
+                    if (myUpdateId !== chartUpdateId) return;
                     statusEl.textContent = 'No data available';
                     statusEl.className = '';
                     
@@ -1954,7 +1959,7 @@ function captureWindow() {
                 }
                 chip.hidden = false;
                 chip.textContent = `Out-of-session: ${n}`;
-                chip.title = `${n} row${n === 1 ? '' : 's'} in this day folder fall outside the 09:30–16:00 ET session and were left out of the chart. The folder may hold another session's bars.`;
+                chip.title = `${n} row${n === 1 ? '' : 's'} in this day folder fall outside this session's trading hours and were left out of the chart. The folder may hold another session's bars.`;
             }
 
             function updateSpotReadout() {
@@ -1998,7 +2003,10 @@ function captureWindow() {
                 });
                 if (crosshairInfoBox) crosshairInfoBox.style.display = 'none';
                 if (crosshairInfoContent) crosshairInfoContent.innerHTML = '';
-                if (crosshairInfoHeader) crosshairInfoHeader.textContent = '';
+                // Clear only the title: the header also holds the pin and
+                // collapse controls, which must stay in the DOM.
+                const headerTitle = document.getElementById('crosshair-info-box-header-title');
+                if (headerTitle) headerTitle.textContent = '';
                 const wrap = document.getElementById('spot-readout');
                 if (wrap) {
                     wrap.classList.remove('up', 'down');

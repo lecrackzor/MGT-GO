@@ -80,20 +80,30 @@ func (a *App) warmHistoricalMajors(key, ticker string, date time.Time) {
 	entry.warming = true
 	a.majorsMu.Unlock()
 
-	go func() {
+	// Track the warmer with the app lifecycle so shutdown waits for it before
+	// closing the writer/loader, and bind it to the shutdown context.
+	a.bgWG.Add(1)
+	go func(entry *majorsEntry) {
+		defer a.bgWG.Done()
 		defer func() {
 			a.majorsMu.Lock()
-			if e := a.majorsCache[key]; e != nil {
-				e.warming = false
+			// Prune can remove the entry and a later chart can create a new one
+			// under the same key; only clear the entry this goroutine owns.
+			if a.majorsCache[key] == entry {
+				entry.warming = false
 			}
 			a.majorsMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		base := a.bgCtx
+		if base == nil {
+			base = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(base, 30*time.Second)
 		defer cancel()
 		if _, err := a.syncMajorLevels(ctx, ticker, date); err != nil {
 			a.debugPrint(fmt.Sprintf("GetChartData: historical majors refresh for %s: %v", ticker, err), "app")
 		}
-	}()
+	}(entry)
 }
 
 // majorsCacheKey includes a short fingerprint of the API key so changing the
@@ -269,7 +279,7 @@ func (a *App) pruneMajorsCacheLocked() {
 	var oldestKey string
 	var oldest time.Time
 	for key, entry := range a.majorsCache {
-		if entry.flight != nil {
+		if entry.flight != nil || entry.warming {
 			continue
 		}
 		stamp := entry.lastAttempt

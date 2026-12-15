@@ -337,6 +337,19 @@ rows were deleted or rewritten by hand).
     keyframe audits now include the legacy fill table (per-endpoint window,
     since it has no chain column); `NextSessionOpen` skips today's past open
     during the session.
+  - Command Code platform/UI R17: an empty-chart reset clears only the
+    crosshair title and keeps the pin/collapse controls; chart polling re-checks
+    its generation after the live-resolution, received-data and merge awaits;
+    background majors warmers are tracked by the app wait group and shutdown
+    context, pruning skips a warming entry, and a warmer only clears its own
+    entry; the standalone clock allows one refresh in flight so a slow response
+    is not discarded; an empty expected-ticker list is a neutral health state;
+    Settings Save/Reset stay inert until settings load and Reset deep-clones and
+    reports failures; the main window saves only the ticker order through a new
+    `SaveTickerOrder` binding (bindings regenerated); the archive-task checkbox
+    follows the EOD-recovery dependency; the session-validity tooltip is neutral;
+    the Settings sidebar is keyboard operable. Scheduled task/unit definition
+    refresh on a scheduled-only upgrade remains open (platform).
 
 ## Verification
 
@@ -376,6 +389,10 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass; `mgt-audit` reports zero warnings and
   `dbcheck` zero problems on 2026-12-14 (the legacy fill table is now checked
   per endpoint); the archive pass settled 59/59 and the verifier 59/59.
+- R17 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass (the new binding is included);
+  `mgt-audit` reports zero warnings, `dbcheck` zero problems on 2026-12-14, the
+  archive pass settled 59/59 and the verifier 59/59.
 
 ## Remaining audit notes
 

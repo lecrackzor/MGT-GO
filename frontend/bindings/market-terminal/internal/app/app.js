@@ -332,6 +332,18 @@ export function SaveSettings(settings) {
 }
 
 /**
+ * SaveTickerOrder updates only the ticker display order. The main window used
+ * to send a full settings snapshot read before the Settings window saved; that
+ * stale copy overwrote the other window's fields. This touches one field from
+ * the current settings under the manager's save path.
+ * @param {string[]} order
+ * @returns {$CancellablePromise<void>}
+ */
+export function SaveTickerOrder(order) {
+    return $Call.ByID(3763028206, order);
+}
+
+/**
  * SaveWindowSize saves the current window dimensions to settings
  * Uses lightweight SaveWindowDimensions to avoid full settings reload
  * @param {number} width
