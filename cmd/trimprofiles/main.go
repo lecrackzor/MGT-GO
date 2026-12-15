@@ -26,53 +26,7 @@ func main() {
 		roots = []string{"."}
 	}
 
-	// The output directory holds copies from an earlier run. Walking it would
-	// re-compress those copies into out/out and count them twice.
-	outAbs, _ := filepath.Abs(*outDir)
-	insideOut := func(path string) bool {
-		if outAbs == "" {
-			return false
-		}
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return false
-		}
-		return abs == outAbs || strings.HasPrefix(abs, outAbs+string(os.PathSeparator))
-	}
-
-	var files []string
-	var walkProblems int
-	for _, root := range roots {
-		info, err := os.Stat(root)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "skip %s: %v\n", root, err)
-			walkProblems++
-			continue
-		}
-		if !info.IsDir() {
-			if strings.HasSuffix(strings.ToLower(root), ".profiles.db") {
-				files = append(files, root)
-			}
-			continue
-		}
-		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "walk %s: %v\n", path, err)
-				walkProblems++
-				return nil
-			}
-			if info.IsDir() {
-				if insideOut(path) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if strings.HasSuffix(strings.ToLower(path), ".profiles.db") && !insideOut(path) {
-				files = append(files, path)
-			}
-			return nil
-		})
-	}
+	files, walkProblems := collectProfileFiles(roots, *outDir)
 
 	if len(files) == 0 {
 		fmt.Println("no *.profiles.db files found")
@@ -87,7 +41,7 @@ func main() {
 	problems := walkProblems
 	for i, src := range files {
 		dst := filepath.Join(*outDir, src)
-		if !insideOut(dst) {
+		if !insideOutDir(*outDir, dst) {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s: skipped (destination escapes --out)\n", i+1, len(files), src)
 			problems++
 			continue
@@ -155,6 +109,70 @@ func main() {
 	if problems > 0 {
 		os.Exit(1)
 	}
+}
+
+// insideOutDir reports whether path lies inside outDir. The output directory
+// holds copies from an earlier run; walking it would re-compress those copies
+// into out/out and count them twice.
+func insideOutDir(outDir, path string) bool {
+	outAbs, _ := filepath.Abs(outDir)
+	if outAbs == "" {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	return abs == outAbs || strings.HasPrefix(abs, outAbs+string(os.PathSeparator))
+}
+
+// collectProfileFiles walks each root directory for *.profiles.db files. A
+// symlinked directory root is resolved first: os.Stat says it is a directory,
+// but filepath.Walk uses Lstat on the root and would silently walk nothing.
+func collectProfileFiles(roots []string, outDir string) ([]string, int) {
+	insideOut := func(path string) bool { return insideOutDir(outDir, path) }
+
+	var files []string
+	var walkProblems int
+	for _, root := range roots {
+		info, err := os.Stat(root)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "skip %s: %v\n", root, err)
+			walkProblems++
+			continue
+		}
+		if !info.IsDir() {
+			if strings.HasSuffix(strings.ToLower(root), ".profiles.db") {
+				files = append(files, root)
+			}
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "skip %s: resolve root: %v\n", root, err)
+			walkProblems++
+			continue
+		}
+		root = resolved
+		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "walk %s: %v\n", path, err)
+				walkProblems++
+				return nil
+			}
+			if info.IsDir() {
+				if insideOut(path) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasSuffix(strings.ToLower(path), ".profiles.db") && !insideOut(path) {
+				files = append(files, path)
+			}
+			return nil
+		})
+	}
+	return files, walkProblems
 }
 
 func reportFailed(r *database.TrimReport) bool {

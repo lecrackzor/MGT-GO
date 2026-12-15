@@ -999,26 +999,34 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	// encoding and flushing ladders; otherwise every later chunk pays the
 	// encode/transaction cost and logs a fresh cap hit.
 	ladderCap := false
+	// A corrupt/unreadable sibling profile DB disables ladder writes only;
+	// the stream still accumulates chart scalars and writes them below.
+	ladderDisabled := false
 	// Read the day's existing fill bytes lazily on the first ladder chunk and
 	// accumulate bytes written. Reading up front abandoned a readable chart
 	// gap when the profile DB was unreadable and no profile endpoint was kept.
 	var spentBytes int64
 	spentReady := false
 	writeLadders := func(ladders []database.LadderFill) error {
-		if len(ladders) == 0 || ladderCap {
+		if len(ladders) == 0 || ladderCap || ladderDisabled {
 			return nil
 		}
 		if !spentReady {
 			existing, err := m.writer.FillLadderBytes(ticker, date)
 			if err != nil {
-				return err
+				// Profile DB unreadable: the chart rows are still recoverable.
+				ladderDisabled = true
+				m.log("backfill", "ladder recovery disabled for %s on %s: read existing bytes: %v", ticker, date.Format("2006-01-02"), err)
+				return nil
 			}
 			spentBytes = existing
 			spentReady = true
 		}
 		res, err := m.writer.WriteFillLadderChunks(ticker, date, [][]database.LadderFill{ladders}, settings.EODMaxLadderMB, spentBytes)
 		if err != nil {
-			return err
+			ladderDisabled = true
+			m.log("backfill", "ladder recovery disabled for %s on %s: write: %v", ticker, date.Format("2006-01-02"), err)
+			return nil
 		}
 		report.Ladders += res.Written
 		report.existingLadders += res.Existing
@@ -1060,7 +1068,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 				}
 				rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
 				mergeScalars(scalars, scalarRanks, sample.Timestamp, category.Endpoint, rowScalars, settings.APISubscriptionTiers)
-				if ladderCap || !config.KeepProfileEndpoint(settings, category.Endpoint) {
+				if ladderCap || ladderDisabled || !config.KeepProfileEndpoint(settings, category.Endpoint) {
 					return nil
 				}
 				// Same ordering as the archive pass: drop covered and off-cadence
@@ -1730,12 +1738,16 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 
 	var ladderBytes int64
 	capHit := false
+	// A corrupt/unreadable profile DB disables ladder writes only, so the
+	// archive still recovers its chart scalars.
+	ladderDisabled := false
 	// The cap counts every ladder already on disk for this ticker-day, not just
 	// this ledger's share: an intraday fill followed by an archive retry must
 	// not get a second full EODMaxLadderMB.
 	capBase := baseBytes
 	if onDisk, err := m.writer.FillLadderBytes(ticker, date); err != nil {
-		return fail(fmt.Errorf("read existing ladder bytes: %w", err))
+		ladderDisabled = true
+		m.log("backfill", "ladder recovery disabled for %s on %s: read existing bytes: %v", ticker, dateStr, err)
 	} else if onDisk > capBase {
 		capBase = onDisk
 	}
@@ -1743,9 +1755,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// flushFills hands one endpoint's buffered chunk to the session.
 	flushFills := func(endpoint string) error {
 		chunk := fills[endpoint]
-		if capHit {
-			// Once the cap is hit no later chunk can be written; drop the
-			// buffered ring so the rest of the parse cannot grow memory.
+		if capHit || ladderDisabled {
+			// Once ladders are unavailable no later chunk can be written; drop
+			// the buffered ring so the rest of the parse cannot grow memory.
 			fills[endpoint] = nil
 			return nil
 		}
@@ -1753,17 +1765,27 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			return nil
 		}
 		if session == nil {
-			if sessionErr != nil {
-				return sessionErr
-			}
 			session, sessionErr = m.writer.OpenFillLadderSession(ticker, date, settings.EODMaxLadderMB, capBase)
 			if sessionErr != nil {
-				return sessionErr
+				ladderDisabled = true
+				m.log("backfill", "ladder recovery disabled for %s on %s: open session: %v", ticker, dateStr, sessionErr)
+				fills[endpoint] = nil
+				return nil
 			}
 		}
 		res, err := session.WriteChunk(chunk)
 		if err != nil {
-			return err
+			// The transaction is discarded, not the chart rows: close it and
+			// keep parsing scalars. No ladders from this session are committed.
+			ladderDisabled = true
+			m.log("backfill", "ladder recovery disabled for %s on %s: write chunk: %v", ticker, dateStr, err)
+			session.Close()
+			session = nil
+			report.Ladders = 0
+			report.LadderBytes = 0
+			ladderBytes = 0
+			fills[endpoint] = nil
+			return nil
 		}
 		// The session's result is cumulative; report the running total.
 		report.Ladders = res.Written
@@ -1790,9 +1812,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		inSessionSamples++
 		rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
 		mergeScalars(scalars, scalarRanks, sample.Timestamp, endpoint, rowScalars, settings.APISubscriptionTiers)
-		if capHit {
-			// The ladder cap is final for this ticker-day; keep merging scalars,
-			// but do not build or buffer any more ladder payloads.
+		if capHit || ladderDisabled {
+			// Ladders are capped or their profile store is unusable; keep
+			// merging scalars, but do not build or buffer ladder payloads.
 			return nil
 		}
 		if endpoint == "" || !config.KeepProfileEndpoint(settings, endpoint) {
@@ -1877,6 +1899,8 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 				At:          time.Now(),
 				Skipped:     true,
 				Reason:      "archive moved past this session",
+				Capped:      report.LadderCapHit > 0 || (hasPrev && prev.Capped),
+				Attempts:    prev.Attempts,
 			})
 		}
 		return fmt.Errorf("archive is for %s", served)
@@ -1911,7 +1935,11 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		report.LadderBytes = res.Bytes
 		report.existingLadders = res.Existing
 		if err != nil {
-			return fail(err)
+			// A failed ladder commit must not lose the chart scalars: log it
+			// and disable ladders, then keep writing the scalar rows.
+			m.log("backfill", "ladder recovery disabled for %s on %s: commit: %v", ticker, dateStr, err)
+			report.Ladders = 0
+			report.LadderBytes = 0
 		}
 	}
 	// The scalars map is small (one row per second, ~20 fields) and is written

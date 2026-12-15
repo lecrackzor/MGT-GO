@@ -515,6 +515,23 @@ rows were deleted or rewritten by hand).
     and spool budgets, trim/migration online guards, `CompleteSetup`
     serialization, same-timestamp majors-cache refresh/flight snapshots,
     platform command timeouts, and log `O_NOFOLLOW`.
+  - Command Code recovery R31: live placeholder-only polls are dropped and
+    profile-only samples no longer insert timestamp-only rows; a corrupt
+    sibling profile database disables ladder writes but still recovers chart
+    scalars for EOD and intraday fills; legacy migration opens the verified
+    temp profile read-write and aborts on sync/close failure (Windows
+    FlushFileBuffers); trim streams reconstruct/encode/replay/insert in one
+    pass instead of buffering every full ladder; dbcheck and mgt-audit audit
+    `endpoint_profile_fill` with the loader's 42-row window; connection PRAGMAs
+    receive the 5 s context deadline; skipped records keep Capped and Attempts
+    history; trimprofiles/migrate-legacy resolve symlinked roots; the
+    profile-head cache is bounded to 128 entries and evicts rolled-off date
+    folders; migrate-legacy `--apply` no longer runs a duplicate inspection
+    before migration. Deferred: zip/gzip/JSON expansion and spool budgets,
+    trim/migration online guards, per-chart
+    migration lock/orphan-backup marker, per-field cross-process ledger merge,
+    Windows absolute roots, multi-entry profile-prior cache, expansion/spool
+    budgets, and intraday transaction batching.
 
 ## Verification
 
@@ -619,6 +636,11 @@ rows were deleted or rewritten by hand).
 - R34 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; binary rebuilt with
   `v1.3.0-172-g3cadba0-dirty`, the archive pass settled 59/59 and exited 0,
+  `mgt-audit` reported 59 tickers with zero warnings, the verifier 59/59 with
+  zero problems and no nonempty WAL remained.
+- R31 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-173-g932776b-dirty`, the archive pass settled 59/59 and exited 0,
   `mgt-audit` reported 59 tickers with zero warnings, the verifier 59/59 with
   zero problems and no nonempty WAL remained.
 

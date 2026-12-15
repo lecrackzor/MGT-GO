@@ -124,9 +124,21 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 		return rep, fmt.Errorf("verification failed, chart database untouched: %w", err)
 	}
 	// Make the verified temp file durable before the destructive column drop.
-	if f, err := os.Open(profileTmp); err == nil {
-		_ = f.Sync()
+	// Open writable: Windows FlushFileBuffers (f.Sync) fails on a read-only
+	// handle. A failure must abort before the drop, not be ignored.
+	f, err := os.OpenFile(profileTmp, os.O_RDWR, 0)
+	if err != nil {
+		_ = os.Remove(profileTmp)
+		return rep, fmt.Errorf("open verified profile for sync: %w", err)
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		_ = os.Remove(profileTmp)
+		return rep, fmt.Errorf("sync verified profile: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(profileTmp)
+		return rep, fmt.Errorf("close verified profile: %w", err)
 	}
 
 	// Backup, then drop the column. A non-empty backup is never overwritten:

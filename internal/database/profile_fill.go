@@ -164,7 +164,7 @@ func profileFill2At(db profileQuery, endpoint string, at *float64) ([]byte, floa
 // revamp keyframe mirror are full ladders; the chain walk also tolerates a
 // delta run left by an earlier revamp build.
 func profileFillLegacyAt(db profileQuery, endpoint string, at *float64) ([]byte, float64, error) {
-	const maxScanRows = profileFillKeyframeEvery + 2
+	const maxScanRows = ProfileFillLegacyScanRows
 	query := `SELECT timestamp, payload FROM endpoint_profile_fill WHERE endpoint = ?`
 	args := []interface{}{endpoint}
 	if at != nil {
@@ -284,6 +284,11 @@ type LadderFill struct {
 // profileFillKeyframeEvery is how many deltas a recovered ladder chain may run
 // before the next full ladder, matching the live chain's keyframe cadence.
 const profileFillKeyframeEvery = 40
+
+// ProfileFillLegacyScanRows is the row window profileFillLegacyAt reads.
+// Audits must use the same window or they report a legacy fill chain healthy
+// when the loader cannot find a keyframe in it.
+const ProfileFillLegacyScanRows = profileFillKeyframeEvery + 2
 
 // FillLadderBytes reports how many compressed ladder bytes a ticker-day
 // already stores in both fill tables. The intraday writer uses it as the

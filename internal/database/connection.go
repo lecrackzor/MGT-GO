@@ -360,25 +360,25 @@ func (p *ConnectionPool) configureConnection(db *sql.DB, readOnly bool) error {
 	// A read-only handle cannot change journal mode and a DELETE-mode archive
 	// would fail with "attempt to write a readonly database". Only writers set WAL.
 	if !readOnly {
-		_, err = conn.ExecContext(nil, "PRAGMA journal_mode=WAL")
+		_, err = conn.ExecContext(ctx, "PRAGMA journal_mode=WAL")
 		if err != nil {
 			return err
 		}
 	}
 
-	_, err = conn.ExecContext(nil, "PRAGMA synchronous=NORMAL")
+	_, err = conn.ExecContext(ctx, "PRAGMA synchronous=NORMAL")
 	if err != nil {
 		return err
 	}
 
 	// Cache size: -20000 = 20MB (matches Python optimized version)
 	// Negative value = KB, so -20000 = 20MB
-	_, err = conn.ExecContext(nil, "PRAGMA cache_size=-20000")
+	_, err = conn.ExecContext(ctx, "PRAGMA cache_size=-20000")
 	if err != nil {
 		return err
 	}
 
-	_, err = conn.ExecContext(nil, "PRAGMA temp_store=MEMORY")
+	_, err = conn.ExecContext(ctx, "PRAGMA temp_store=MEMORY")
 	if err != nil {
 		return err
 	}
@@ -386,28 +386,28 @@ func (p *ConnectionPool) configureConnection(db *sql.DB, readOnly bool) error {
 	// Wait up to 10s for locks instead of failing immediately with SQLITE_BUSY.
 	// Applies to both readers and writers - checkpoints and commits from other
 	// handles (e.g. loader vs writer pools) briefly lock the same WAL files.
-	_, err = conn.ExecContext(nil, "PRAGMA busy_timeout=10000")
+	_, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=10000")
 	if err != nil {
 		return err
 	}
 
 	// Memory-mapped I/O: 256MB (matches Python optimized version from CHANGELOG)
 	// This improves performance for large database files
-	_, err = conn.ExecContext(nil, "PRAGMA mmap_size=268435456") // 256MB
+	_, err = conn.ExecContext(ctx, "PRAGMA mmap_size=268435456") // 256MB
 	if err != nil {
 		// Ignore if not supported
 	}
 
 	if readOnly {
 		// Read-only specific settings
-		_, err = conn.ExecContext(nil, "PRAGMA query_only=1")
+		_, err = conn.ExecContext(ctx, "PRAGMA query_only=1")
 		if err != nil {
 			return err
 		}
 	} else {
 		// Write connection settings
 		// Page size (only affects new databases)
-		_, err = conn.ExecContext(nil, "PRAGMA page_size=8192")
+		_, err = conn.ExecContext(ctx, "PRAGMA page_size=8192")
 		if err != nil {
 			// Ignore if database already exists
 		}

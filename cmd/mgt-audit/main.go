@@ -1164,9 +1164,15 @@ func missingKeyframes(db *sql.DB, table string) (int, error) {
 }
 
 func hasKeyframe(db *sql.DB, table, endpoint string) (bool, error) {
+	limit := ladderScanLimit
+	if table == "endpoint_profile_fill" {
+		// The loader's profileFillLegacyAt only looks back this many rows, so
+		// the legacy fill table must be audited with the same window.
+		limit = database.ProfileFillLegacyScanRows
+	}
 	rows, err := db.Query(
 		fmt.Sprintf(`SELECT payload FROM %s WHERE endpoint = ? ORDER BY timestamp DESC LIMIT ?`, table),
-		endpoint, ladderScanLimit,
+		endpoint, limit,
 	)
 	if err != nil {
 		return false, err

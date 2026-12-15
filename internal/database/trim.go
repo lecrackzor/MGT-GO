@@ -370,12 +370,14 @@ func trimEndpoint(read *sql.DB, stmt *sql.Stmt, endpoint string, cadence float64
 	}
 	defer rows.Close()
 
-	type snap struct {
-		ts  float64
-		raw []byte
-	}
-	var snaps []snap
+	// Reconstruct, downsample, encode, replay and insert each row in one pass.
+	// Buffering every reconstructed full ladder first held hundreds of MB per
+	// endpoint on 1-second legacy archives.
 	var cur []byte
+	var prev, replay []byte
+	chain := 0
+	lastKept := -1e18
+	var lastKeptRaw []byte
 	for rows.Next() {
 		var ts float64
 		var payload []byte
@@ -406,27 +408,15 @@ func trimEndpoint(read *sql.DB, stmt *sql.Stmt, endpoint string, cadence float64
 		} else {
 			cur = raw
 		}
-		snaps = append(snaps, snap{ts: ts, raw: append([]byte(nil), cur...)})
-	}
-	if err := rows.Err(); err != nil {
-		ep.Error = err.Error()
-		return ep
-	}
-	ep.Reconstructible = len(snaps)
-
-	var prev, replay []byte
-	chain := 0
-	lastKept := -1e18
-	var lastKeptRaw []byte
-	for _, s := range snaps {
-		if s.ts-lastKept < cadence-profileSampleSlack {
+		ep.Reconstructible++
+		if ts-lastKept < cadence-profileSampleSlack {
 			ep.DroppedRows++
-			if lastKeptRaw != nil && !bytes.Equal(compact(lastKeptRaw), compact(s.raw)) {
+			if lastKeptRaw != nil && !bytes.Equal(compact(lastKeptRaw), compact(cur)) {
 				ep.DroppedChanged++
 			}
 			continue
 		}
-		next := normalizeProfile(s.raw)
+		next := normalizeProfile(cur)
 		stored, nextChain, skip, err := encodeProfile(prev, chain, next)
 		if err != nil {
 			ep.Error = err.Error()
@@ -452,22 +442,26 @@ func trimEndpoint(read *sql.DB, stmt *sql.Stmt, endpoint string, cadence float64
 			ep.Mismatch = true
 		}
 
-		lastKept = s.ts
-		lastKeptRaw = s.raw
+		lastKept = ts
+		lastKeptRaw = append([]byte(nil), cur...)
 		if skip {
 			continue
 		}
-		payload, err := gzipJSON(json.RawMessage(stored))
+		outPayload, err := gzipJSON(json.RawMessage(stored))
 		if err != nil {
 			ep.Error = err.Error()
 			return ep
 		}
-		if _, err := stmt.Exec(s.ts, endpoint, payload); err != nil {
+		if _, err := stmt.Exec(ts, endpoint, outPayload); err != nil {
 			ep.Error = err.Error()
 			return ep
 		}
 		ep.KeptRows++
-		ep.DestPayload += int64(len(payload))
+		ep.DestPayload += int64(len(outPayload))
+	}
+	if err := rows.Err(); err != nil {
+		ep.Error = err.Error()
+		return ep
 	}
 	return ep
 }

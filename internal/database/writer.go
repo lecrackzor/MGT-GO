@@ -429,14 +429,24 @@ func (dw *DataWriter) WriteDataEntry(ticker string, timestamp float64, data map[
 		delete(data, "_endpoint_ts")
 	}
 	scalars, profiles, placeholders := splitCollectedFieldsCounted(data)
-	// MGT-018: mark the row's provenance. A live poll is source 0. The backfill
-	// writer sets 1 (intraday) or 2 (eod) on the rows it inserts.
-	scalars["src"] = RowSourceLive
 	scalarCount := len(scalars)
 	profileCount := len(profiles)
 	if placeholders > 0 {
 		dw.addPlaceholderZeros(ticker, placeholders)
 		dw.logf("writer", "WriteDataEntry: dropped %d placeholder level zero(s) for %s", placeholders, ticker)
+	}
+	if scalarCount == 0 && profileCount == 0 {
+		// Every field was a placeholder/null or an ignored metadata key. Do not
+		// queue a row: stamping src would otherwise create a timestamp+src hole
+		// row that draws as a phantom bar.
+		dw.mu.Unlock()
+		dw.logf("writer", "WriteDataEntry: dropping empty sample for %s", ticker)
+		return nil
+	}
+	if scalarCount > 0 {
+		// MGT-018: mark the row's provenance. A live poll is source 0. The
+		// backfill writer sets 1 (intraday) or 2 (eod) on the rows it inserts.
+		scalars["src"] = RowSourceLive
 	}
 
 	dw.logf("writer", "WriteDataEntry: Extracted %d scalars, %d profiles for %s",
@@ -777,6 +787,18 @@ func (dw *DataWriter) writeChartRows(ticker string, date time.Time, writes []*Pe
 	if len(writes) == 0 {
 		return nil
 	}
+	// A profile-only sample has no scalar columns; inserting its timestamp
+	// alone makes a hole row. Ladders are still flushed by flushProfiles.
+	chartWrites := make([]*PendingWrite, 0, len(writes))
+	for _, write := range writes {
+		if write != nil && len(write.Scalars) > 0 {
+			chartWrites = append(chartWrites, write)
+		}
+	}
+	if len(chartWrites) == 0 {
+		return nil
+	}
+	writes = chartWrites
 	dbPath := dw.getDBPath(ticker, date)
 	dw.logf("writer", "writeChartRows: %d rows for %s to %s", len(writes), ticker, dbPath)
 
@@ -1134,8 +1156,33 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 	for _, endpoint := range order {
 		dw.profileHeads[profileHeadKey(path, endpoint)] = heads[endpoint]
 	}
+	dw.pruneProfileHeadsLocked(path)
 	dw.logf("writer", "flushProfiles: wrote profiles for %s to %s", ticker, path)
 	return nil
+}
+
+// profileHeadsMaxEntries bounds the per-date head cache so a long-lived
+// session does not retain one full uncompressed ladder per endpoint per day
+// forever. Entries for older date folders are evicted; the current file's
+// heads are kept, and an evicted head is simply reread from its file.
+const profileHeadsMaxEntries = 128
+
+// pruneProfileHeadsLocked drops cached heads for rolled-off files once the
+// cache exceeds its bound. Callers hold profileMu.
+func (dw *DataWriter) pruneProfileHeadsLocked(currentPath string) {
+	if len(dw.profileHeads) <= profileHeadsMaxEntries {
+		return
+	}
+	prefix := currentPath + "\x00"
+	for key := range dw.profileHeads {
+		if strings.HasPrefix(key, prefix) {
+			continue
+		}
+		delete(dw.profileHeads, key)
+		if len(dw.profileHeads) <= profileHeadsMaxEntries {
+			break
+		}
+	}
 }
 
 // profileSampleSlack absorbs float rounding on a whole-second cadence.
