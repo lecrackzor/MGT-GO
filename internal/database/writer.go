@@ -23,6 +23,7 @@ import (
 // DataWriter handles writing market data to SQLite databases
 type DataWriter struct {
 	pool             *ConnectionPool
+	writerLock       *WriterLock
 	mu               sync.RWMutex
 	dataDir          atomic.Value               // string; read without dw.mu from flush paths
 	pendingWrites    map[string][]*PendingWrite // ticker -> []PendingWrite
@@ -348,6 +349,11 @@ func NewDataWriter(settings *config.Settings, debugPrint func(string, string)) *
 		stopChan:         make(chan struct{}),
 	}
 	dw.publishDataDir(settings)
+	if lock, err := AcquireWriterShared(settings.DataDirectory); err == nil {
+		dw.writerLock = lock
+	} else if debugPrint != nil {
+		debugPrint(fmt.Sprintf("DataWriter: writer lock unavailable: %v", err), "writer")
+	}
 
 	// Start background flusher
 	dw.startBackgroundFlusher()
@@ -1682,6 +1688,10 @@ func (dw *DataWriter) close() error {
 	// Close connection pool (this will checkpoint WAL and close all connections)
 	if err := dw.pool.Close(); err != nil {
 		flushErrors = append(flushErrors, fmt.Errorf("failed to close connection pool: %w", err))
+	}
+	if dw.writerLock != nil {
+		dw.writerLock.Release()
+		dw.writerLock = nil
 	}
 	if len(flushErrors) > 0 {
 		return errors.Join(flushErrors...)

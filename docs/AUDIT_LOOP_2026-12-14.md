@@ -731,6 +731,32 @@ rows were deleted or rewritten by hand).
   settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
   59/59 with zero problems and no nonempty WAL remained.
 
+## Hardening pass (2026-12-15, loop stopped)
+
+- Archive expansion limits: gzip/JSON entries are bounded per entry and per
+  archive, individual JSON array samples are capped at 8 MB, and active spool
+  temp bytes share a 2 GiB budget.
+- Online writer guard: DataWriter holds a shared OS lock for its lifetime;
+  trimprofiles and migrate-legacy --apply take an exclusive lock and refuse
+  while any writer is active.
+- CompleteSetup now holds settingsMu for its full clone-save-reload-publish
+  and ticker-set update.
+- Majors refresh re-fetches the newest cached timestamp, replaces
+  equal-timestamp samples during merge, and runs the shared fetch on a detached
+  context; the filled-day warmer refreshes fetched every time.
+- Platform systemctl/schtasks/PowerShell commands have a 15 s deadline.
+- Log and crash files open with O_NOFOLLOW (Unix) and verify the opened
+  descriptor is a regular file; Windows rejects symlinks and checks fstat.
+- R40 queue items: coordinator per-ticker staleness reference uses the query
+  supplying the newest timestamp; window open paths are serialized; non-zip
+  ladder arrays with whitespace are parsed as JSON instead of byte-compared.
+
+- Hardening gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend
+  node tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-179-g7cf812b-dirty`, the archive pass exited 0 with 59 tickers
+  settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
+  59/59 with zero problems and no nonempty WAL remained.
+
 ## Remaining audit notes
 
 - The auto-start service's 2026-12-14 exit-status-2 crash remains undiagnosed;

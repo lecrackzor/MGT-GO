@@ -95,12 +95,9 @@ func NewLogger(logDir string) (*Logger, error) {
 	now := time.Now()
 	logFileName := fmt.Sprintf("%s.log", now.Format("2006-01-02_15-04-05"))
 	logPath := filepath.Join(logDir, logFileName)
-	// Do not follow a pre-created symlink at a predictable log name.
-	if info, err := os.Lstat(logPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("log path %s is a symlink", logPath)
-	}
-
-	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
+	// Open with O_NOFOLLOW (Unix) and verify the descriptor is regular, closing
+	// the symlink swap window at a predictable log name.
+	file, err := openLogFileNoFollow(logPath, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log file: %w", err)
 	}

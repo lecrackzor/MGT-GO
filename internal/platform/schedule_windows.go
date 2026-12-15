@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -159,8 +160,11 @@ func utf16LEBOM(text string) []byte {
 	return out
 }
 
+const schedulerCommandTimeout = 15 * time.Second
+
 func hiddenCommand(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
+	ctx, _ := context.WithTimeout(context.Background(), schedulerCommandTimeout)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW

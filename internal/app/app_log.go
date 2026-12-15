@@ -13,6 +13,8 @@ func (a *App) OpenLogWindow() error {
 	if a.appRef == nil {
 		return fmt.Errorf("application not initialized")
 	}
+	a.windowOpenLock.Lock()
+	defer a.windowOpenLock.Unlock()
 
 	a.logWindowLock.Lock()
 	existing := a.logWindow
@@ -111,6 +113,8 @@ func (a *App) OpenSettingsWindow() error {
 	if a.appRef == nil {
 		return fmt.Errorf("application not initialized")
 	}
+	a.windowOpenLock.Lock()
+	defer a.windowOpenLock.Unlock()
 
 	a.settingsWindowLock.Lock()
 	existing := a.settingsWindow

@@ -160,6 +160,8 @@ func (a *App) OpenChartWindow(ticker string, dateStr string) error {
 	if a.appRef == nil {
 		return fmt.Errorf("application not initialized")
 	}
+	a.windowOpenLock.Lock()
+	defer a.windowOpenLock.Unlock()
 
 	// Replace an existing window for this ticker. Drop it from the map
 	// before Close() so the close callback does not race the new window.
@@ -246,6 +248,8 @@ func (a *App) OpenProfileWindow(ticker string, dateStr string) error {
 	if a.appRef == nil {
 		return fmt.Errorf("application not initialized")
 	}
+	a.windowOpenLock.Lock()
+	defer a.windowOpenLock.Unlock()
 	// An empty date means today: resolve it for the window key, but omit the
 	// date parameter so the profile page keeps following the session rollover.
 	page, requestedDate, live := profileWindowPage(ticker, dateStr)

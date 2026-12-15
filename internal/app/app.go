@@ -59,6 +59,7 @@ type App struct {
 	profileWindowDates map[string]string                     // Date shown by each profile window
 	profileWindowLive  map[string]bool                       // Profile window follows the session date
 	chartWindowsLock   sync.RWMutex
+	windowOpenLock     sync.Mutex // serializes window open check-create-store sequences
 	logWindow          *application.WebviewWindow
 	logWindowLock      sync.Mutex
 	settingsWindow     *application.WebviewWindow // Dedicated settings window
@@ -640,6 +641,8 @@ func (a *App) CheckFirstRun() bool {
 // subscriptionTiers: List of subscription tiers (e.g., ["classic", "state"])
 // initialTickers: List of initial tickers to enable
 func (a *App) CompleteSetup(apiKey string, subscriptionTiers []string, initialTickers []string) error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	settings, err := config.CloneSettings(a.settingsManager.GetSettings())
 	if err != nil {
 		return err

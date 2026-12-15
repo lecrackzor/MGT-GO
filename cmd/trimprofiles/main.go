@@ -37,6 +37,30 @@ func main() {
 		return
 	}
 
+	locks := make(map[string]*database.WriterLock)
+	defer func() {
+		for _, lock := range locks {
+			lock.Release()
+		}
+	}()
+	lockTargets := append([]string{}, roots...)
+	lockTargets = append(lockTargets, files...)
+	for _, target := range lockTargets {
+		lockPath := database.WriterLockPathForTarget(target)
+		if _, ok := locks[lockPath]; ok {
+			continue
+		}
+		lock, err := database.AcquireWriterExclusive(lockPath)
+		if err != nil {
+			for _, held := range locks {
+				held.Release()
+			}
+			fmt.Fprintf(os.Stderr, "ERROR: refusing offline trim while a writer may be active: %v\n", err)
+			os.Exit(1)
+		}
+		locks[lockPath] = lock
+	}
+
 	var totalSource, totalDest int64
 	var totalDropped, totalDroppedChanged int
 	problems := walkProblems

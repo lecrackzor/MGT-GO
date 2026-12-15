@@ -113,11 +113,10 @@ func (a *App) warmHistoricalMajors(key, ticker string, date time.Time) {
 			a.debugPrint(fmt.Sprintf("GetChartData: historical majors refresh for %s: %v", ticker, err), "app")
 		} else {
 			a.majorsMu.Lock()
-			if a.majorsCache[key] == entry && entry.fetched.IsZero() {
+			if a.majorsCache[key] == entry {
 				// A fully filled day returns from syncMajorLevels before the
-				// feed fetch, so no fetched stamp was recorded. Mark the
-				// pending check fresh so the next chart poll reads the cache
-				// instead of spawning another warmer on every 1.5 s poll.
+				// feed fetch, so refresh the stamp every time (not only when
+				// fetched was zero) or a stale fetched value re-arms a warmer on every poll.
 				entry.lastAttempt = time.Now()
 				entry.fetched = entry.lastAttempt
 			}
@@ -210,10 +209,10 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		return cached, err
 	}
 
-	// Append-only refresh: only ask for what is newer than the cache.
+	// Refresh from the newest cached bar so a revised last bar is fetched again.
 	from := start
-	if len(entry.samples) > 0 && entry.newest+1 > from {
-		from = entry.newest + 1
+	if len(entry.samples) > 0 && entry.newest > from {
+		from = entry.newest
 	}
 	flight := make(chan struct{})
 	entry.flight = flight
@@ -224,11 +223,15 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		err     error
 	)
 	if from <= end {
+		// Detach the shared fetch from any one caller's request context: an
+		// owner chart poll cancelling must not fail every waiter or arm backoff.
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		if a.majorsFetch != nil {
-			samples, err = a.majorsFetch(ctx, apiKey, ticker, from, end)
+			samples, err = a.majorsFetch(fetchCtx, apiKey, ticker, from, end)
 		} else {
-			samples, err = a.apiClient.FetchHistoricalMajors(ctx, apiKey, ticker, from, end)
+			samples, err = a.apiClient.FetchHistoricalMajors(fetchCtx, apiKey, ticker, from, end)
 		}
+		cancel()
 	}
 
 	a.majorsMu.Lock()
@@ -330,17 +333,19 @@ func (a *App) pruneMajorsCacheLocked() {
 // mergeMajors appends newer samples and drops any timestamp already held, so a
 // refresh that overlaps the cache cannot duplicate a bar.
 func mergeMajors(cached, fresh []api.HistMajor) []api.HistMajor {
-	if len(cached) == 0 {
-		out := append([]api.HistMajor(nil), fresh...)
-		sortMajors(out)
-		return out
+	out := make([]api.HistMajor, 0, len(cached)+len(fresh))
+	index := make(map[int64]int, len(cached))
+	for _, sample := range cached {
+		index[sample.Timestamp] = len(out)
+		out = append(out, sample)
 	}
-	last := cached[len(cached)-1].Timestamp
-	out := append([]api.HistMajor(nil), cached...)
 	for _, sample := range fresh {
-		if sample.Timestamp > last {
-			out = append(out, sample)
+		if i, ok := index[sample.Timestamp]; ok {
+			out[i] = sample
+			continue
 		}
+		index[sample.Timestamp] = len(out)
+		out = append(out, sample)
 	}
 	sortMajors(out)
 	return out

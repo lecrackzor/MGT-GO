@@ -15,8 +15,72 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	maxArchiveBytes         = int64(512 << 20)
+	maxExpandedEntryBytes   = int64(128 << 20)
+	maxExpandedArchiveBytes = int64(512 << 20)
+	maxSampleJSONBytes      = int64(8 << 20)
+	maxActiveSpoolBytes     = int64(2 << 30)
+)
+
+var activeArchiveSpool atomic.Int64
+
+func reserveSpoolBytes(n int64) bool {
+	for {
+		cur := activeArchiveSpool.Load()
+		if cur+n > maxActiveSpoolBytes {
+			return false
+		}
+		if activeArchiveSpool.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func releaseSpoolBytes(n int64) {
+	activeArchiveSpool.Add(-n)
+}
+
+// expandReader bounds decompressed bytes per entry and per archive, returning
+// an error as soon as the source tries to produce more than the budget.
+type expandReader struct {
+	r        io.Reader
+	entry    int64
+	total    *int64
+	maxEntry int64
+	maxTotal int64
+}
+
+func (b *expandReader) Read(p []byte) (int, error) {
+	if b.entry >= b.maxEntry || *b.total >= b.maxTotal {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("archive expanded size exceeds budget")
+		}
+		if err == io.EOF {
+			return 0, io.EOF
+		}
+		return 0, err
+	}
+	roomEntry := b.maxEntry - b.entry
+	roomTotal := b.maxTotal - *b.total
+	limit := int64(len(p))
+	if roomEntry < limit {
+		limit = roomEntry
+	}
+	if roomTotal < limit {
+		limit = roomTotal
+	}
+	n, err := b.r.Read(p[:limit])
+	b.entry += int64(n)
+	*b.total += int64(n)
+	return n, err
+}
 
 // The recovery routes can stream a whole session or a whole day archive, so
 // they use a client without the snapshot timeout. The context still bounds
@@ -229,12 +293,17 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 	// Stream the body to a temp file rather than buffering it in RAM. A
 	// session archive can be hundreds of MB, and two recovery workers run at
 	// once; the file also lets zip.NewReader seek without a full copy. The cap
-	// still bounds it.
-	const maxArchiveBytes = 512 << 20
+	// still bounds it, and the shared spool budget bounds all workers.
 	spooled, size, err := spoolToTempFile(c.archiveSpool(), body, maxArchiveBytes)
 	if err != nil {
 		return archiveDate, err
 	}
+	if !reserveSpoolBytes(size) {
+		spooled.Close()
+		os.Remove(spooled.Name())
+		return archiveDate, fmt.Errorf("archive spool budget exceeded (%d MB active)", activeArchiveSpool.Load()>>20)
+	}
+	defer releaseSpoolBytes(size)
 	// The body is fully spooled; disarm the watchdog so the parse of the local
 	// file cannot be mistaken for an idle stream.
 	body.stop()
@@ -243,13 +312,15 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 		os.Remove(spooled.Name())
 	}()
 
+	var expandedTotal int64
 	reader, err := zip.NewReader(spooled, size)
 	if err != nil {
 		// Some deployments answer the route with a single JSON stream.
 		if _, seekErr := spooled.Seek(0, io.SeekStart); seekErr != nil {
 			return archiveDate, fmt.Errorf("archive rewind failed: %w", seekErr)
 		}
-		err = parseHistoryStream(ctx, spooled, func(sample HistorySample) error {
+		expanded := &expandReader{r: spooled, total: &expandedTotal, maxEntry: maxExpandedArchiveBytes, maxTotal: maxExpandedArchiveBytes}
+		err = parseHistoryStream(ctx, expanded, func(sample HistorySample) error {
 			if payloadHasLadder(sample.Payload) {
 				return fmt.Errorf("non-zip archive carries ladder fields without endpoint names; refusing to settle without ladders")
 			}
@@ -302,7 +373,8 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 			}
 			data = gz
 		}
-		err = parseHistoryStream(ctx, data, func(sample HistorySample) error {
+		expandedEntry := &expandReader{r: data, total: &expandedTotal, maxEntry: maxExpandedEntryBytes, maxTotal: maxExpandedArchiveBytes}
+		err = parseHistoryStream(ctx, expandedEntry, func(sample HistorySample) error {
 			return visit(endpoint, sample)
 		})
 		if gz != nil {
@@ -406,10 +478,18 @@ func nonEmptyLadderValue(value interface{}) bool {
 		if len(trimmed) == 0 {
 			return false
 		}
-		if bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
-			return false
+		switch trimmed[0] {
+		case '[':
+			var arr []json.RawMessage
+			return json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0
+		case '{':
+			var obj map[string]json.RawMessage
+			return json.Unmarshal(trimmed, &obj) == nil && len(obj) > 0
+		case 'n':
+			return !bytes.Equal(trimmed, []byte("null"))
+		default:
+			return true
 		}
-		return true
 	case string:
 		trimmed := strings.TrimSpace(v)
 		return trimmed != "" && trimmed != "[]" && trimmed != "{}" && trimmed != "null"
@@ -481,6 +561,9 @@ func parseHistoryStream(ctx context.Context, r io.Reader, visit func(HistorySamp
 			if err := dec.Decode(&raw); err != nil {
 				return err
 			}
+			if int64(len(raw)) > maxSampleJSONBytes {
+				return fmt.Errorf("archive sample exceeds %d MB", maxSampleJSONBytes>>20)
+			}
 			sample, ok, err := decodeHistorySample(raw)
 			if err != nil {
 				return err
@@ -496,7 +579,7 @@ func parseHistoryStream(ctx context.Context, r io.Reader, visit func(HistorySamp
 	}
 
 	scanner := bufio.NewScanner(buffered)
-	scanner.Buffer(make([]byte, 0, 256*1024), 32<<20)
+	scanner.Buffer(make([]byte, 0, 256*1024), int(maxSampleJSONBytes))
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return err

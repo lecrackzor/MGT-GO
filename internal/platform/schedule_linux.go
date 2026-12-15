@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -244,6 +245,10 @@ func unitEscape(value string, escapeDollar bool) string {
 	return `"` + value + `"`
 }
 
+const schedulerCommandTimeout = 15 * time.Second
+
 func systemctlUser(args ...string) ([]byte, error) {
-	return exec.Command("systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), schedulerCommandTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
 }

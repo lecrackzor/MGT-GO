@@ -27,6 +27,31 @@ func main() {
 	files, walkProblems := collectChartFiles(roots)
 
 	migrated, skipped, problems := 0, 0, walkProblems
+	if *apply {
+		var locks []*database.WriterLock
+		seen := make(map[string]bool)
+		for _, path := range files {
+			lockPath := database.WriterLockPathForTarget(path)
+			if seen[lockPath] {
+				continue
+			}
+			seen[lockPath] = true
+			lock, err := database.AcquireWriterExclusive(lockPath)
+			if err != nil {
+				for _, held := range locks {
+					held.Release()
+				}
+				fmt.Fprintf(os.Stderr, "ERROR: refusing migration while a writer may be active: %v\n", err)
+				os.Exit(1)
+			}
+			locks = append(locks, lock)
+		}
+		defer func() {
+			for _, lock := range locks {
+				lock.Release()
+			}
+		}()
+	}
 	for i, path := range files {
 		if *apply {
 			rep, err := database.MigrateLegacyChart(path)

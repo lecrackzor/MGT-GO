@@ -20,10 +20,7 @@ func InstallCrashOutput() {
 		return
 	}
 	crashPath := filepath.Join(dir, "crash.log")
-	if info, err := os.Lstat(crashPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return
-	}
-	f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	f, err := openLogFileNoFollow(crashPath, false)
 	if err != nil {
 		return
 	}

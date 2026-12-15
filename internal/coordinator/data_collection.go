@@ -388,7 +388,6 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	fetchTimes := make(map[api.Query]time.Time)
-	tickerFetchAt := make(map[string]time.Time)
 
 	for _, query := range validatedQueries {
 		wg.Add(1)
@@ -425,10 +424,6 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 			} else {
 				results[q] = result
 			}
-			finishedAt := time.Now()
-			if prev, ok := tickerFetchAt[q.Ticker]; !ok || finishedAt.After(prev) {
-				tickerFetchAt[q.Ticker] = finishedAt
-			}
 			mu.Unlock()
 		}(query)
 	}
@@ -438,7 +433,7 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 	// Aggregate results by ticker in endpoint order, not map iteration order.
 	// The per-endpoint gates need the batch's fetch time to age each endpoint
 	// against the same instant.
-	tickerData := dcc.aggregateResultsAtTimes(validatedQueries, results, fetchErrors, fetchedAt, fetchTimes)
+	tickerData, tickerFetchAt := dcc.aggregateResultsAtTimes(validatedQueries, results, fetchErrors, fetchedAt, fetchTimes)
 
 	for ticker, data := range tickerData {
 		if len(data) == 0 {
@@ -646,7 +641,8 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 	fetchErrors map[api.Query]error,
 	fetchedAt time.Time,
 ) map[string]map[string]interface{} {
-	return dcc.aggregateResultsAtTimes(queries, results, fetchErrors, fetchedAt, nil)
+	data, _ := dcc.aggregateResultsAtTimes(queries, results, fetchErrors, fetchedAt, nil)
+	return data
 }
 
 func (dcc *DataCollectionCoordinator) aggregateResultsAtTimes(
@@ -655,8 +651,9 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAtTimes(
 	fetchErrors map[api.Query]error,
 	fetchedAt time.Time,
 	fetchTimes map[api.Query]time.Time,
-) map[string]map[string]interface{} {
+) (map[string]map[string]interface{}, map[string]time.Time) {
 	tickerData := make(map[string]map[string]interface{})
+	newestRef := make(map[string]time.Time)
 	newest := make(map[string]float64)
 	haveTS := make(map[string]bool)
 	scalarRank := make(map[string]map[string]int)
@@ -725,6 +722,7 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAtTimes(
 		if !haveTS[query.Ticker] || ts > newest[query.Ticker] {
 			newest[query.Ticker] = ts
 			haveTS[query.Ticker] = true
+			newestRef[query.Ticker] = queryFetched
 		}
 		endpointPayload := make(map[string]interface{})
 		hasProfile := false
@@ -792,7 +790,7 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAtTimes(
 		dcc.debugPrint("Error fetching "+query.Endpoint+" for "+query.Ticker+": "+err.Error(), "api")
 	}
 
-	return tickerData
+	return tickerData, newestRef
 }
 
 func floatFrom(v interface{}) (float64, bool) {
