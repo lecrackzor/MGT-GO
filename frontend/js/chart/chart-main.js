@@ -1101,6 +1101,12 @@ function captureWindow() {
                     }
                     if (points.length) {
                         try { series.setData(points); } catch (e) {}
+                    } else {
+                        // A missing level sample is a gap, not a carry-forward:
+                        // clear the plotted line/scatter instead of leaving the
+                        // previous level visible.
+                        try { series.setData([]); } catch (e) {}
+                        if (segmentPrimitive) segmentPrimitive.clearScatter(endpoint);
                     }
                 }
                 appliedLevelHistoryStyle = style;
@@ -1711,6 +1717,15 @@ function captureWindow() {
                             datasetsAdded++;
                         }
                     } else {
+                        if (LEVEL_HISTORY_ENDPOINTS[endpoint]) {
+                            // A level that is absent from this update is a gap;
+                            // carrying the previous level forward fabricates it.
+                            if (canUpdateInPlace) {
+                                const stale = lwSeriesByEndpoint[endpoint];
+                                if (stale) { try { stale.setData([]); } catch (e) {} }
+                            }
+                            continue;
+                        }
                         const lastValue = previousLastValueByEndpoint[endpoint];
                         if (lastValue != null && optimizedLabels.length > 0) {
                             const isSpot = endpoint === 'spot';

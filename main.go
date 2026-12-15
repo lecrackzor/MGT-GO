@@ -394,6 +394,7 @@ func main() {
 
 				// Return JSON
 				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
 				if err := json.NewEncoder(w).Encode(data); err != nil {
 					utils.Logf("[HTTP] ERROR: Failed to encode JSON for %s: %v", ticker, err)
 					http.Error(w, "Failed to encode response", http.StatusInternalServerError)

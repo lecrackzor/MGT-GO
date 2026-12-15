@@ -15,6 +15,16 @@ let App = null;
 let Events = null;
 let initialized = false;
 
+// Bound a poll that feeds a single-flight lock; one hung request otherwise
+// freezes the header/table refreshes until reload.
+function boundedFetch(url, options, timeoutMs) {
+    const opts = Object.assign({ cache: 'no-store' }, options || {});
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        opts.signal = AbortSignal.timeout(timeoutMs || 5000);
+    }
+    return fetch(url, opts);
+}
+
 // Simple frontend logging function - sends logs to backend via HTTP endpoint
 // This works immediately, no dependency on Wails runtime
 
@@ -498,7 +508,7 @@ async function initializeUIWithCache() {
     
     const tbody = document.getElementById('ticker-table-body');
     if (tbody) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: #ff9800;">Backend unavailable - please restart the application</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #ff9800;">Backend unavailable - please restart the application</td></tr>';
         console.error('[Cache] Set error message in ticker table');
     } else {
         console.error('[Cache] ERROR: ticker-table-body element not found!');
@@ -744,7 +754,7 @@ async function initializeUI() {
             // Show error message in table
             const tbody = document.getElementById('ticker-table-body');
             if (tbody) {
-                tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: #f44336;">Backend error - please restart the application</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #f44336;">Backend error - please restart the application</td></tr>';
                 console.error('[InitializeUI] Set error message in table');
             } else {
                 console.error('[InitializeUI] ERROR: ticker-table-body element not found!');
@@ -784,7 +794,7 @@ async function initializeUI() {
             console.warn('[InitializeUI] This is why the table is empty!');
             const tbody = document.getElementById('ticker-table-body');
             if (tbody) {
-                tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: #ff9800;">No tickers enabled. Please configure tickers in Settings.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #ff9800;">No tickers enabled. Please configure tickers in Settings.</td></tr>';
             } else {
                 console.error('[InitializeUI] ERROR: ticker-table-body element not found!');
             }
@@ -919,9 +929,17 @@ async function saveTickerOrder() {
         // Save only the order. Sending a full snapshot read here could overwrite
         // fields the Settings window saved after this read.
         await App.SaveTickerOrder(order);
-        const settings = await App.GetSettings();
-        saveSettingsToCache(settings);
-        broadcastSettings(settings);
+        // The order is committed; a reload failure must not report it as lost.
+        let settings = null;
+        try {
+            settings = await App.GetSettings();
+        } catch (reloadError) {
+            console.error('[Ticker Order] Saved, but reload failed:', reloadError);
+        }
+        if (settings) {
+            saveSettingsToCache(settings);
+            broadcastSettings(settings);
+        }
     } catch (error) {
         console.error('[Ticker Order] Error saving order:', error);
         setAppStatus('Ticker order was not saved', true);
@@ -992,7 +1010,7 @@ async function refreshTickersFromSettings() {
                 } else {
                     const tbody = document.getElementById('ticker-table-body');
                     if (tbody) {
-                        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: #ff9800;">No tickers enabled. Please configure tickers in Settings.</td></tr>';
+                        tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: #ff9800;">No tickers enabled. Please configure tickers in Settings.</td></tr>';
                     }
                 }
     } catch (e) {
@@ -1006,7 +1024,7 @@ async function refreshTickersFromSettings() {
 async function updateFeedHealth() {
     let payload = null;
     try {
-        const res = await fetch('/api/health', { cache: 'no-store' });
+        const res = await boundedFetch('/api/health', {}, 5000);
         if (res.ok) payload = await res.json();
     } catch (e) {}
     const chip = document.getElementById('feed-health-chip');
@@ -1026,7 +1044,7 @@ async function updateHeaderStatus() {
     headerStatusBusy = true;
     try {
     try {
-        const res = await fetch('/api/request-count', { cache: 'no-store' });
+        const res = await boundedFetch('/api/request-count', {}, 5000);
         if (res.ok) {
             const d = await res.json();
             const b = document.querySelector('#request-counter b');
@@ -1035,7 +1053,7 @@ async function updateHeaderStatus() {
     } catch (e) {}
     await updateFeedHealth();
     try {
-        const res = await fetch('/api/backfill-status', { cache: 'no-store' });
+        const res = await boundedFetch('/api/backfill-status', {}, 5000);
         if (res.ok) {
             const d = await res.json();
             const chip = document.getElementById('backfill-chip');
@@ -1087,7 +1105,7 @@ async function updateHeaderStatus() {
     // The backfill chip shows the current/last pass; this badge shows the
     // retained days that are not complete, so a capped day from yesterday stays
     // visible after today's pass runs.
-    await updateIncompleteBadge(document.getElementById('incomplete-chip'));
+    await updateIncompleteBadge(document.getElementById('incomplete-chip'), boundedFetch);
     } finally {
         headerStatusBusy = false;
     }
@@ -1155,11 +1173,14 @@ const loggedNoData = new Set();
 
 let tickerUpdateGeneration = 0;
 let tickerUpdateBusy = false;
+let tickerUpdateQueued = false;
 
 async function updateTickerData() {
     // One poll in flight: a batch slower than the 1 s timer used to be
-    // superseded by every next tick, so the table never updated.
-    if (tickerUpdateBusy) return;
+    // superseded by every next tick, so the table never updated. A request
+    // arriving while busy queues exactly one follow-up, so a date change is
+    // rendered as soon as the current batch finishes.
+    if (tickerUpdateBusy) { tickerUpdateQueued = true; return; }
     tickerUpdateBusy = true;
     try {
     const generation = ++tickerUpdateGeneration;
@@ -1232,6 +1253,10 @@ async function updateTickerData() {
     }
     } finally {
         tickerUpdateBusy = false;
+        if (tickerUpdateQueued) {
+            tickerUpdateQueued = false;
+            updateTickerData();
+        }
     }
 }
 

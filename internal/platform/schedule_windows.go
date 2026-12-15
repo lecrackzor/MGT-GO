@@ -205,8 +205,13 @@ func scheduledTaskExists(name string) bool {
 
 // scheduledTaskRunning reports whether the named task is currently executing.
 // Replacing a running task stops it, so a startup refresh must not recreate the
-// archive task while its pass is retrying.
+// archive task while its pass is retrying. schtasks output is localized, so ask
+// the Task Scheduler API through PowerShell for an invariant state first.
 func scheduledTaskRunning(name string) bool {
+	script := fmt.Sprintf("(Get-ScheduledTask -TaskName '%s' -ErrorAction Stop).State", name)
+	if out, err := hiddenCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput(); err == nil {
+		return strings.Contains(strings.ToLower(string(out)), "running")
+	}
 	out, err := hiddenCommand("schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V").CombinedOutput()
 	if err != nil {
 		return false

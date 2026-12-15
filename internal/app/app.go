@@ -780,38 +780,29 @@ func (a *App) CompleteSetup(apiKey string, subscriptionTiers []string, initialTi
 
 // UpdateProfileLayers saves which ladders chart-data mode should collect.
 func (a *App) UpdateProfileLayers(layers map[string]bool) error {
-	if a.settingsManager == nil {
-		return fmt.Errorf("settings are not ready")
-	}
-	current, err := config.CloneSettings(a.settingsManager.GetSettings())
-	if err != nil {
-		return err
-	}
-	if current.ProfileSettings == nil {
-		current.ProfileSettings = map[string]interface{}{}
-	}
-	raw := make(map[string]interface{}, len(config.ProfileLayerIDs))
-	for _, id := range config.ProfileLayerIDs {
-		raw[id] = layers[id]
-	}
-	current.ProfileSettings["layers"] = raw
-	return a.SaveSettings(current)
+	return a.mutateSettings(func(current *config.Settings) error {
+		if current.ProfileSettings == nil {
+			current.ProfileSettings = map[string]interface{}{}
+		}
+		raw := make(map[string]interface{}, len(config.ProfileLayerIDs))
+		for _, id := range config.ProfileLayerIDs {
+			raw[id] = layers[id]
+		}
+		current.ProfileSettings["layers"] = raw
+		return nil
+	})
 }
 
 // UpdateProfileLayout saves the side and on-chart placement fields.
 func (a *App) UpdateProfileLayout(body map[string]interface{}) error {
-	if a.settingsManager == nil {
-		return fmt.Errorf("settings are not ready")
-	}
-	current, err := config.CloneSettings(a.settingsManager.GetSettings())
+	err := a.mutateSettings(func(current *config.Settings) error {
+		if current.ProfileSettings == nil {
+			current.ProfileSettings = map[string]interface{}{}
+		}
+		config.MergeProfileLayout(current.ProfileSettings, body)
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	if current.ProfileSettings == nil {
-		current.ProfileSettings = map[string]interface{}{}
-	}
-	config.MergeProfileLayout(current.ProfileSettings, body)
-	if err := a.SaveSettings(current); err != nil {
 		return err
 	}
 	if _, ok := body["side_width_percent"]; ok {
@@ -822,18 +813,13 @@ func (a *App) UpdateProfileLayout(body map[string]interface{}) error {
 
 // UpdateProfilePriors saves whether lookback dots are drawn.
 func (a *App) UpdateProfilePriors(show bool) error {
-	if a.settingsManager == nil {
-		return fmt.Errorf("settings are not ready")
-	}
-	current, err := config.CloneSettings(a.settingsManager.GetSettings())
-	if err != nil {
-		return err
-	}
-	if current.ProfileSettings == nil {
-		current.ProfileSettings = map[string]interface{}{}
-	}
-	current.ProfileSettings["show_priors"] = show
-	return a.SaveSettings(current)
+	return a.mutateSettings(func(current *config.Settings) error {
+		if current.ProfileSettings == nil {
+			current.ProfileSettings = map[string]interface{}{}
+		}
+		current.ProfileSettings["show_priors"] = show
+		return nil
+	})
 }
 
 // GetSettings returns current settings for the webview.
@@ -858,15 +844,10 @@ func (a *App) DebugEnabled() bool {
 // stale copy overwrote the other window's fields. This touches one field from
 // the current settings under the manager's save path.
 func (a *App) SaveTickerOrder(order []string) error {
-	if a.settingsManager == nil {
-		return fmt.Errorf("settings are not ready")
-	}
-	next, err := config.CloneSettings(a.settingsManager.GetSettings())
-	if err != nil {
-		return err
-	}
-	next.TickerOrder = append([]string(nil), order...)
-	return a.SaveSettings(next)
+	return a.mutateSettings(func(current *config.Settings) error {
+		current.TickerOrder = append([]string(nil), order...)
+		return nil
+	})
 }
 
 // SaveSettings saves settings
@@ -874,6 +855,29 @@ func (a *App) SaveTickerOrder(order []string) error {
 func (a *App) SaveSettings(settings *config.Settings) error {
 	a.settingsMu.Lock()
 	defer a.settingsMu.Unlock()
+	return a.saveSettingsLocked(settings)
+}
+
+// mutateSettings applies one field change to a fresh clone while holding the
+// save lock, so a concurrent full save cannot overwrite it.
+func (a *App) mutateSettings(mutate func(*config.Settings) error) error {
+	if a.settingsManager == nil {
+		return fmt.Errorf("settings are not ready")
+	}
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	current, err := config.CloneSettings(a.settingsManager.GetSettings())
+	if err != nil {
+		return err
+	}
+	if err := mutate(current); err != nil {
+		return err
+	}
+	return a.saveSettingsLocked(current)
+}
+
+// saveSettingsLocked is SaveSettings with the save lock already held.
+func (a *App) saveSettingsLocked(settings *config.Settings) error {
 	a.debugPrint(fmt.Sprintf("SaveSettings called - saving to: %s", a.settingsManager.GetConfigPath()), "app")
 
 	// Debug: Log incoming ticker configs

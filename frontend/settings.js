@@ -209,7 +209,16 @@ function renderTickers(settings) {
     let dragMoved = false;
     tbody.querySelectorAll('tr').forEach((row) => {
         if (!row.dataset.ticker) return; // the "ticker list failed to load" placeholder row
-        row.addEventListener('dragstart', () => { dragRow = row; dragMoved = false; row.classList.add('dragging'); });
+        row.addEventListener('dragstart', (e) => {
+            dragRow = row;
+            dragMoved = false;
+            row.classList.add('dragging');
+            if (e && e.dataTransfer) {
+                // WebKitGTK refuses to start an HTML5 drag without data set.
+                e.dataTransfer.setData('text/plain', row.dataset.ticker || '');
+                e.dataTransfer.effectAllowed = 'move';
+            }
+        });
         row.addEventListener('dragend', () => {
             row.classList.remove('dragging');
             if (dragMoved) markDirty();
@@ -779,7 +788,13 @@ function wireFooter() {
             settings.TickerConfigs[t] = c;
         });
         await App.SaveSettings(settings);
-        const fresh = await App.GetSettings();
+        // A reload failure after a successful save is not a failed reset.
+        let fresh = null;
+        try {
+            fresh = await App.GetSettings();
+        } catch (reloadErr) {
+            console.error('[Settings] Reset saved, but reload failed:', reloadErr);
+        }
         if (fresh) { currentSettings = fresh; renderAll(fresh); }
         clearDirty();
         broadcast(settings);

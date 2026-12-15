@@ -387,6 +387,17 @@ rows were deleted or rewritten by hand).
     archive checkbox keeps its preference while EOD recovery is off. Deferred:
     full task/unit definition comparison and refresh, profile time-label
     settings, and the R19 compression/spool limits.
+  - Command Code platform/UI R23: settings field updates go through one locked
+    clone-mutate-save helper; Windows running-task detection prefers the Task
+    Scheduler API through PowerShell instead of localized `schtasks` text; a
+    missing level-history sample clears the series instead of forward-filling
+    it; Reset and ticker-order saves no longer report a post-save reload failure
+    as a save failure; the main ticker and header polls queue one follow-up and
+    bound their HTTP fetches; `/api/chart-data` sets `no-store`; WebKit drag
+    data is set for ticker reordering; empty/error rows use the full column
+    span. Deferred: aggregate spool/expansion limits, full task/unit definition
+    comparison and refresh, profile time-label settings, and applying runtime
+    ticker lists when a post-save reload fails.
 
 ## Verification
 
@@ -442,6 +453,10 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass (including the new binding); the
   archive pass settled 59/59 and exited 0, `mgt-audit` reported zero warnings,
   the verifier 59/59 and no nonempty WAL remained.
+- R23 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
 
 ## Remaining audit notes
 
