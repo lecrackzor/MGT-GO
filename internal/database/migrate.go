@@ -4,7 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"time"
 )
 
 // MigrateReport summarizes one legacy chart-database migration.
@@ -121,8 +124,12 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 		return rep, fmt.Errorf("verification failed, chart database untouched: %w", err)
 	}
 
-	// Backup, then drop the column.
+	// Backup, then drop the column. A non-empty backup is never overwritten:
+	// a second migration keeps the first rollback copy and writes a sibling.
 	backupPath := chartPath + ".pre-migrate"
+	if info, statErr := os.Stat(backupPath); statErr == nil && info.Size() > 0 {
+		backupPath = fmt.Sprintf("%s.pre-migrate-%d", chartPath, time.Now().Unix())
+	}
 	if err := copyFile(chartPath, backupPath); err != nil {
 		_ = os.Remove(profileTmp)
 		return rep, fmt.Errorf("backup: %w", err)
@@ -419,14 +426,32 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	// Write a synced temp sibling and rename it into place, so a crash or a
+	// short read never leaves a truncated destination as the only rollback.
+	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := out.ReadFrom(in); err != nil {
-		out.Close()
-		_ = os.Remove(dst)
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		cleanup()
 		return err
 	}
-	return out.Close()
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }

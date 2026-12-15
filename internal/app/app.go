@@ -511,6 +511,8 @@ func (a *App) ServiceShutdown() error {
 
 	// Stop date rollover monitor
 	if a.coordinator != nil {
+		// Cancel in-flight batches first so a slow API retry does not hold quit.
+		a.coordinator.Stop()
 		a.coordinator.StopDateRolloverMonitor()
 		a.debugPrint("Date rollover monitor stopped", "system")
 	}

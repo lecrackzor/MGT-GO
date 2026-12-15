@@ -84,6 +84,9 @@ func main() {
 		entries, err := os.ReadDir(folder.path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", folder.path, err)
+			// An unreadable folder is unaudited, not clean; a script must not
+			// see exit 0 for a run that skipped it.
+			problems++
 			continue
 		}
 		for _, entry := range entries {
@@ -394,7 +397,7 @@ func auditProfiles(path, ticker string, folder dayFolder) fileReport {
 			endpoints[ep] = struct{}{}
 		}
 	}
-	if rep.LadderKeyframeMissing, err = missingKeyframes(db, live, fill2); err != nil {
+	if rep.LadderKeyframeMissing, err = missingKeyframes(db, live, fill, fill2); err != nil {
 		rep.Error = err.Error()
 		return rep
 	}
@@ -445,27 +448,40 @@ func endpointsOf(db *sql.DB, table string) ([]string, error) {
 	return out, rows.Err()
 }
 
-// missingKeyframes counts live endpoints and fill2 chains whose delta run has
-// no full ladder within the scan window, so the ladder cannot be rebuilt.
-func missingKeyframes(db *sql.DB, live, fill2 bool) (int, error) {
+// missingKeyframes counts live/fill endpoints and fill2 chains whose delta run
+// has no full ladder within the scan window, so the ladder cannot be rebuilt.
+func missingKeyframes(db *sql.DB, live, fill, fill2 bool) (int, error) {
 	missing := 0
-	if live {
-		eps, err := endpointsOf(db, "endpoint_profile")
+	check := func(table string) error {
+		eps, err := endpointsOf(db, table)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		for _, ep := range eps {
-			ok, err := hasKeyframe(db, ep)
+			ok, err := hasKeyframe(db, table, ep)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			if !ok {
 				missing++
 			}
 		}
+		return nil
+	}
+	if live {
+		if err := check("endpoint_profile"); err != nil {
+			return 0, err
+		}
+	}
+	if fill {
+		// The v1.3.0 fill table has no chain column; its keyframe is the newest
+		// full ladder within the loader's window, exactly like the live table.
+		if err := check("endpoint_profile_fill"); err != nil {
+			return 0, err
+		}
 	}
 	if fill2 {
-		n, err := missingFill2Keyframes(db)
+		n, err := missingFillKeyframes(db, "endpoint_profile_fill2")
 		if err != nil {
 			return 0, err
 		}
@@ -474,9 +490,9 @@ func missingKeyframes(db *sql.DB, live, fill2 bool) (int, error) {
 	return missing, nil
 }
 
-func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
+func hasKeyframe(db *sql.DB, table, endpoint string) (bool, error) {
 	rows, err := db.Query(
-		`SELECT payload FROM endpoint_profile WHERE endpoint = ? ORDER BY timestamp DESC LIMIT ?`,
+		fmt.Sprintf(`SELECT payload FROM %s WHERE endpoint = ? ORDER BY timestamp DESC LIMIT ?`, table),
 		endpoint, ladderScanLimit,
 	)
 	if err != nil {
@@ -505,20 +521,20 @@ func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
 	return scanned == 0, nil
 }
 
-// missingFill2Keyframes counts fill2 chains whose oldest row is a delta. A
-// writer chunk opens each chain with a full ladder and holds at most 41 rows,
-// inside the loader's 42-row window; a chain starting on a delta therefore has
-// no reachable keyframe.
-func missingFill2Keyframes(db *sql.DB) (int, error) {
-	rows, err := db.Query(`
+// missingFillKeyframes counts chains whose oldest row is a delta. A writer
+// chunk opens each chain with a full ladder and holds at most 41 rows, inside
+// the loader's 42-row window; a chain starting on a delta therefore has no
+// reachable keyframe. table is one of the fixed fill table names.
+func missingFillKeyframes(db *sql.DB, table string) (int, error) {
+	rows, err := db.Query(fmt.Sprintf(`
 		SELECT f.endpoint, f.chain, f.payload
-		FROM endpoint_profile_fill2 f
+		FROM %s f
 		JOIN (
 			SELECT endpoint, chain, MIN(timestamp) AS first_ts
-			FROM endpoint_profile_fill2
+			FROM %s
 			GROUP BY endpoint, chain
 		) m ON f.endpoint = m.endpoint AND f.chain = m.chain AND f.timestamp = m.first_ts
-	`)
+	`, table, table))
 	if err != nil {
 		return 0, err
 	}
@@ -533,7 +549,7 @@ func missingFill2Keyframes(db *sql.DB) (int, error) {
 		}
 		delta, err := payloadIsDelta(payload)
 		if err != nil {
-			return 0, fmt.Errorf("fill2 %s/%d: %w", endpoint, chain, err)
+			return 0, fmt.Errorf("%s %s/%d: %w", table, endpoint, chain, err)
 		}
 		if delta {
 			missing++

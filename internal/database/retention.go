@@ -89,7 +89,10 @@ func PruneOldDays(dataDir string, keepDays int, now time.Time) ([]string, error)
 			continue
 		}
 		full := filepath.Join(parent, entry.Name())
-		if !strings.HasPrefix(filepath.Clean(full), filepath.Clean(parent)+string(os.PathSeparator)) {
+		// filepath.Dir handles a relative root (".") and a filesystem root
+		// ("/", "C:\") correctly; comparing string prefixes rejected every
+		// candidate for those roots and silently disabled retention.
+		if filepath.Dir(full) != filepath.Clean(parent) {
 			continue
 		}
 		if err := os.RemoveAll(full); err != nil {

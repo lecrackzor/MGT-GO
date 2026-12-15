@@ -109,9 +109,16 @@ func (rlt *RateLimitTracker) HandleRateLimitError(retryAfter float64) {
 
 	currentTime := float64(time.Now().Unix())
 	rlt.isRateLimited = true
+	// A concurrent 429 must never shorten an active backoff: keep the latest
+	// (farthest) retry time across every branch.
+	advance := func(proposed float64) {
+		if proposed > rlt.retryAfter {
+			rlt.retryAfter = proposed
+		}
+	}
 
 	if retryAfter > 0 {
-		rlt.retryAfter = currentTime + retryAfter
+		advance(currentTime + retryAfter)
 		return
 	}
 	// Fall back to the earliest reset any bucket advertised.
@@ -122,11 +129,11 @@ func (rlt *RateLimitTracker) HandleRateLimitError(retryAfter float64) {
 		}
 	}
 	if earliest > 0 {
-		rlt.retryAfter = earliest
+		advance(earliest)
 		return
 	}
 	// Default: wait 60 seconds if we don't know when to retry
-	rlt.retryAfter = currentTime + 60.0
+	advance(currentTime + 60.0)
 }
 
 // IsRateLimited checks if we're currently rate limited

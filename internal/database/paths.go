@@ -21,13 +21,13 @@ func DataRoot(dataDir string) string {
 		dataDir = "Tickers"
 	}
 	if filepath.IsAbs(dataDir) {
-		return dataDir
+		return filepath.Clean(dataDir)
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return dataDir
+		return filepath.Clean(dataDir)
 	}
-	return dataRootForExecutable(dataDir, exe)
+	return filepath.Clean(dataRootForExecutable(dataDir, exe))
 }
 
 // dataRootForExecutable makes a relative data root follow the installed binary

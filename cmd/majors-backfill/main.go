@@ -48,6 +48,11 @@ func main() {
 		fatal("ninja_api_key is not set in %s", path)
 	}
 	settings = selectTickers(settings, *tickersFlag)
+	// The manual harvest is not the automatic EOD recovery; a deployment with
+	// EODBackfillEnabled=false must still be able to run it on demand.
+	manual := *settings
+	manual.EODBackfillEnabled = true
+	settings = &manual
 	tickers := config.GetEnabledTickers(settings.TickerConfigs)
 	sort.Strings(tickers)
 	if len(tickers) == 0 {

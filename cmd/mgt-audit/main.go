@@ -117,6 +117,9 @@ type Report struct {
 type DayReport struct {
 	Date  string       `json:"date"`
 	Files []FileReport `json:"files"`
+	// Error records a folder that could not be read. It is a warning, not an
+	// empty folder: the day was not audited.
+	Error string `json:"error,omitempty"`
 	// hasAnyDB records that the folder held a chart or profile database before
 	// the --ticker filter. A filtered-out day is not an empty folder.
 	hasAnyDB bool
@@ -398,16 +401,16 @@ func buildSummary(days []DayReport) Summary {
 	noDB := make([]string, 0)
 
 	for _, day := range days {
-		if !day.hasAnyDB && len(day.Files) == 0 {
+		if day.Error == "" && !day.hasAnyDB && len(day.Files) == 0 {
 			noDB = append(noDB, day.Date)
 			continue
 		}
-		if len(day.Files) == 0 {
+		if day.Error == "" && len(day.Files) == 0 {
 			// Every database in this folder was filtered out by --ticker; the
 			// folder is not empty.
 			continue
 		}
-		dayWarn := false
+		dayWarn := day.Error != ""
 		// A basis that jumped is a warning too: it means the futures contract
 		// probably rolled and the derived series needs a second look.
 		for _, b := range day.Basis {
@@ -582,6 +585,7 @@ func auditDay(folder dayFolder, want func(string) bool) DayReport {
 	day := DayReport{Date: folder.dateS, Files: []FileReport{}, dir: folder.path}
 	entries, err := os.ReadDir(folder.path)
 	if err != nil {
+		day.Error = err.Error()
 		return day
 	}
 	for _, entry := range entries {
@@ -1036,7 +1040,17 @@ func auditProfiles(path, ticker string) FileReport {
 	}
 	sort.Strings(rep.Endpoints)
 	if live {
-		n, err := missingKeyframes(db)
+		n, err := missingKeyframes(db, "endpoint_profile")
+		if err != nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		rep.KeyframeMissing += n
+	}
+	if fill {
+		// The legacy fill table has no chain column; use the per-endpoint
+		// newest-window check the live table uses.
+		n, err := missingKeyframes(db, "endpoint_profile_fill")
 		if err != nil {
 			rep.Error = err.Error()
 			return rep
@@ -1044,7 +1058,7 @@ func auditProfiles(path, ticker string) FileReport {
 		rep.KeyframeMissing += n
 	}
 	if fill2 {
-		n, err := missingFill2Keyframes(db)
+		n, err := missingFillKeyframes(db, "endpoint_profile_fill2")
 		if err != nil {
 			rep.Error = err.Error()
 			return rep
@@ -1120,14 +1134,14 @@ func endpointNames(db *sql.DB, table string) ([]string, error) {
 
 // missingKeyframes counts live endpoints whose newest ladderScanLimit rows are
 // all deltas, so the ladder cannot be rebuilt.
-func missingKeyframes(db *sql.DB) (int, error) {
-	eps, err := endpointNames(db, "endpoint_profile")
+func missingKeyframes(db *sql.DB, table string) (int, error) {
+	eps, err := endpointNames(db, table)
 	if err != nil {
 		return 0, err
 	}
 	missing := 0
 	for _, ep := range eps {
-		ok, err := hasKeyframe(db, ep)
+		ok, err := hasKeyframe(db, table, ep)
 		if err != nil {
 			return 0, err
 		}
@@ -1138,9 +1152,9 @@ func missingKeyframes(db *sql.DB) (int, error) {
 	return missing, nil
 }
 
-func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
+func hasKeyframe(db *sql.DB, table, endpoint string) (bool, error) {
 	rows, err := db.Query(
-		`SELECT payload FROM endpoint_profile WHERE endpoint = ? ORDER BY timestamp DESC LIMIT ?`,
+		fmt.Sprintf(`SELECT payload FROM %s WHERE endpoint = ? ORDER BY timestamp DESC LIMIT ?`, table),
 		endpoint, ladderScanLimit,
 	)
 	if err != nil {
@@ -1172,16 +1186,16 @@ func hasKeyframe(db *sql.DB, endpoint string) (bool, error) {
 // writer chunk opens each chain with a full ladder and holds at most 41 rows,
 // inside the loader's 42-row window; a chain starting on a delta therefore has
 // no reachable keyframe.
-func missingFill2Keyframes(db *sql.DB) (int, error) {
-	rows, err := db.Query(`
+func missingFillKeyframes(db *sql.DB, table string) (int, error) {
+	rows, err := db.Query(fmt.Sprintf(`
 		SELECT f.endpoint, f.chain, f.payload
-		FROM endpoint_profile_fill2 f
+		FROM %s f
 		JOIN (
 			SELECT endpoint, chain, MIN(timestamp) AS first_ts
-			FROM endpoint_profile_fill2
+			FROM %s
 			GROUP BY endpoint, chain
 		) m ON f.endpoint = m.endpoint AND f.chain = m.chain AND f.timestamp = m.first_ts
-	`)
+	`, table, table))
 	if err != nil {
 		return 0, err
 	}

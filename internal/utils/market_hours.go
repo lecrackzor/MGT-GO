@@ -156,8 +156,10 @@ func NextSessionOpen(now time.Time) time.Time {
 		if IsWeekend(day) || IsFullMarketClosure(day) {
 			continue
 		}
-		open, closeAt := MarketOpenCloseTimes(day)
-		if i == 0 && !now.Before(closeAt) {
+		open, _ := MarketOpenCloseTimes(day)
+		// "At or after now": during the session today's 9:30 is already past.
+		// Only skip it once now is after the open; equality still returns it.
+		if i == 0 && now.After(open) {
 			continue
 		}
 		return open
@@ -433,6 +435,11 @@ func computedClosure(year int, month time.Month, day int) (time.Time, bool) {
 			return time.Date(year, 1, 1, 0, 0, 0, 0, MARKET_TIMEZONE), true // no observance: the day itself
 		}
 		return observedWeekday(year, 1, 1), true
+	}
+	// New Year's Day observed when Jan 1 is a Sunday (Jan 2). A Saturday Jan 1
+	// has no Friday observance and is handled by the exact-date branch above.
+	if obs := observedWeekday(year, 1, 1); obs.Year() == year && obs.Day() != 1 && obs.Month() == month && obs.Day() == day {
+		return obs, true
 	}
 	// MLK Day: 3rd Monday of January.
 	if month == time.January && day == nthWeekday(year, time.January, time.Monday, 3) {

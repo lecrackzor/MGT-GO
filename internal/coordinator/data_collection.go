@@ -40,6 +40,8 @@ type DataCollectionCoordinator struct {
 	currentMarketDate   time.Time                     // Track current market date for rollover detection
 	dateMonitorStopChan chan struct{}                 // Channel to stop date monitor
 	dateMonitorWg       sync.WaitGroup                // Wait group for date monitor goroutine
+	lifeCtx             context.Context               // canceled by Stop to abort in-flight batches
+	lifeCancel          context.CancelFunc
 
 	// ladderMu guards the per-ticker time of the last ladder-only endpoint poll,
 	// so ladders are fetched on their own slower cadence while chart scalars
@@ -139,6 +141,7 @@ func NewDataCollectionCoordinator(
 ) *DataCollectionCoordinator {
 	tickers := make([]string, len(enabledTickers))
 	copy(tickers, enabledTickers)
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &DataCollectionCoordinator{
 		querySystem:         querySystem,
 		dataWriter:          dataWriter,
@@ -150,8 +153,18 @@ func NewDataCollectionCoordinator(
 		perTickerScheduler:  nil, // Will be set by app.go after scheduler is created
 		currentMarketDate:   utils.GetMarketDate(),
 		dateMonitorStopChan: nil, // Will be created when monitor starts
+		lifeCtx:             lifeCtx,
+		lifeCancel:          lifeCancel,
 		lastLadderFetch:     make(map[string]time.Time),
 		ingest:              newIngestStats(),
+	}
+}
+
+// Stop cancels the lifecycle context used by in-flight batches, so shutdown
+// does not wait out API retry delays.
+func (dcc *DataCollectionCoordinator) Stop() {
+	if dcc != nil && dcc.lifeCancel != nil {
+		dcc.lifeCancel()
 	}
 }
 
@@ -353,7 +366,13 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 
 	// One 429 cancels the rest of this wave. A call already inside Do stops
 	// with the context; later batches still wait out the limiter backoff.
-	ctx, cancel := context.WithCancel(context.Background())
+	// The lifecycle context also cancels the wave on shutdown, so a slow API
+	// retry cannot hold quit for its full timeout.
+	base := dcc.lifeCtx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithCancel(base)
 	defer cancel()
 
 	// Execute queries in parallel, bounded globally so every ticker batch

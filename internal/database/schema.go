@@ -40,8 +40,8 @@ func (sm *SchemaManager) EnsureTable(scalarFields []string) error {
 	// Add missing columns
 	for _, field := range scalarFields {
 		sanitized := sanitizeFieldName(field)
-		if sanitized == "timestamp" || sanitized == "profiles_blob" {
-			continue // Skip base columns
+		if sanitized == "" || sanitized == "timestamp" || sanitized == "profiles_blob" {
+			continue // Skip base columns and unusable names
 		}
 
 		if !existingColumns[sanitized] {
@@ -132,5 +132,45 @@ func sanitizeFieldName(field string) string {
 		}
 	}
 
+	// A vendor key that sanitizes to a SQL keyword would be interpolated
+	// unquoted into DDL/DML and break every write. Prefix it so every read and
+	// write path derives the same safe column name.
+	if sqliteReserved[strings.ToUpper(sanitized)] {
+		sanitized = "_" + sanitized
+	}
+
 	return sanitized
+}
+
+// sqliteReserved lists words that cannot be used as an unquoted identifier.
+// The column builders interpolate sanitized names, so they must not collide.
+var sqliteReserved = map[string]bool{
+	"ABORT": true, "ACTION": true, "ADD": true, "AFTER": true, "ALL": true,
+	"ALTER": true, "ANALYZE": true, "AND": true, "AS": true, "ASC": true,
+	"ATTACH": true, "AUTOINCREMENT": true, "BEFORE": true, "BEGIN": true,
+	"BETWEEN": true, "BY": true, "CASCADE": true, "CASE": true, "CAST": true,
+	"CHECK": true, "COLLATE": true, "COLUMN": true, "COMMIT": true,
+	"CONFLICT": true, "CONSTRAINT": true, "CREATE": true, "CROSS": true,
+	"CURRENT_DATE": true, "CURRENT_TIME": true, "CURRENT_TIMESTAMP": true,
+	"DATABASE": true, "DEFAULT": true, "DEFERRABLE": true, "DEFERRED": true,
+	"DELETE": true, "DESC": true, "DETACH": true, "DISTINCT": true, "DROP": true,
+	"EACH": true, "ELSE": true, "END": true, "ESCAPE": true, "EXCEPT": true,
+	"EXCLUSIVE": true, "EXISTS": true, "EXPLAIN": true, "FAIL": true, "FOR": true,
+	"FOREIGN": true, "FROM": true, "FULL": true, "GLOB": true, "GROUP": true,
+	"HAVING": true, "IF": true, "IGNORE": true, "IMMEDIATE": true, "IN": true,
+	"INDEX": true, "INDEXED": true, "INITIALLY": true, "INNER": true,
+	"INSERT": true, "INSTEAD": true, "INTERSECT": true, "INTO": true, "IS": true,
+	"ISNULL": true, "JOIN": true, "KEY": true, "LEFT": true, "LIKE": true,
+	"LIMIT": true, "MATCH": true, "NATURAL": true, "NO": true, "NOT": true,
+	"NOTNULL": true, "NULL": true, "OF": true, "OFFSET": true, "ON": true,
+	"OR": true, "ORDER": true, "OUTER": true, "PLAN": true, "PRAGMA": true,
+	"PRIMARY": true, "QUERY": true, "RAISE": true, "RECURSIVE": true,
+	"REFERENCES": true, "REGEXP": true, "REINDEX": true, "RELEASE": true,
+	"RENAME": true, "REPLACE": true, "RESTRICT": true, "RIGHT": true,
+	"ROLLBACK": true, "ROW": true, "ROWS": true, "SAVEPOINT": true,
+	"SELECT": true, "SET": true, "TABLE": true, "TEMP": true, "TEMPORARY": true,
+	"THEN": true, "TO": true, "TRANSACTION": true, "TRIGGER": true, "UNION": true,
+	"UNIQUE": true, "UPDATE": true, "USING": true, "VACUUM": true,
+	"VALUES": true, "VIEW": true, "VIRTUAL": true, "WHEN": true, "WHERE": true,
+	"WITH": true, "WITHOUT": true,
 }

@@ -326,6 +326,17 @@ rows were deleted or rewritten by hand).
     its out-of-session count; the audit summary counts profile-file errors; the
     writer publishes its data directory inside the settings lock. Streaming
     the trim-endpoint reconstruction remains open (memory only, not data loss).
+  - Command Code broad R16: data roots are cleaned so a trailing separator no
+    longer moves day folders inside the root; retention accepts relative and
+    root-level roots; reserved or empty vendor keys can no longer emit invalid
+    SQL; coordinator shutdown cancels in-flight batches instead of waiting out
+    API retries; an observed New Year's Monday is a closure; the manual majors
+    harvest ignores the EOD-disabled gate; a short concurrent 429 cannot shorten
+    an active backoff; the migration backup is synced, atomic and never
+    clobbers a non-empty copy; unreadable day folders count as audit problems;
+    keyframe audits now include the legacy fill table (per-endpoint window,
+    since it has no chain column); `NextSessionOpen` skips today's past open
+    during the session.
 
 ## Verification
 
@@ -361,6 +372,10 @@ rows were deleted or rewritten by hand).
   The profile-cache timing test now checks that a cached replay is at least 2x
   faster than an uncached rebuild instead of an absolute floor that failed on a
   loaded host.
+- R16 gate (2026-12-15): full Go and race tests, vet/gofmt, 62 frontend node
+  tests and the Windows cross-build pass; `mgt-audit` reports zero warnings and
+  `dbcheck` zero problems on 2026-12-14 (the legacy fill table is now checked
+  per endpoint); the archive pass settled 59/59 and the verifier 59/59.
 
 ## Remaining audit notes
 
