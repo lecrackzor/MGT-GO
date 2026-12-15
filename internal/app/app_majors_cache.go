@@ -47,7 +47,7 @@ func (a *App) cachedHistoricalMajors(key string) ([]api.HistMajor, bool) {
 	}
 	now := time.Now()
 	if entry.negative && now.Sub(entry.negativeAt) < majorsNegativeTTL {
-		return nil, true
+		return append([]api.HistMajor(nil), entry.samples...), true
 	}
 	if !entry.retryAt.IsZero() && now.Before(entry.retryAt) {
 		// A recent failure is backing off; do not start another request.
@@ -138,8 +138,11 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 	}
 	now := time.Now()
 	if entry.negative && now.Sub(entry.negativeAt) < majorsNegativeTTL {
+		// The feed said it does not carry this session; serve any samples we
+		// already cached instead of discarding them during the negative TTL.
+		cached := append([]api.HistMajor(nil), entry.samples...)
 		a.majorsMu.Unlock()
-		return nil, nil
+		return cached, nil
 	}
 	if !entry.retryAt.IsZero() && now.Before(entry.retryAt) {
 		// A recent fetch failed transiently. Serve cached samples if there are
@@ -228,7 +231,9 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 		// minutes. A rate limit, 5xx or network failure keeps any cached
 		// samples and retries after a short backoff instead of hiding the
 		// ticker for ten minutes (or hammering the feed every chart poll).
-		if len(entry.samples) == 0 && majorsNotCarried(err) {
+		if majorsNotCarried(err) {
+			// Remember an explicit "not carried" even when older samples are
+			// cached; otherwise a 400/404 after a cache hit retries every 15 s.
 			entry.negative = true
 			entry.negativeAt = completed
 		}

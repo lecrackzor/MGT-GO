@@ -341,6 +341,11 @@ func (m *Manager) configureArchiveSpool(settings *config.Settings) {
 		return
 	}
 	dir := filepath.Join(database.DataRoot(settings.DataDirectory), ".spool")
+	if info, statErr := os.Lstat(dir); statErr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
+		m.log("backfill", "archive spool path %s is not a real directory; using system temp", dir)
+		m.client.SetArchiveSpoolDir("")
+		return
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		m.log("backfill", "archive spool directory %s unavailable; using system temp: %v", dir, err)
 		m.client.SetArchiveSpoolDir("")
@@ -355,6 +360,9 @@ func (m *Manager) configureArchiveSpool(settings *config.Settings) {
 // cutoff is far beyond the 10-minute request bound so an active download can
 // never be removed.
 func (m *Manager) cleanArchiveSpool(dir string) {
+	if info, statErr := os.Lstat(dir); statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -971,7 +979,10 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	budget := settings.IntradayFillMaxRequestsPerCategory
 	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
 	if err != nil {
-		return err
+		// A corrupt/unreadable profile DB must not block chart-scalar
+		// recovery; treat coverage as empty (ladder writes are idempotent).
+		m.log("backfill", "live profile coverage for %s on %s: %v", ticker, date.Format("2006-01-02"), err)
+		liveByEndpoint = map[string][]float64{}
 	}
 
 	scalars := make(map[float64]map[string]interface{})
@@ -1695,7 +1706,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	profilePath := database.ProfileDBPath(database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill"))
 	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
 	if err != nil {
-		return fail(err)
+		// A corrupt profile DB must not abandon a recoverable archive day.
+		m.log("backfill", "live profile coverage for %s on %s: %v", ticker, date.Format("2006-01-02"), err)
+		liveByEndpoint = map[string][]float64{}
 	}
 
 	scalars := make(map[float64]map[string]interface{})

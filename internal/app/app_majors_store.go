@@ -126,6 +126,17 @@ func (a *App) syncMajorLevels(ctx context.Context, ticker string, date time.Time
 	if settings == nil || strings.TrimSpace(settings.NinjaAPIKey) == "" {
 		return backfill.MajorsResult{}, backfill.ErrMajorsNoKey
 	}
+	// Check pending bars before spending a Ninja feed request; a fully filled
+	// ticker-day must not fetch just to discover it has nothing to write.
+	if a.dataLoader != nil {
+		pending, err := a.dataLoader.LoadBarsMissingMajorLevels(ticker, date)
+		if err != nil {
+			return backfill.MajorsResult{}, err
+		}
+		if len(pending) == 0 {
+			return backfill.MajorsResult{}, nil
+		}
+	}
 	start, end := usSessionBounds(date)
 	samples, err := a.historicalMajors(ctx, settings.NinjaAPIKey, ticker, date, start, end)
 	if err != nil {

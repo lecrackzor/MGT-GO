@@ -180,13 +180,13 @@ func (a *App) backfillLoop(ctx context.Context) {
 		} else {
 			if plan.RunCatchUp {
 				a.backfillManager.CatchUp(ctx)
-				// After the archive catch-up, top up the historical major levels
-				// for any recent session that still has empty columns. The feed
-				// keeps only a few days, so a backlog has to be taken while it is
-				// still served; the ledger stops the sweep from asking for a
-				// settled day again.
-				a.backfillManager.FillMajorsCatchUp(ctx)
 			}
+			// Top up historical major levels on every unpaused iteration. The
+			// leader's date-keyed interval gate decides whether it actually
+			// runs, so a transient/no-key abort at startup is retried later
+			// instead of waiting for the next restart. The feed keeps only a
+			// few days, so a backlog has to be taken while it is still served.
+			a.backfillManager.FillMajorsCatchUp(ctx)
 			now := time.Now()
 			// CatchUp already attempted the same archive session in this
 			// iteration. Running RunEODIfDue immediately after it would make a

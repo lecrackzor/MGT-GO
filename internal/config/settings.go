@@ -394,6 +394,27 @@ func (sm *SettingsManager) SaveSettingsWithOptions(settings *Settings, saveAPIKe
 			delete(saveSettings.TickerConfigs, ticker)
 		}
 	}
+	// Apply the same normalization LoadSettings applies, so the published
+	// snapshot used after a failed post-save reload has the effective values.
+	if saveSettings.IntradayFillMaxRequestsPerCategory <= 0 {
+		saveSettings.IntradayFillMaxRequestsPerCategory = 8
+	}
+	if saveSettings.EODMaxLadderMB <= 0 {
+		saveSettings.EODMaxLadderMB = DefaultEODMaxLadderMB
+	}
+	if saveSettings.MinFreeGB < 0 {
+		saveSettings.MinFreeGB = 0
+	}
+	if saveSettings.AssumedLimitPerMin <= 0 {
+		saveSettings.AssumedLimitPerMin = DefaultAssumedLimitPerMin
+	}
+	if saveSettings.MaxSampleAgeSeconds <= 0 {
+		saveSettings.MaxSampleAgeSeconds = DefaultMaxSampleAgeSeconds
+	}
+	if len(saveSettings.APISubscriptionTiers) == 0 {
+		saveSettings.APISubscriptionTiers = []string{"classic"}
+	}
+	saveSettings.NinjaAPIKey = strings.TrimSpace(saveSettings.NinjaAPIKey)
 	saveSettings.EODBackfillTime = normalizeArchiveTaskTime(saveSettings.EODBackfillTime)
 	saveSettings.ArchiveTaskTime = normalizeArchiveTaskTime(saveSettings.ArchiveTaskTime)
 

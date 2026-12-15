@@ -267,14 +267,15 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 		if file.FileInfo().IsDir() {
 			continue
 		}
-		// Refuse an entry belonging to another ticker: its rows would be
-		// merged into the requested ticker's day.
+		// Refuse an entry belonging to another ticker (or with no ticker path):
+		// its rows would be merged into the requested ticker's day.
 		rawParts := strings.Split(strings.ReplaceAll(file.Name, "\\", "/"), "/")
-		if len(rawParts) >= 4 {
-			entryTicker := strings.ToLower(strings.TrimSpace(rawParts[len(rawParts)-4]))
-			if entryTicker != "" && !strings.EqualFold(entryTicker, ticker) {
-				continue
-			}
+		if len(rawParts) < 4 {
+			continue
+		}
+		entryTicker := strings.ToLower(strings.TrimSpace(rawParts[len(rawParts)-4]))
+		if entryTicker == "" || !strings.EqualFold(entryTicker, ticker) {
+			continue
 		}
 		pkg, category, ok := archivePathParts(file.Name)
 		if !ok {
@@ -320,6 +321,13 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 // keeps it off a RAM-backed /tmp as well.
 func spoolToTempFile(dir string, body io.Reader, max int64) (*os.File, int64, error) {
 	if dir != "" {
+		if info, err := os.Lstat(dir); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil, 0, fmt.Errorf("archive spool directory %s is not a real directory", dir)
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, 0, fmt.Errorf("archive spool directory: %w", err)
+		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, 0, fmt.Errorf("archive spool directory: %w", err)
 		}

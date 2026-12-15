@@ -132,14 +132,44 @@ func (g *recoveryGate) Status() RecoveryPauseInfo {
 
 func (g *recoveryGate) writeMarker(dataDir string) {
 	path := recoveryPausePath(dataDir)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
 	raw, err := json.MarshalIndent(g.info, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(path, raw, 0o644)
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	// Atomic replacement: a crash must not leave a torn pause marker, and a
+	// pre-created symlink must not redirect the write.
+	tmp, err := os.CreateTemp(dir, ".recovery-paused-*.tmp")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+	}
 }
 
 func (g *recoveryGate) removeMarker(dataDir string) {

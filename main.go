@@ -157,6 +157,9 @@ func main() {
 
 		// Handle frontend logging endpoint - allows frontend to log to backend terminal and log file
 		if r.URL.Path == "/api/frontend-log" && r.Method == "POST" {
+			if !requireJSONSameOrigin(w, r) {
+				return
+			}
 			var logData struct {
 				Level   string `json:"level"`
 				Message string `json:"message"`

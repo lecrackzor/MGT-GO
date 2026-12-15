@@ -490,6 +490,18 @@ rows were deleted or rewritten by hand).
     budgets, platform command timeouts, task/unit definition refresh,
     binding/chart poll timeouts, profile time labels, standalone full reload,
     and market-hours refresh.
+  - Command Code broad R32: `/api/frontend-log` requires JSON and same-origin;
+    save normalization is applied before publishing the snapshot; an unreadable
+    profile-coverage read no longer blocks chart recovery; an explicit majors
+    "not carried" negative-caches even with cached samples and serves those
+    samples; `.spool` symlinks are refused; the pause marker is atomic and
+    symlink-safe; legacy JSON chmod skips symlinks; archive entries require a
+    non-empty matching ticker path; majors catch-up runs every unpaused loop
+    iteration under its interval gate; `syncMajorLevels` checks pending bars
+    before fetching. Deferred: `CompleteSetup` serialization, expansion/spool
+    budgets, platform command timeouts, task definition refresh, binding/chart
+    poll timeouts, profile time labels, standalone full reload, market-hours
+    refresh, and trim/migration online guards.
 
 ## Verification
 
@@ -587,6 +599,10 @@ rows were deleted or rewritten by hand).
 - R33 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass (frontend/app settings path only;
   archive data untouched).
+- R32 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
 
 ## Remaining audit notes
 
