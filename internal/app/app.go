@@ -98,7 +98,7 @@ type App struct {
 	majorsMu     sync.Mutex
 	majorsCache  map[string]*majorsEntry
 	majorsErr    map[string]error
-	majorsStored map[string]uint64 // sample hash last stored per cache key
+	majorsStored map[string]string // sample+row fingerprint last stored per cache key
 	// majorsFetch overrides the client call in tests; nil uses apiClient.
 	majorsFetch func(ctx context.Context, apiKey, ticker string, start, end int64) ([]api.HistMajor, error)
 }

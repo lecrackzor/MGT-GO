@@ -133,8 +133,13 @@ function setAppStatus(message, isError) {
     status.style.color = isError ? '#f44336' : '';
 }
 
+// In-memory parsed settings cache; loadSettingsFromCache is called per cell
+// per ticker on every 1 s table update and must not hit localStorage/JSON each time.
+let inMemorySettingsCache = null;
+
 // Load settings from localStorage cache
 function loadSettingsFromCache() {
+    if (inMemorySettingsCache !== null) return inMemorySettingsCache;
     try {
         const cached = localStorage.getItem(SETTINGS_CACHE_KEY);
         if (cached) {
@@ -143,11 +148,13 @@ function loadSettingsFromCache() {
             if (redacted.changed) {
                 localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(redacted.entry));
             }
-            return redacted.entry;
+            inMemorySettingsCache = redacted.entry;
+            return inMemorySettingsCache;
         }
     } catch (error) {
         console.warn('[Settings Cache] Failed to load from cache:', error);
     }
+    inMemorySettingsCache = null;
     return null;
 }
 
@@ -159,6 +166,7 @@ function saveSettingsToCache(settings) {
             lastUpdated: new Date().toISOString()
         };
         localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(cacheData));
+        inMemorySettingsCache = cacheData;
     } catch (error) {
         console.warn('[Settings Cache] Failed to save to cache:', error);
     }
@@ -693,6 +701,7 @@ async function connectToBackend() {
             // Clear any cached settings from previous installations
             try {
                 localStorage.removeItem(SETTINGS_CACHE_KEY);
+                inMemorySettingsCache = null;
             } catch (e) {
                 console.warn('[Connect] Failed to clear cached settings:', e);
             }

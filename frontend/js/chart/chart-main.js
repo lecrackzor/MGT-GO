@@ -1205,7 +1205,27 @@ function captureWindow() {
         let chartAppliedPointCount = 0;
         
         // Function to update chart with data
-            async function updateChart() {
+        // Single-flight update: a fixed 1.5 s timer must not overlap a slow
+        // request; a poll or date change during the fetch queues one follow-up.
+        let chartUpdateInFlight = false;
+        let chartUpdateQueued = false;
+        async function updateChart() {
+            if (chartUpdateInFlight) {
+                chartUpdateQueued = true;
+                return;
+            }
+            chartUpdateInFlight = true;
+            try {
+                await performChartUpdate();
+            } finally {
+                chartUpdateInFlight = false;
+                if (chartUpdateQueued) {
+                    chartUpdateQueued = false;
+                    updateChart();
+                }
+            }
+        }
+        async function performChartUpdate() {
             const myUpdateId = ++chartUpdateId;
             try {
                 statusEl.textContent = 'Loading data...';

@@ -10,7 +10,7 @@ func TestWriterHealthClearsWriteErrorsOnCommit(t *testing.T) {
 	if got := dw.WriterHealthSnapshot().WriteErrors["SPX"]; got != 1 {
 		t.Fatalf("writeErrors = %d, want 1", got)
 	}
-	dw.recordCommitted("SPX", []*PendingWrite{{Timestamp: 100}})
+	dw.recordCommitted("SPX", []*PendingWrite{{Timestamp: 100, Scalars: map[string]interface{}{"spot": 6000.0}}})
 	h := dw.WriterHealthSnapshot()
 	if len(h.WriteErrors) != 0 {
 		t.Fatalf("writeErrors after commit = %v, want cleared", h.WriteErrors)

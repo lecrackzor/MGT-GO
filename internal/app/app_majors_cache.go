@@ -321,6 +321,9 @@ func (a *App) pruneMajorsCacheLocked() {
 	if oldestKey != "" {
 		delete(a.majorsCache, oldestKey)
 		delete(a.majorsErr, oldestKey)
+		if a.majorsStored != nil {
+			delete(a.majorsStored, oldestKey)
+		}
 	}
 }
 

@@ -557,6 +557,19 @@ rows were deleted or rewritten by hand).
     --apply stages copies beside the source and resolves symlinked --out; a
     non-zip archive carrying ladders now fails instead of dropping them; and
     the profile-head cache evicts only rolled-off date folders.
+  - Command Code broad R37: the majors store dedupe now includes the chart
+    row-set fingerprint and records only after a store leaves nothing pending
+    (and clears with cache eviction); PlannedEndpoints returns an empty plan
+    instead of unauthorized classic_zero when every plot is hidden for a
+    State/Orderflow account; profile-only samples no longer advance
+    lastCommitted or clear write errors; live chart polling is single-flight
+    with one queued follow-up; and the main table caches parsed settings in
+    memory instead of re-reading localStorage per cell per tick. Deferred:
+    expansion/spool budgets, online trim/migration guards, CompleteSetup
+    serialization, same-timestamp majors refresh/flight snapshots, platform
+    command timeouts, log O_NOFOLLOW, migration lock/orphan-backup marker,
+    per-field ledger merge, Windows absolute roots, multi-entry prior cache,
+    and intraday transaction batching.
 
 ## Verification
 
@@ -676,6 +689,11 @@ rows were deleted or rewritten by hand).
 - R36 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
   tests and the Windows cross-build pass; binary rebuilt with
   `v1.3.0-175-gddeeef3-dirty`, the archive pass exited 0 with 59 tickers
+  settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
+  59/59 with zero problems and no nonempty WAL remained.
+- R37 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
+  tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-176-g6e40a68-dirty`, the archive pass exited 0 with 59 tickers
   settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
   59/59 with zero problems and no nonempty WAL remained.
 

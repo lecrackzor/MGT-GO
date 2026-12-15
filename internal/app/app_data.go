@@ -200,20 +200,15 @@ func (a *App) applyHistoricalMajors(key, ticker string, date time.Time, result m
 	call, put := alignHistoricalMajors(times, samples)
 	result["major_call_gamma"] = mergeMajorLevels(seriesOf(result["major_call_gamma"], len(times)), call)
 	result["major_put_gamma"] = mergeMajorLevels(seriesOf(result["major_put_gamma"], len(times)), put)
-	sampleHash := majorsSamplesHash(samples)
+	fingerprint := fmt.Sprintf("%x:%x", majorsSamplesHash(samples), majorsRowsHash(times))
 	a.majorsMu.Lock()
-	sameSamples := a.majorsStored != nil && a.majorsStored[key] == sampleHash
+	sameState := a.majorsStored != nil && a.majorsStored[key] == fingerprint
 	a.majorsMu.Unlock()
-	if sameSamples {
-		// The cached samples are unchanged and were already stored. Skip the
-		// pending-bars DB check on every chart poll of a fixed historical day.
+	if sameState {
+		// Same samples and same chart rows were already stored with nothing
+		// pending; skip the DB check on the next poll.
 		return
 	}
-	// Store what the feed gave us. A chart is the only way some days are
-	// ever drawn, and the feed forgets a session, so this is the one chance to
-	// keep the levels for that day.
-	// The write below touches the DB; register it with the shutdown wait group
-	// so a chart poll in flight during ServiceShutdown cannot race the closes.
 	if !a.addBackground() {
 		return
 	}
@@ -223,9 +218,13 @@ func (a *App) applyHistoricalMajors(key, ticker string, date time.Time, result m
 	} else {
 		a.majorsMu.Lock()
 		if a.majorsStored == nil {
-			a.majorsStored = make(map[string]uint64)
+			a.majorsStored = make(map[string]string)
 		}
-		a.majorsStored[key] = sampleHash
+		if stored.Pending == 0 {
+			a.majorsStored[key] = fingerprint
+		} else {
+			delete(a.majorsStored, key)
+		}
 		a.majorsMu.Unlock()
 		if stored.Filled > 0 {
 			a.debugPrint(fmt.Sprintf("GetChartData: stored %d major level row(s) for %s on %s", stored.Filled, ticker, date.Format("2006-01-02")), "app")
@@ -248,6 +247,25 @@ func majorsSamplesHash(samples []api.HistMajor) uint64 {
 		mix(uint64(s.Timestamp))
 		mix(math.Float64bits(s.Call))
 		mix(math.Float64bits(s.Put))
+	}
+	return h
+}
+
+// majorsRowsHash fingerprints the chart row set so newly arrived or recovered
+// bars invalidate the dedupe state even when the feed samples are unchanged.
+func majorsRowsHash(times database.ChartSeries) uint64 {
+	h := uint64(14695981039346656037)
+	mix := func(v uint64) {
+		for i := 0; i < 8; i++ {
+			h ^= v & 0xff
+			h *= 1099511628211
+			v >>= 8
+		}
+	}
+	mix(uint64(len(times)))
+	if len(times) > 0 {
+		mix(math.Float64bits(times[0]))
+		mix(math.Float64bits(times[len(times)-1]))
 	}
 	return h
 }

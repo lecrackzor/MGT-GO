@@ -210,11 +210,19 @@ func (dw *DataWriter) writeAndRecord(req WriteRequest) {
 // called only after flushDate has committed that sample's date, so a failed
 // flush leaves the previous value in place and the health chip can go stale.
 func (dw *DataWriter) recordCommitted(ticker string, writes []*PendingWrite) {
-	if len(writes) == 0 {
+	chartWrites := make([]*PendingWrite, 0, len(writes))
+	for _, write := range writes {
+		if write != nil && len(write.Scalars) > 0 {
+			chartWrites = append(chartWrites, write)
+		}
+	}
+	if len(chartWrites) == 0 {
+		// Profile-only samples write ladders, not chart rows; advancing
+		// lastCommitted or clearing errors here would hide a missing chart row.
 		return
 	}
-	newest := writes[0].Timestamp
-	for _, w := range writes[1:] {
+	newest := chartWrites[0].Timestamp
+	for _, w := range chartWrites[1:] {
 		if w.Timestamp > newest {
 			newest = w.Timestamp
 		}

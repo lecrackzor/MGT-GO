@@ -127,11 +127,10 @@ func PlannedEndpoints(settings *config.Settings) []string {
 	if settings == nil {
 		return []string{"classic_zero"}
 	}
-	endpoints := endpointsForSettings(settings)
-	if len(endpoints) == 0 {
-		return []string{"classic_zero"}
-	}
-	return endpoints
+	// An empty plan is valid when every plot is hidden (or the account has no
+	// allowed endpoint); do not fall back to classic_zero for a State/Orderflow
+	// account, which would 403 and deny intraday recovery account-wide.
+	return endpointsForSettings(settings)
 }
 
 func endpointsForSettings(settings *config.Settings) []string {
