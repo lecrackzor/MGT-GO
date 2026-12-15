@@ -198,9 +198,11 @@ func (a *App) applyHistoricalMajors(key, ticker string, date time.Time, result m
 		return
 	}
 	call, put := alignHistoricalMajors(times, samples)
-	result["major_call_gamma"] = mergeMajorLevels(seriesOf(result["major_call_gamma"], len(times)), call)
-	result["major_put_gamma"] = mergeMajorLevels(seriesOf(result["major_put_gamma"], len(times)), put)
-	fingerprint := fmt.Sprintf("%x:%x", majorsSamplesHash(samples), majorsRowsHash(times))
+	storedCall := seriesOf(result["major_call_gamma"], len(times))
+	storedPut := seriesOf(result["major_put_gamma"], len(times))
+	result["major_call_gamma"] = mergeMajorLevels(storedCall, call)
+	result["major_put_gamma"] = mergeMajorLevels(storedPut, put)
+	fingerprint := fmt.Sprintf("%x:%x", majorsSamplesHash(samples), majorsRowsHash(times, storedCall, storedPut))
 	a.majorsMu.Lock()
 	sameState := a.majorsStored != nil && a.majorsStored[key] == fingerprint
 	a.majorsMu.Unlock()
@@ -253,7 +255,7 @@ func majorsSamplesHash(samples []api.HistMajor) uint64 {
 
 // majorsRowsHash fingerprints the chart row set so newly arrived or recovered
 // bars invalidate the dedupe state even when the feed samples are unchanged.
-func majorsRowsHash(times database.ChartSeries) uint64 {
+func majorsRowsHash(times database.ChartSeries, storedCall, storedPut database.ChartSeries) uint64 {
 	h := uint64(14695981039346656037)
 	mix := func(v uint64) {
 		for i := 0; i < 8; i++ {
@@ -262,10 +264,19 @@ func majorsRowsHash(times database.ChartSeries) uint64 {
 			v >>= 8
 		}
 	}
-	mix(uint64(len(times)))
-	if len(times) > 0 {
-		mix(math.Float64bits(times[0]))
-		mix(math.Float64bits(times[len(times)-1]))
+	for i, ts := range times {
+		mix(uint64(i))
+		mix(math.Float64bits(ts))
+		if i < len(storedCall) && isLevelValue(storedCall[i]) {
+			mix(1)
+		} else {
+			mix(0)
+		}
+		if i < len(storedPut) && isLevelValue(storedPut[i]) {
+			mix(1)
+		} else {
+			mix(0)
+		}
 	}
 	return h
 }

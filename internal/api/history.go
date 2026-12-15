@@ -389,9 +389,18 @@ func historyStatusError(resp *http.Response, what string) error {
 // recovery pass must not quietly drop it and call the day complete.
 func payloadHasLadder(payload map[string]interface{}) bool {
 	for _, key := range []string{"strikes", "mini_contracts"} {
-		if value, ok := payload[key]; ok && value != nil {
+		value, ok := payload[key]
+		if !ok || value == nil {
+			continue
+		}
+		if raw, ok := value.(json.RawMessage); ok {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) {
+				continue
+			}
 			return true
 		}
+		return true
 	}
 	return false
 }

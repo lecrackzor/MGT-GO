@@ -570,6 +570,16 @@ rows were deleted or rewritten by hand).
     command timeouts, log O_NOFOLLOW, migration lock/orphan-backup marker,
     per-field ledger merge, Windows absolute roots, multi-entry prior cache,
     and intraday transaction batching.
+  - Command Code broad R39: missing-major scans push the NULL/zero predicate
+    into SQL when both columns exist; majors dedupe hashes every chart timestamp
+    and the stored call/put missing mask; coordinator staleness gates use each
+    query own post-semaphore start time and per-ticker finish time; empty
+    ladder arrays in a non-zip stream are accepted; and mgt-fixtures checks
+    rows.Err before committing. Deferred: expansion/spool budgets, online
+    trim/migration guards, CompleteSetup serialization, same-timestamp majors
+    refresh/flight snapshots, platform command timeouts, log O_NOFOLLOW,
+    migration lock/orphan-backup marker, per-field ledger merge, Windows
+    absolute roots, multi-entry prior cache, and intraday transaction batching.
 
 ## Verification
 
@@ -694,6 +704,11 @@ rows were deleted or rewritten by hand).
 - R37 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
   tests and the Windows cross-build pass; binary rebuilt with
   `v1.3.0-176-g6e40a68-dirty`, the archive pass exited 0 with 59 tickers
+  settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
+  59/59 with zero problems and no nonempty WAL remained.
+- R39 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
+  tests and the Windows cross-build pass; binary rebuilt with
+  `v1.3.0-177-g4d17d2d-dirty`, the archive pass exited 0 with 59 tickers
   settled, `mgt-audit` reported 59 tickers with zero warnings, the verifier
   59/59 with zero problems and no nonempty WAL remained.
 

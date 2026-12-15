@@ -349,9 +349,13 @@ func (dl *DataLoader) missingMajorRows(ticker string, date time.Time) ([]missing
 	if hasPut {
 		putExpr = "major_put_gamma"
 	}
+	clause := "1=1"
+	if hasCall && hasPut {
+		clause = "(major_call_gamma IS NULL OR major_call_gamma = 0 OR major_put_gamma IS NULL OR major_put_gamma = 0)"
+	}
 	openTime, closeTime := utils.MarketOpenCloseTimes(date)
 	openAt, closeAt := float64(openTime.Unix()), float64(closeTime.Unix())
-	query := fmt.Sprintf("SELECT timestamp, %s, %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC", callExpr, putExpr)
+	query := fmt.Sprintf("SELECT timestamp, %s, %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? AND "+clause+" ORDER BY timestamp ASC", callExpr, putExpr)
 	rows, err := db.Query(query, openAt, closeAt)
 	if err != nil {
 		dl.pool.Discard(dbPath)

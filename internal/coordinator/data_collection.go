@@ -387,6 +387,8 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 	fetchErrors := make(map[api.Query]error)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	fetchTimes := make(map[api.Query]time.Time)
+	tickerFetchAt := make(map[string]time.Time)
 
 	for _, query := range validatedQueries {
 		wg.Add(1)
@@ -402,6 +404,13 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 				return
 			}
 
+			// Use this query's own start time for the endpoint staleness gate:
+			// waiting behind the semaphore is not part of the request window.
+			startedAt := time.Now()
+			mu.Lock()
+			fetchTimes[q] = startedAt
+			mu.Unlock()
+
 			// Fetch endpoint
 			result, err := dcc.querySystem.GetClient().FetchEndpoint(ctx, q.Endpoint, q.Ticker)
 			var rateLimitErr *api.RateLimitError
@@ -416,6 +425,10 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 			} else {
 				results[q] = result
 			}
+			finishedAt := time.Now()
+			if prev, ok := tickerFetchAt[q.Ticker]; !ok || finishedAt.After(prev) {
+				tickerFetchAt[q.Ticker] = finishedAt
+			}
 			mu.Unlock()
 		}(query)
 	}
@@ -425,7 +438,7 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 	// Aggregate results by ticker in endpoint order, not map iteration order.
 	// The per-endpoint gates need the batch's fetch time to age each endpoint
 	// against the same instant.
-	tickerData := dcc.aggregateResultsAt(validatedQueries, results, fetchErrors, fetchedAt)
+	tickerData := dcc.aggregateResultsAtTimes(validatedQueries, results, fetchErrors, fetchedAt, fetchTimes)
 
 	for ticker, data := range tickerData {
 		if len(data) == 0 {
@@ -433,7 +446,11 @@ func (dcc *DataCollectionCoordinator) ProcessTickerBatch(tickers []string) {
 			continue
 		}
 		dcc.logf("coordinator", "Processing completed data for %s (fields: %d)", ticker, len(data))
-		dcc.processCompletedTickerDataAt(ticker, data, fetchedAt)
+		reference := fetchedAt
+		if t, ok := tickerFetchAt[ticker]; ok {
+			reference = t
+		}
+		dcc.processCompletedTickerDataAt(ticker, data, reference)
 	}
 }
 
@@ -629,6 +646,16 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 	fetchErrors map[api.Query]error,
 	fetchedAt time.Time,
 ) map[string]map[string]interface{} {
+	return dcc.aggregateResultsAtTimes(queries, results, fetchErrors, fetchedAt, nil)
+}
+
+func (dcc *DataCollectionCoordinator) aggregateResultsAtTimes(
+	queries []api.Query,
+	results map[api.Query]map[string]interface{},
+	fetchErrors map[api.Query]error,
+	fetchedAt time.Time,
+	fetchTimes map[api.Query]time.Time,
+) map[string]map[string]interface{} {
 	tickerData := make(map[string]map[string]interface{})
 	newest := make(map[string]float64)
 	haveTS := make(map[string]bool)
@@ -643,10 +670,6 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 	// newest sample's (D2 display).
 	scalarTS := make(map[string]map[string]float64)
 
-	fetchedUnix := 0.0
-	if !fetchedAt.IsZero() {
-		fetchedUnix = float64(fetchedAt.Unix())
-	}
 	maxAge := dcc.maxSampleAgeSeconds()
 
 	for _, query := range queries {
@@ -658,6 +681,16 @@ func (dcc *DataCollectionCoordinator) aggregateResultsAt(
 		result := results[query]
 		if result == nil {
 			continue
+		}
+		queryFetched := fetchedAt
+		if fetchTimes != nil {
+			if t, ok := fetchTimes[query]; ok {
+				queryFetched = t
+			}
+		}
+		fetchedUnix := 0.0
+		if !queryFetched.IsZero() {
+			fetchedUnix = float64(queryFetched.Unix())
 		}
 		// D3: an endpoint with no timestamp of its own contributes nothing. It
 		// must not borrow a sibling's time to look current, which is MGT-007's

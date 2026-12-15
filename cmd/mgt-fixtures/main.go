@@ -134,6 +134,11 @@ func extractChart(dataDir, out, ticker string, y int, m time.Month, d, fromH, fr
 		}
 		n++
 	}
+	if err := rows.Err(); err != nil {
+		stmt.Close()
+		tx.Rollback()
+		return err
+	}
 	stmt.Close()
 	if err := tx.Commit(); err != nil {
 		return err
@@ -202,6 +207,12 @@ func extractProfiles(dataDir, out, ticker string, y int, m time.Month, d, fromH,
 				return err
 			}
 			total++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			stmt.Close()
+			tx.Rollback()
+			return err
 		}
 		rows.Close()
 	}
