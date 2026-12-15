@@ -223,12 +223,14 @@ type Manager struct {
 	// intradayDenied is set once when the intraday history route answers 401
 	// or 403: the account cannot use it, so the sweep stops for the session
 	// instead of logging an error every interval.
-	intradayDenied bool
+	intradayDenied    bool
+	intradayDeniedKey string
 
 	// majorsDenied is set when the Ninja majors feed answers 401/403. It stops
 	// further majors requests for the pass/session without disabling the
 	// separate archive or intraday-history routes.
-	majorsDenied bool
+	majorsDenied    bool
+	majorsDeniedKey string
 
 	// storeMajors, when set, writes the session's historical major gamma
 	// levels for one ticker. The archive pass runs it for every enabled
@@ -290,6 +292,45 @@ func (m *Manager) settings() *config.Settings {
 		return nil
 	}
 	return m.settingsFn()
+}
+
+// denialKey fingerprints the credentials and tiers that produced a 401/403, so
+// a key or subscription change clears the cached denial without a restart.
+func denialKey(settings *config.Settings) string {
+	if settings == nil {
+		return ""
+	}
+	parts := []string{strings.TrimSpace(settings.APITKey), strings.TrimSpace(settings.NinjaAPIKey)}
+	parts = append(parts, settings.APISubscriptionTiers...)
+	return strings.Join(parts, "\x00")
+}
+
+func (m *Manager) intradayDeniedNow(settings *config.Settings) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.intradayDenied {
+		return false
+	}
+	if m.intradayDeniedKey == denialKey(settings) {
+		return true
+	}
+	m.intradayDenied = false
+	m.intradayDeniedKey = ""
+	return false
+}
+
+func (m *Manager) majorsDeniedNow(settings *config.Settings) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.majorsDenied {
+		return false
+	}
+	if m.majorsDeniedKey == denialKey(settings) {
+		return true
+	}
+	m.majorsDenied = false
+	m.majorsDeniedKey = ""
+	return false
 }
 
 // configureArchiveSpool keeps archive temp files beside the day folders. On
@@ -761,6 +802,17 @@ func (m *Manager) fillToday(ctx context.Context, end float64) (Report, bool) {
 	if !m.enabled(settings) {
 		return Report{}, false
 	}
+	// FillToday is a second entry point, not a bypass: a quit-time fill must
+	// respect the setting, a cached 401/403, and an active Retry-After backoff.
+	if !settings.IntradayBackfillEnabled {
+		return Report{}, false
+	}
+	m.mu.Lock()
+	backoff := m.rateLimitedUntil
+	m.mu.Unlock()
+	if m.intradayDeniedNow(settings) || time.Now().Before(backoff) {
+		return Report{}, false
+	}
 	m.configureArchiveSpool(settings)
 	date := utils.GetMarketDate()
 	dateStr := date.Format("2006-01-02")
@@ -789,6 +841,7 @@ func (m *Manager) fillToday(ctx context.Context, end float64) (Report, bool) {
 				m.log("backfill", "intraday history is not authorized for this account (%s); archive pass still runs", err)
 				m.mu.Lock()
 				m.intradayDenied = true
+				m.intradayDeniedKey = denialKey(settings)
 				m.mu.Unlock()
 				break
 			}
@@ -822,9 +875,8 @@ func (m *Manager) RunIntradayIfDue(ctx context.Context, now time.Time) {
 	}
 	m.mu.Lock()
 	backoff := m.rateLimitedUntil
-	denied := m.intradayDenied
 	m.mu.Unlock()
-	if denied || now.Before(backoff) {
+	if m.intradayDeniedNow(settings) || now.Before(backoff) {
 		return
 	}
 	interval := time.Duration(intOr(settings.IntradayBackfillIntervalMinutes, 30)) * time.Minute
@@ -926,6 +978,18 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	scalarRanks := make(map[float64]map[string]int)
 	fills := make([]database.LadderFill, 0)
 	lastFill := make(map[string]float64)
+	beforeScalars, beforeLadders := report.Scalars, report.Ladders
+
+	flushRecoveredFills := func() error {
+		if len(fills) == 0 {
+			return nil
+		}
+		if err := m.writeRecovered(ticker, date, settings, nil, fills, report, database.RowSourceIntraday); err != nil {
+			return err
+		}
+		fills = nil
+		return nil
+	}
 
 	for _, category := range api.HistoryCategoriesForEndpoints(m.endpoints(settings)) {
 		live := liveByEndpoint[category.Endpoint]
@@ -972,10 +1036,14 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 				return err
 			}
 		}
+		// Write this category's ladders before the next one is buffered; one
+		// endpoint's ring is bounded, the whole day's set is not.
+		if err := flushRecoveredFills(); err != nil {
+			return err
+		}
 	}
 
-	beforeScalars, beforeLadders := report.Scalars, report.Ladders
-	if err := m.writeRecovered(ticker, date, settings, scalars, fills, report, database.RowSourceIntraday); err != nil {
+	if err := m.writeRecovered(ticker, date, settings, scalars, nil, report, database.RowSourceIntraday); err != nil {
 		return err
 	}
 	if report.Scalars > beforeScalars || report.Ladders > beforeLadders {
@@ -1009,6 +1077,10 @@ func (m *Manager) handleMajorsFillError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, ErrMajorsNoKey) {
+		// No Ninja key: the day stays unsettled, but this is not a feed error.
+		return nil
+	}
 	if isRateLimited(err) {
 		m.backOff(err)
 		return errMajorsRateLimited
@@ -1016,6 +1088,7 @@ func (m *Manager) handleMajorsFillError(err error) error {
 	if isSubscriptionDenied(err) {
 		m.mu.Lock()
 		m.majorsDenied = true
+		m.majorsDeniedKey = denialKey(m.settings())
 		m.mu.Unlock()
 		m.log("backfill", "major levels are not authorized for this account: %v", err)
 		return nil
@@ -1037,9 +1110,7 @@ func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time
 	if fill == nil || ctx.Err() != nil {
 		return 0, nil
 	}
-	m.mu.Lock()
-	denied := m.majorsDenied
-	m.mu.Unlock()
+	denied := m.majorsDeniedNow(m.settings())
 	if denied {
 		return 0, nil
 	}
@@ -1055,9 +1126,9 @@ func (m *Manager) fillTickerMajors(ctx context.Context, ticker string, date time
 	res, err := fill(ctx, ticker, date)
 	if err != nil {
 		if errors.Is(err, ErrMajorsNoKey) {
-			// No key is configured. Leave the day unsettled and silent: the
-			// next sweep after the key is added must still request it.
-			return 0, nil
+			// No key is configured. Leave the day unsettled; the caller decides
+			// whether to stay quiet (fill) or abort the sweep's throttle.
+			return 0, err
 		}
 		m.log("backfill", "major levels for %s on %s: %v", ticker, dateStr, err)
 		if store != nil && !m.majorsIsDryRun() {
@@ -1134,9 +1205,8 @@ func (m *Manager) sweepMajorsStarted(ctx context.Context, days int) (int, bool, 
 	}
 	m.mu.Lock()
 	backoff := m.rateLimitedUntil
-	denied := m.majorsDenied
 	m.mu.Unlock()
-	if denied || time.Now().Before(backoff) {
+	if m.majorsDeniedNow(settings) || time.Now().Before(backoff) {
 		return 0, false, false
 	}
 	// The majors ledger lives beside the archive ledger, so a separate process
@@ -1151,6 +1221,11 @@ func (m *Manager) sweepMajorsStarted(ctx context.Context, days int) (int, bool, 
 	defer lock.Release()
 	m.state(settings).reload()
 	n, aborted := m.sweepMajors(ctx, settings, days)
+	if ctx.Err() != nil {
+		// A cancelled sweep did not cover the days; do not arm the multi-hour
+		// throttle on work that never ran.
+		aborted = true
+	}
 	return n, true, aborted
 }
 
@@ -1160,10 +1235,7 @@ func (m *Manager) sweepMajors(ctx context.Context, settings *config.Settings, da
 	if !m.enabled(settings) || m.majorLevelStore() == nil || days <= 0 {
 		return 0, false
 	}
-	m.mu.Lock()
-	denied := m.majorsDenied
-	m.mu.Unlock()
-	if denied {
+	if m.majorsDeniedNow(settings) {
 		return 0, false
 	}
 	store := m.state(settings)
@@ -1202,9 +1274,19 @@ func (m *Manager) sweepMajors(ctx context.Context, settings *config.Settings, da
 					} else if isSubscriptionDenied(err) {
 						m.mu.Lock()
 						m.majorsDenied = true
+						m.majorsDeniedKey = denialKey(settings)
 						m.mu.Unlock()
 						aborted.Store(true)
 						stop.Store(true)
+					} else if errors.Is(err, ErrMajorsNoKey) {
+						// Nothing can be fetched; leave every day unsettled and
+						// do not arm the throttle.
+						aborted.Store(true)
+						stop.Store(true)
+					} else {
+						// A transient failure is not a completed sweep; retry on
+						// the next scheduler tick instead of hours later.
+						aborted.Store(true)
 					}
 					continue
 				}
@@ -1578,6 +1660,13 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 
 	var ladderBytes int64
 	capHit := false
+	// The cap counts every ladder already on disk for this ticker-day, not just
+	// this ledger's share: an intraday fill followed by an archive retry must
+	// not get a second full EODMaxLadderMB.
+	capBase := baseBytes
+	if onDisk, err := m.writer.FillLadderBytes(ticker, date); err == nil && onDisk > capBase {
+		capBase = onDisk
+	}
 
 	// flushFills hands one endpoint's buffered chunk to the session.
 	flushFills := func(endpoint string) error {
@@ -1595,7 +1684,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 			if sessionErr != nil {
 				return sessionErr
 			}
-			session, sessionErr = m.writer.OpenFillLadderSession(ticker, date, settings.EODMaxLadderMB, baseBytes)
+			session, sessionErr = m.writer.OpenFillLadderSession(ticker, date, settings.EODMaxLadderMB, capBase)
 			if sessionErr != nil {
 				return sessionErr
 			}
@@ -1620,10 +1709,12 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		return nil
 	}
 
+	inSessionSamples := 0
 	visit := func(endpoint string, sample api.HistorySample) error {
 		if sample.Timestamp < open || sample.Timestamp > closeAt {
 			return nil
 		}
+		inSessionSamples++
 		rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
 		mergeScalars(scalars, scalarRanks, sample.Timestamp, endpoint, rowScalars, settings.APISubscriptionTiers)
 		if capHit {
@@ -1764,6 +1855,20 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// is a silent parse failure, not a completed download, so leave the day
 	// open and let the next pass retry instead of recording success.
 	if baseScalars+report.Scalars+baseLadders+report.Ladders == 0 {
+		if inSessionSamples > 0 {
+			// The archive carried in-session rows but every one was already on
+			// disk (a crash after the commit, before the ledger save). Settle
+			// the day instead of re-downloading the same archive forever.
+			store.set(dateStr, ticker, record{
+				Source:      "eod",
+				ArchiveDate: dateStr,
+				Scalars:     baseScalars,
+				Ladders:     baseLadders,
+				LadderBytes: baseBytes,
+				At:          time.Now(),
+			})
+			return recoveryResult{requests: 1}
+		}
 		err := fmt.Errorf("archive for %s recovered no rows", dateStr)
 		if ctx.Err() == nil {
 			store.attempt(dateStr, ticker, err.Error())

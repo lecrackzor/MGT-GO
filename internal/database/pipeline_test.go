@@ -17,6 +17,33 @@ import (
 	"market-terminal/internal/utils"
 )
 
+// R13-3: a placeholder value that is dropped must not leave its <field>_ts
+// metadata behind, or an all-null hole row reads as non-empty to mgt-audit.
+func TestScalarTimestampOnlyForKeptValues(t *testing.T) {
+	scalars, _, placeholders := splitCollectedFieldsCounted(map[string]interface{}{
+		"major_positive": 0.0,
+		"spot":           0.0,
+		"zero_gamma":     1.5,
+		"_scalar_ts": map[string]float64{
+			"major_positive": 100,
+			"spot":           101,
+			"zero_gamma":     102,
+		},
+	})
+	if placeholders == 0 {
+		t.Fatal("placeholder values were not counted")
+	}
+	if _, ok := scalars["major_positive_ts"]; ok {
+		t.Fatal("dropped level kept its _ts metadata")
+	}
+	if _, ok := scalars["spot_ts"]; ok {
+		t.Fatal("dropped spot kept its _ts metadata")
+	}
+	if got, ok := scalars["zero_gamma_ts"].(float64); !ok || got != 102 {
+		t.Fatalf("zero_gamma_ts = %v, want 102", scalars["zero_gamma_ts"])
+	}
+}
+
 // MGT-004: a real numeric zero on a non-level count field is kept (the
 // sum_gex/delta counts), but a level field's literal 0 is the vendor
 // placeholder and is dropped, so its column stays NULL.

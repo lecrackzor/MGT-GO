@@ -82,7 +82,7 @@ func chartTimestamps(path string, start, end float64) ([]float64, error) {
 		}
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", database.ReadOnlyDSN(path))
+	db, err := sql.Open("sqlite", database.ReadOnlyBusyDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func liveProfileTimestampsAll(path string, start, end float64) (map[string][]flo
 		}
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", database.ReadOnlyDSN(path))
+	db, err := sql.Open("sqlite", database.ReadOnlyBusyDSN(path))
 	if err != nil {
 		return nil, err
 	}

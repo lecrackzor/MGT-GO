@@ -311,6 +311,21 @@ rows were deleted or rewritten by hand).
     dates answer 400 and non-finite `since`/`at` are ignored; `CheckFirstRun`
     accepts an environment-only API key; the early chart log no longer yields
     into temporal-dead-zone bindings.
+  - Command Code recovery/database R13: `LoadBarsMissingMajorLevels` stays
+    inside the session; `FillToday` respects the intraday setting, a cached
+    denial and an active backoff; dropped placeholders no longer leave
+    `<field>_ts` metadata (and `mgt-audit` ignores it); no-key, cancelled and
+    transient majors sweeps do not arm the 6 h throttle; incremental chart
+    loads keep the newest rows; the EOD ladder cap counts on-disk fill bytes;
+    a retry whose rows are already committed settles instead of re-downloading;
+    denial flags clear when the API/Ninja key or tiers change; profile priors
+    use the replay cache; the headless majors store returns the no-key
+    sentinel; intraday ladders flush per category instead of buffering the
+    day; `dbcheck` counts a missing keyframe as a problem; ad-hoc read-only
+    readers use a 10 s busy timeout; an empty `LoadTickerData` still reports
+    its out-of-session count; the audit summary counts profile-file errors; the
+    writer publishes its data directory inside the settings lock. Streaming
+    the trim-endpoint reconstruction remains open (memory only, not data loss).
 
 ## Verification
 
@@ -340,6 +355,12 @@ rows were deleted or rewritten by hand).
 - R14 gate (2026-12-15): full Go tests, race tests, vet/gofmt, 62 frontend node
   tests and the Windows cross-build pass; the archive pass again settled 59/59,
   `mgt-audit` reported zero warnings and the verifier 59/59 with zero problems.
+- R13 gate (2026-12-15): full Go tests and race tests, vet/gofmt, 62 frontend
+  node tests and the Windows cross-build pass; the archive pass settled 59/59,
+  `mgt-audit` reported zero warnings and the verifier 59/59 with zero problems.
+  The profile-cache timing test now checks that a cached replay is at least 2x
+  faster than an uncached rebuild instead of an absolute floor that failed on a
+  loaded host.
 
 ## Remaining audit notes
 

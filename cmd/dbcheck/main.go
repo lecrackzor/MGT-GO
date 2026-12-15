@@ -103,7 +103,7 @@ func main() {
 			default:
 				continue
 			}
-			if rep.Error != "" || rep.CrossDate || rep.OutOfSession > 0 {
+			if rep.Error != "" || rep.CrossDate || rep.OutOfSession > 0 || rep.LadderKeyframeMissing > 0 {
 				problems++
 			}
 			reports = append(reports, rep)

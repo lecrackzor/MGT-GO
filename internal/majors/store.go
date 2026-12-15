@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"market-terminal/internal/api"
@@ -39,6 +40,9 @@ func (s *Store) Sync(ctx context.Context, ticker string, date time.Time) (backfi
 	settings := s.settingsFn()
 	if settings == nil {
 		return backfill.MajorsResult{}, nil
+	}
+	if strings.TrimSpace(settings.NinjaAPIKey) == "" {
+		return backfill.MajorsResult{}, backfill.ErrMajorsNoKey
 	}
 	if s.writer == nil || s.loader == nil {
 		return backfill.MajorsResult{}, nil

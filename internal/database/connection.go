@@ -79,6 +79,12 @@ func ReadOnlyDSN(path string) string {
 	return SQLiteURI(path) + "?mode=ro"
 }
 
+// ReadOnlyBusyDSN is ReadOnlyDSN plus a 10 s busy timeout, for ad-hoc readers
+// that bypass the pool and can race a writer's schema change or checkpoint.
+func ReadOnlyBusyDSN(path string) string {
+	return ReadOnlyDSN(path) + "&_pragma=busy_timeout(10000)"
+}
+
 // WritableDSN opens a SQLite file for the app's write path: immediate write
 // transactions and a busy handler on every pooled connection.
 func WritableDSN(path string) string {

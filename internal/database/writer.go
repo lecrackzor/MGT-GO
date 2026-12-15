@@ -264,8 +264,10 @@ func (dw *DataWriter) WriterHealthSnapshot() WriterHealth {
 func (dw *DataWriter) SetSettings(settings *config.Settings) {
 	dw.mu.Lock()
 	dw.settings = settings
-	dw.mu.Unlock()
+	// Publish while the lock is held so two concurrent setters cannot reorder
+	// their atomic stores and leave the previous directory visible to flushes.
 	dw.publishDataDir(settings)
+	dw.mu.Unlock()
 }
 
 // publishDataDir mirrors the one settings field the flush path reads without
@@ -1275,18 +1277,9 @@ func splitCollectedFieldsCounted(data map[string]interface{}) (map[string]interf
 	// Each scalar's owning endpoint timestamp (D2 display). Stored beside the
 	// value as "<field>_ts" so the loader can report a field's age from the
 	// endpoint that wrote it, not from the newest sample. Only fields actually
-	// present in this sample get a time; a column with no value has no owner.
-	if m, ok := data["_scalar_ts"].(map[string]float64); ok {
-		for field, ts := range m {
-			if ts <= 0 {
-				continue
-			}
-			if _, present := data[field]; !present {
-				continue
-			}
-			scalars[field+"_ts"] = ts
-		}
-	}
+	// kept as a value get a time; emitting the metadata before the placeholder
+	// drops below left hole rows that looked non-empty to an audit.
+	scalarTS, _ := data["_scalar_ts"].(map[string]float64)
 
 	for key, value := range data {
 		if key == "profiles" || key == "timestamp" || key == "ticker" || key == "_response_headers" || key == "_response_time" || key == "_scalar_ts" || key == "_endpoint_ts" {
@@ -1314,6 +1307,9 @@ func splitCollectedFieldsCounted(data map[string]interface{}) (map[string]interf
 				if f, ok := numericValue(v); ok && spotMissing(f) {
 					continue
 				}
+			}
+			if ts, ok := scalarTS[key]; ok && ts > 0 {
+				scalars[key+"_ts"] = ts
 			}
 			scalars[key] = v
 		}

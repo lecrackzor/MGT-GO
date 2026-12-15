@@ -188,7 +188,10 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 		if *since > lower {
 			lower = *since
 		}
-		query := fmt.Sprintf("SELECT %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC LIMIT %d", selectCols, maxRows)
+		query := fmt.Sprintf(
+			"SELECT %s FROM (SELECT %s FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT %d) ORDER BY timestamp ASC",
+			selectCols, selectCols, maxRows,
+		)
 		dl.logf("loader", "LoadChartData: Executing incremental query for %s: timestamp >= %v", ticker, lower)
 		rows, err = db.Query(query, lower, closeAt)
 	} else {
@@ -330,6 +333,9 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 	// the recovery path only creates columns the archive actually carries.
 	// Absent means every row is missing a level, so the fill adds the columns
 	// and populates them.
+	// Rows outside this date's session belong to another session and can never
+	// be filled from it; counting them keeps Pending > 0 forever.
+	openAt, closeAt := sessionBounds(date)
 	clause := "1=1"
 	// Both columns are LevelFields: a stored 0 is the vendor placeholder and
 	// reads as a gap. Treat NULL or 0 as missing so a legacy fabricated zero
@@ -345,7 +351,7 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 	default:
 		clause = "(major_put_gamma IS NULL OR major_put_gamma = 0)"
 	}
-	rows, err := db.Query("SELECT timestamp FROM ticker_data WHERE " + clause + " ORDER BY timestamp ASC")
+	rows, err := db.Query("SELECT timestamp FROM ticker_data WHERE timestamp >= ? AND timestamp <= ? AND ("+clause+") ORDER BY timestamp ASC", openAt, closeAt)
 	if err != nil {
 		dl.pool.Discard(dbPath)
 		return nil, fmt.Errorf("failed to query empty major levels: %w", err)
@@ -531,6 +537,7 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 
 	if !haveRow {
 		dl.logf("loader", "LoadTickerData: No rows found for %s on %s", ticker, dateStr)
+		result["out_of_session"] = outOfSession
 		return result, nil
 	}
 
@@ -1006,7 +1013,7 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 		if body == nil || rowTS < minTS {
 			continue
 		}
-		profiles[name] = json.RawMessage(dl.profileWithPriors(db, name, rowTS, body))
+		profiles[name] = json.RawMessage(dl.profileWithPriors(path, db, name, rowTS, body))
 		layerTS[name] = rowTS
 		if !seen || rowTS > ts {
 			ts = rowTS
@@ -1086,7 +1093,7 @@ var profileLadderShapes = []ladderShape{
 // without them. The rows served to a window keep the shape the API returns, so
 // the client needs no special case. A legacy payload already has its own
 // lookbacks and is returned untouched.
-func (dl *DataLoader) profileWithPriors(db profileQuery, endpoint string, rowTS float64, body []byte) []byte {
+func (dl *DataLoader) profileWithPriors(path string, db profileQuery, endpoint string, rowTS float64, body []byte) []byte {
 	// (prior filling unchanged)
 	if rowTS <= 0 {
 		return body
@@ -1107,7 +1114,7 @@ func (dl *DataLoader) profileWithPriors(db profileQuery, endpoint string, rowTS 
 			if target <= 0 {
 				break
 			}
-			prev, prevTS, _, err := profileAt(db, endpoint, &target)
+			prev, prevTS, _, err := dl.profileAtCached(path, db, endpoint, &target)
 			if err != nil || prev == nil {
 				break
 			}

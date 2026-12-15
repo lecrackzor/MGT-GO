@@ -296,7 +296,7 @@ func (dw *DataWriter) FillLadderBytes(ticker string, date time.Time) (int64, err
 		}
 		return 0, err
 	}
-	db, err := sql.Open("sqlite", ReadOnlyDSN(path))
+	db, err := sql.Open("sqlite", ReadOnlyBusyDSN(path))
 	if err != nil {
 		return 0, err
 	}

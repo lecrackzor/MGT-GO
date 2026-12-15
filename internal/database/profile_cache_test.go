@@ -191,12 +191,27 @@ func TestProfileCacheReplayFast(t *testing.T) {
 
 	et := utils.GetMarketTimezone()
 	start := time.Date(2026, 12, 2, 15, 50, 0, 0, et).Unix()
+	// Baseline: the same two-layer read with no cache. Comparing against it
+	// keeps the check about the cache hit, not about how loaded the machine is;
+	// an absolute 5 ms floor failed under the race detector on a busy host.
+	const n = 200
+	baselineBegin := time.Now()
+	for i := 0; i < n; i++ {
+		at := float64(start + int64(i))
+		if _, _, _, err := profileAt(db, "classic_zero", &at); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := profileAt(db, "gamma_zero", &at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseline := time.Since(baselineBegin) / time.Duration(n)
+
 	// Warm the cache.
 	at := float64(start)
 	dl.profileAtCached(path, db, "classic_zero", &at)
 	dl.profileAtCached(path, db, "gamma_zero", &at)
 
-	const n = 200
 	begin := time.Now()
 	for i := 0; i < n; i++ {
 		at := float64(start + int64(i))
@@ -208,8 +223,8 @@ func TestProfileCacheReplayFast(t *testing.T) {
 		}
 	}
 	perCall := time.Since(begin) / time.Duration(n)
-	if perCall > 5*time.Millisecond {
-		t.Fatalf("cached two-layer replay = %v per step, want <= 5ms", perCall)
+	if perCall*2 > baseline {
+		t.Fatalf("cached two-layer replay = %v per step, uncached = %v; want the cache at least 2x faster", perCall, baseline)
 	}
-	t.Logf("cached two-layer replay: %v per step", perCall)
+	t.Logf("cached two-layer replay: %v per step (uncached %v)", perCall, baseline)
 }

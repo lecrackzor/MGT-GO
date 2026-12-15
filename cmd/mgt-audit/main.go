@@ -441,7 +441,16 @@ func buildSummary(days []DayReport) Summary {
 			}
 			// Only chart files are the per-ticker session data. A profiles file
 			// shares the ticker name but holds ladders, so counting it here would
-			// double the ticker's file total.
+			// double the ticker's file total. Its errors still belong to the
+			// ticker, so count them before the skip.
+			if f.Error != "" {
+				a := byTicker[f.Ticker]
+				if a == nil {
+					a = &acc{}
+					byTicker[f.Ticker] = a
+				}
+				a.errorFiles++
+			}
 			if f.Kind != "chart" {
 				continue
 			}
@@ -456,9 +465,6 @@ func buildSummary(days []DayReport) Summary {
 			a.outOfSession += f.OutOfSession
 			if f.CrossDate {
 				a.crossDateFiles++
-			}
-			if f.Error != "" {
-				a.errorFiles++
 			}
 		}
 		if dayWarn {
@@ -821,7 +827,7 @@ func auditChart(path, ticker string, folder dayFolder) FileReport {
 	// scalars all dropped, only src=0 — must still count as all-null (A2).
 	valueCols := make([]string, 0, len(cols))
 	for name := range cols {
-		if name == "timestamp" || name == "src" {
+		if name == "timestamp" || name == "src" || strings.HasSuffix(name, "_ts") {
 			continue
 		}
 		valueCols = append(valueCols, name)

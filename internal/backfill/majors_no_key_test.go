@@ -2,6 +2,7 @@ package backfill
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -17,8 +18,8 @@ func TestFillTickerMajorsWithoutKeyDoesNotSettle(t *testing.T) {
 	et := utils.GetMarketTimezone()
 	date := time.Date(2026, 11, 23, 12, 0, 0, 0, et)
 	store := manager.state(manager.settings())
-	if _, err := manager.fillTickerMajors(context.Background(), "AAPL", date, store); err != nil {
-		t.Fatal(err)
+	if _, err := manager.fillTickerMajors(context.Background(), "AAPL", date, store); !errors.Is(err, ErrMajorsNoKey) {
+		t.Fatalf("fill err = %v, want ErrMajorsNoKey", err)
 	}
 	if len(*calls) != 1 {
 		t.Fatalf("fill calls = %v, want the store asked once", *calls)
