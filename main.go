@@ -70,10 +70,14 @@ func versionRequested(args []string) bool {
 // goes nowhere for a desktop service, so capture it explicitly.
 func installCrashOutput() {
 	dir := "logs"
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "crash.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	crashPath := filepath.Join(dir, "crash.log")
+	if info, err := os.Lstat(crashPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return
 	}
@@ -306,14 +310,14 @@ func main() {
 
 		if r.URL.Path == "/api/profile-priors" && r.Method == http.MethodPost {
 			var body struct {
-				ShowPriors bool `json:"show_priors"`
+				ShowPriors *bool `json:"show_priors"`
 			}
 			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
-			if err := decoder.Decode(&body); err != nil {
+			if err := decoder.Decode(&body); err != nil || body.ShowPriors == nil {
 				http.Error(w, "invalid profile priors", http.StatusBadRequest)
 				return
 			}
-			if err := appInstance.UpdateProfilePriors(body.ShowPriors); err != nil {
+			if err := appInstance.UpdateProfilePriors(*body.ShowPriors); err != nil {
 				utils.Logf("[HTTP] ERROR: profile priors failed: %v", err)
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return

@@ -122,6 +122,9 @@ func MigrateOldSettings(oldSettingsPath string, newConfigPath string) (bool, err
 	if err := manager.SaveSettingsWithOptions(newSettings, apiKey != ""); err != nil {
 		return false, fmt.Errorf("failed to save new config: %w", err)
 	}
+	// The old JSON can still carry the API key. Keep it for rollback but make
+	// it owner-only, matching the new config.
+	_ = os.Chmod(oldSettingsPath, 0600)
 
 	return true, nil
 }

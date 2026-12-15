@@ -67,7 +67,7 @@ func GetLogger() *Logger {
 // NewLogger creates a new logger instance with per-run log file
 func NewLogger(logDir string) (*Logger, error) {
 	// Create logs directory if it doesn't exist
-	if err := os.MkdirAll(logDir, 0755); err != nil {
+	if err := os.MkdirAll(logDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
 
@@ -80,8 +80,12 @@ func NewLogger(logDir string) (*Logger, error) {
 	now := time.Now()
 	logFileName := fmt.Sprintf("%s.log", now.Format("2006-01-02_15-04-05"))
 	logPath := filepath.Join(logDir, logFileName)
+	// Do not follow a pre-created symlink at a predictable log name.
+	if info, err := os.Lstat(logPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("log path %s is a symlink", logPath)
+	}
 
-	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0644)
+	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log file: %w", err)
 	}

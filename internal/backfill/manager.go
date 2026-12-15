@@ -979,13 +979,22 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	fills := make([]database.LadderFill, 0)
 	lastFill := make(map[string]float64)
 	beforeScalars, beforeLadders := report.Scalars, report.Ladders
+	// Once the per-day ladder cap is hit, keep merging scalars but stop
+	// encoding and flushing ladders; otherwise every later chunk pays the
+	// encode/transaction cost and logs a fresh cap hit.
+	ladderCap := false
 
 	flushRecoveredFills := func() error {
-		if len(fills) == 0 {
+		if len(fills) == 0 || ladderCap {
+			fills = nil
 			return nil
 		}
+		beforeCap := report.LadderCapHit
 		if err := m.writeRecovered(ticker, date, settings, nil, fills, report, database.RowSourceIntraday); err != nil {
 			return err
+		}
+		if report.LadderCapHit > beforeCap {
+			ladderCap = true
 		}
 		fills = nil
 		return nil
@@ -1007,7 +1016,7 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 				}
 				rowScalars, rowProfiles := database.SplitBackfillSample(sample.Payload)
 				mergeScalars(scalars, scalarRanks, sample.Timestamp, category.Endpoint, rowScalars, settings.APISubscriptionTiers)
-				if !config.KeepProfileEndpoint(settings, category.Endpoint) {
+				if ladderCap || !config.KeepProfileEndpoint(settings, category.Endpoint) {
 					return nil
 				}
 				// Same ordering as the archive pass: drop covered and off-cadence
@@ -1031,8 +1040,12 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 				// Bound the buffer the same way the archive path does; a long
 				// full-session gap must not accumulate every ladder in memory.
 				if len(fills) >= database.ProfileFillChunkRows {
+					beforeCap := report.LadderCapHit
 					if err := m.writeRecovered(ticker, date, settings, nil, fills, report, database.RowSourceIntraday); err != nil {
 						return err
+					}
+					if report.LadderCapHit > beforeCap {
+						ladderCap = true
 					}
 					fills = nil
 				}
@@ -1865,7 +1878,7 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// sample filtered out, or a payload whose timestamp key was missing — that
 	// is a silent parse failure, not a completed download, so leave the day
 	// open and let the next pass retry instead of recording success.
-	if baseScalars+report.Scalars+baseLadders+report.Ladders == 0 {
+	if report.Scalars+report.Ladders == 0 {
 		if inSessionSamples > 0 && (baseScalars > 0 || baseLadders > 0) {
 			// The archive carried in-session rows and the ledger shows earlier
 			// progress from this ticker-day, so the retry is a no-op against

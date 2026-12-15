@@ -522,7 +522,16 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempName, path)
+	if err := os.Rename(tempName, path); err != nil {
+		return err
+	}
+	// Make the rename durable across a power loss. Directory sync is not
+	// supported on every platform, so this is best-effort.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // GetConfigPath returns the config file path

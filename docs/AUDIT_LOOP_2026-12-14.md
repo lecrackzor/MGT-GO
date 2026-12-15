@@ -430,6 +430,16 @@ rows were deleted or rewritten by hand).
     zip/gzip/JSON expansion and spool budgets, task/unit definition refresh,
     profile time labels, timeout wrappers for Wails bindings/chart polls, and a
     standalone full-reload cycle.
+  - Command Code broad R25: non-finite timestamps are rejected and epoch
+    normalization is bounded; an empty archive retry with prior ledger progress
+    settles only when in-session samples were seen; `SaveWindowSize` takes the
+    settings save lock; intraday fills stop encoding/flushing ladders after the
+    cap is hit; profile-priors requires the field; logger and crash paths reject
+    symlinks with owner-only permissions; migrated legacy JSON is chmod 0600;
+    atomic config writes sync the parent directory. Deferred: zip/gzip/JSON
+    expansion and spool budgets, same-timestamp majors-cache refresh and flight
+    results, task/unit definition refresh, platform command timeouts, and
+    standalone full reload/profile time labels.
 
 ## Verification
 
@@ -498,6 +508,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R24 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R25 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

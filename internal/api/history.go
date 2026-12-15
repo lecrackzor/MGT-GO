@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"regexp"
@@ -480,29 +481,36 @@ func historyTimestamp(payload map[string]interface{}) (float64, bool) {
 }
 
 func toSeconds(value interface{}) (float64, bool) {
+	finite := func(v float64) (float64, bool) {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, false
+		}
+		return normalizeEpoch(v), true
+	}
 	switch v := value.(type) {
 	case float64:
-		return normalizeEpoch(v), true
+		return finite(v)
 	case json.Number:
 		f, err := v.Float64()
 		if err != nil {
 			return 0, false
 		}
-		return normalizeEpoch(f), true
+		return finite(f)
 	case string:
 		f, err := strconv.ParseFloat(v, 64)
 		if err != nil {
 			return 0, false
 		}
-		return normalizeEpoch(f), true
+		return finite(f)
 	default:
 		return 0, false
 	}
 }
 
-// normalizeEpoch accepts seconds, milliseconds and microseconds.
+// normalizeEpoch converts milli/micro/nanosecond epochs to seconds. The loop is
+// bounded: a non-finite value used to divide forever.
 func normalizeEpoch(v float64) float64 {
-	for v > 1e11 {
+	for i := 0; i < 4 && v > 1e11; i++ {
 		v /= 1000
 	}
 	return v

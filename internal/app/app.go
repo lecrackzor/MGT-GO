@@ -591,6 +591,10 @@ func (a *App) SaveWindowSize(width, height int) error {
 	if width < 600 || height < 400 {
 		return nil // Don't save invalid sizes
 	}
+	// Serialize with full settings saves; otherwise a stale clone overwrites
+	// the new dimensions (or this update overwrites newer fields).
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	current := a.settingsManager.GetSettings()
 	if current != nil && current.WindowWidth == width && current.WindowHeight == height {
 		return nil
