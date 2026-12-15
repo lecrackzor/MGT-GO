@@ -213,6 +213,8 @@ function renderTickers(settings) {
             tr.style.display = tr.dataset.ticker.toLowerCase().includes(term) ? '' : 'none';
         });
     }
+    // Recompute the header checkboxes from the rows actually visible now.
+    syncBulkControls();
 
     // drag reorder
     let dragRow = null;

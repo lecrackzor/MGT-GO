@@ -132,6 +132,12 @@ func syncUserTimer(t userTimer, enabled bool) error {
 	if err := writeUnitAtomic(timerPath, []byte(t.timerUnit())); err != nil {
 		return err
 	}
+	// Make the two renames durable across a power loss where the platform
+	// supports directory sync.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	if out, err := systemctlUser("daemon-reload"); err != nil {
 		return fmt.Errorf("systemd daemon-reload: %w (%s)", err, out)
 	}

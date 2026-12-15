@@ -450,6 +450,13 @@ rows were deleted or rewritten by hand).
     non-positive spots. Deferred: trim online swap guard, migration lock and
     orphan marker, per-field ledger merge, Windows trim roots, multi-entry
     prior cache, and expansion/spool limits.
+  - Command Code platform/UI R27: partial ticker-order broadcasts are tagged so
+    chart/profile listeners no longer reset settings or tier gating; the bulk
+    checkbox state is recomputed after reapplying the ticker search; the Linux
+    unit directory is synced after the atomic renames. Deferred: zip/gzip/JSON
+    and spool budgets, task/unit definition comparison, platform command
+    timeouts, Wails binding/chart poll timeouts, profile time labels, and a
+    standalone full reload.
 
 ## Verification
 
@@ -526,6 +533,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R26 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R27 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

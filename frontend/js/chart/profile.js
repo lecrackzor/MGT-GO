@@ -696,6 +696,7 @@ export function installProfile(live) {
         const tierChannel = new BroadcastChannel('market-terminal-settings');
         tierChannel.onmessage = (event) => {
             if (!event.data || event.data.type !== 'settings-updated' || !event.data.settings) return;
+            if (event.data.settings.partial === true) return;
             if (applyProfileSettingsFromServer(event.data.settings)) schedule();
         };
     } catch (err) {}
@@ -4599,6 +4600,7 @@ export function installStandaloneProfile() {
         const settingsChannel = new BroadcastChannel('market-terminal-settings');
         settingsChannel.onmessage = (event) => {
             if (!event.data || event.data.type !== 'settings-updated' || !event.data.settings) return;
+            if (event.data.settings.partial === true) return;
             settings = event.data.settings;
             if (gateLayersForTiers(settings.APISubscriptionTiers)) schedule();
             else draw();

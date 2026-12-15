@@ -2367,6 +2367,9 @@ function captureWindow() {
                 const settingsChannel = new BroadcastChannel('market-terminal-settings');
                 settingsChannel.onmessage = async (event) => {
                     if (event.data && event.data.type === 'settings-updated') {
+                        // A partial (ticker-order only) update lacks the settings
+                        // fields below; treating it as full would reset them.
+                        if (!event.data.settings || event.data.settings.partial === true) return;
                         const zoomBefore = globalChartSettings.ChartZoomFilterPercent;
                         await logToBackend('info', '[Chart] Received settings update broadcast, refreshing colors...');
                         

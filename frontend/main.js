@@ -941,8 +941,10 @@ async function saveTickerOrder() {
             broadcastSettings(settings);
         } else {
             // The order is committed; tell other windows even when the reload
-            // failed, or a later Settings save can restore the old order.
-            broadcastSettings({ TickerOrder: order });
+            // failed, or a later Settings save can restore the old order. The
+            // partial flag keeps chart/profile listeners from treating missing
+            // settings fields as defaults.
+            broadcastSettings({ TickerOrder: order, partial: true });
         }
     } catch (error) {
         console.error('[Ticker Order] Error saving order:', error);
