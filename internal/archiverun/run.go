@@ -35,6 +35,7 @@ func Run() {
 		return
 	}
 	if settings.EnableLogging {
+		utils.InstallCrashOutput()
 		if err := utils.InitLogger("./logs"); err == nil {
 			utils.Logf("[archive-run] File logger initialized")
 		}

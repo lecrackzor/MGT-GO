@@ -4297,12 +4297,21 @@ export function installStandaloneProfile() {
 
     let clockGeneration = 0;
     let clockBusy = false;
+    let lastHistoricalPollAt = 0;
+    const HISTORICAL_POLL_MS = 60 * 1000;
     async function refreshClock() {
         // One refresh at a time: the 2 s timer used to supersede a response
         // that took longer than 2 s, so a slow host never updated its clock.
         if (clockBusy) return;
         clockBusy = true;
         try {
+        const pollMs = Date.now();
+        if (!followSession) {
+            // A pinned historical date has no new bars; back the poll off from
+            // every 2 s to once a minute instead of querying chart-data forever.
+            if (lastHistoricalPollAt && pollMs - lastHistoricalPollAt < HISTORICAL_POLL_MS) return;
+            lastHistoricalPollAt = pollMs;
+        }
         const mine = ++clockGeneration;
         if (followSession) {
             try {

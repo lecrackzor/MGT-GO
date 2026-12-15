@@ -532,6 +532,20 @@ rows were deleted or rewritten by hand).
     migration lock/orphan-backup marker, per-field cross-process ledger merge,
     Windows absolute roots, multi-entry profile-prior cache, expansion/spool
     budgets, and intraday transaction batching.
+  - Command Code broad R35: PlannedEndpoints filters checked profile layers by
+    subscription tier so intraday backfill cannot request a forbidden layer;
+    archive-run installs crash output through the shared utils helper; the
+    market pill uses absolute session instants and trusts the server
+    market_open flag; per-ticker write errors clear on successful commit;
+    `[INGEST]` logs only when reject counts change; pinned historical profile
+    windows back off chart-data polling to 60 s; repeat majors stores are
+    skipped when cached samples are unchanged; and corrupt duplicate configs
+    are validated before migration. Deferred: expansion/spool budgets,
+    trim/migration online guards, `CompleteSetup` serialization,
+    same-timestamp majors refresh/flight snapshots, platform command timeouts,
+    log `O_NOFOLLOW`, migration lock/orphan-backup marker, per-field ledger
+    merge, Windows absolute roots, multi-entry prior cache, and intraday
+    transaction batching.
 
 ## Verification
 
@@ -643,6 +657,11 @@ rows were deleted or rewritten by hand).
   `v1.3.0-173-g932776b-dirty`, the archive pass settled 59/59 and exited 0,
   `mgt-audit` reported 59 tickers with zero warnings, the verifier 59/59 with
   zero problems and no nonempty WAL remained.
+- R35 gate (2026-12-15): full Go and race tests, vet/gofmt, 66 frontend node
+  tests (including 3 new market-pill tests) and the Windows cross-build pass;
+  binary rebuilt with `v1.3.0-174-gc78d227-dirty`, the archive pass exited 0
+  with 59 tickers settled, `mgt-audit` reported 59 tickers with zero warnings,
+  the verifier 59/59 with 0 problems and no nonempty WAL remained.
 
 ## Remaining audit notes
 

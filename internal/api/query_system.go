@@ -155,7 +155,16 @@ func endpointsForSettings(settings *config.Settings) []string {
 		endpoints = filterEndpointsByHiddenPlots(endpoints, hiddenPlots)
 	}
 	if config.ProfileEnabled(settings) {
-		endpoints = mergeEndpoints(endpoints, config.ProfileEndpoints(settings))
+		// ProfileEndpoints does not filter by subscription tier; drop every
+		// layer the account cannot call so backfill does not request a
+		// forbidden endpoint and trip the account-wide 403 denial.
+		allowed := make([]string, 0, 8)
+		for _, name := range config.ProfileEndpoints(settings) {
+			if tierCollects(tiers, name) {
+				allowed = append(allowed, name)
+			}
+		}
+		endpoints = mergeEndpoints(endpoints, allowed)
 	}
 	return endpoints
 }

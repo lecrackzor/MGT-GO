@@ -364,12 +364,27 @@ func (a *App) logIngestStats() {
 		}
 		return n
 	}
-	if sum(s.RejectedStale)+sum(s.RejectedOutOfSession)+sum(s.RejectedNoTimestamp)+sum(s.PlaceholderZero)+sum(s.OwnerMissing) == 0 {
+	accepted := sum(s.Accepted)
+	rejects := [5]int64{
+		sum(s.RejectedStale),
+		sum(s.RejectedOutOfSession),
+		sum(s.RejectedNoTimestamp),
+		sum(s.PlaceholderZero),
+		sum(s.OwnerMissing),
+	}
+	if rejects[0]+rejects[1]+rejects[2]+rejects[3]+rejects[4] == 0 {
 		return
 	}
+	a.ingestLogLock.Lock()
+	if a.ingestLogKnown && rejects == a.ingestLogTotals {
+		a.ingestLogLock.Unlock()
+		return
+	}
+	a.ingestLogTotals = rejects
+	a.ingestLogKnown = true
+	a.ingestLogLock.Unlock()
 	utils.Logf("[INGEST] accepted=%d stale=%d out_of_session=%d no_ts=%d placeholder_zero=%d owner_missing=%d",
-		sum(s.Accepted), sum(s.RejectedStale), sum(s.RejectedOutOfSession),
-		sum(s.RejectedNoTimestamp), sum(s.PlaceholderZero), sum(s.OwnerMissing))
+		accepted, rejects[0], rejects[1], rejects[2], rejects[3], rejects[4])
 }
 
 func (a *App) requestQuit(reason string) {

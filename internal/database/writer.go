@@ -224,6 +224,9 @@ func (dw *DataWriter) recordCommitted(ticker string, writes []*PendingWrite) {
 	if newest > dw.lastCommitted[ticker] {
 		dw.lastCommitted[ticker] = newest
 	}
+	// A later successful commit clears the ticker's error count so the health
+	// chip recovers instead of staying red forever on historical failures.
+	delete(dw.writeErrors, ticker)
 	dw.healthMu.Unlock()
 }
 

@@ -1,5 +1,6 @@
 import { logToBackend, setChartDebug } from '../shared/logging.js';
 import { describeHealth } from '../shared/health.js';
+import { marketPillStatus } from '../shared/market_pill.js';
 import { getDefaultChartColors, datasetLabelsFromMetadata, priceScaleTag, isChartColorOffValue } from '../shared/series.js';
 import { splitSegmentsToLwArrays, SegmentPrimitive, segmentPairsToLineDataWithGaps, HorizontalSegmentsPaneView } from './series.js';
 import { optimizeDataPoints, getMarketDate, getMarketHoursLocal, getMarketHoursET, marketSessionBounds, filterToMarketHours } from './data.js';
@@ -1958,27 +1959,28 @@ function captureWindow() {
                     pill.textContent = 'Closed';
                     return;
                 }
-                if (!marketHoursLocal || !marketHoursLocal.open || !marketHoursLocal.close) {
+                if (!marketHoursLocal) {
                     pill.className = 'pill';
                     pill.textContent = '—';
                     return;
                 }
-                const now = new Date();
-                const openParts = marketHoursLocal.open.split(':').map(Number);
-                const closeParts = marketHoursLocal.close.split(':').map(Number);
-                const open = new Date(now); open.setHours(openParts[0], openParts[1], 0, 0);
-                const close = new Date(now); close.setHours(closeParts[0], closeParts[1], 0, 0);
-                if (close.getTime() <= open.getTime()) close.setDate(close.getDate() + 1);
-                if (now < open) {
-                    pill.className = 'pill closed';
-                    pill.textContent = 'Closed · opens in ' + formatCountdown(open - now);
-                } else if (now < close) {
+                const status = marketPillStatus({
+                    nowMs: Date.now(),
+                    openMs: Date.parse(marketHoursLocal.openAt || ''),
+                    closeMs: Date.parse(marketHoursLocal.closeAt || ''),
+                    openFromServer: marketOpenFromServer,
+                });
+                if (status.state === 'open') {
                     pill.className = 'pill open';
-                    pill.textContent = 'Open · ' + formatCountdown(close - now) + ' to close';
-                } else {
-                    pill.className = 'pill closed';
-                    pill.textContent = 'Closed';
+                    pill.textContent = status.countdownMs != null
+                        ? 'Open · ' + formatCountdown(status.countdownMs) + ' to close'
+                        : 'Open';
+                    return;
                 }
+                pill.className = 'pill closed';
+                pill.textContent = status.countdownMs != null
+                    ? 'Closed · opens in ' + formatCountdown(status.countdownMs)
+                    : 'Closed';
             }
 
             // The loader counts rows stamped outside this date's session and

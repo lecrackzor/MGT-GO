@@ -150,15 +150,18 @@ export async function getMarketHoursLocal() {
         if (response.ok) {
             const data = await response.json();
             await logToBackend('info', `[Chart] Fetched market hours from API (ET): ${data.open} - ${data.close}`);
-            
             const [etOpenHour, etOpenMin] = data.open.split(':').map(Number);
             const [etCloseHour, etCloseMin] = data.close.split(':').map(Number);
             const localOpen = convertETClockToLocalHHMM(etOpenHour, etOpenMin);
             const localClose = convertETClockToLocalHHMM(etCloseHour, etCloseMin);
-            
+            // Prefer the server's absolute session instants so a local date
+            // that differs from the ET session date still anchors to the right
+            // local day.
+            const fallbackBounds = marketSessionBounds(etDateForInstant(new Date()), { open: data.open, close: data.close });
+            const openAt = typeof data.open_at === 'string' && data.open_at ? data.open_at : fallbackBounds.open.toISOString();
+            const closeAt = typeof data.close_at === 'string' && data.close_at ? data.close_at : fallbackBounds.close.toISOString();
             await logToBackend('info', `[Chart] Converted ET to local: ${data.open} ET -> ${localOpen} local, ${data.close} ET -> ${localClose} local`);
-            
-            return { open: localOpen, close: localClose };
+            return { open: localOpen, close: localClose, openAt, closeAt };
         }
     } catch (error) {
         await logToBackend('warn', `[Chart] Could not fetch market hours, using defaults: ${error.message || error}`);
@@ -166,8 +169,9 @@ export async function getMarketHoursLocal() {
     // Fallback: Market hours are 9:30 AM - 4:00 PM ET (DST-aware conversion).
     const localOpen = convertETClockToLocalHHMM(9, 30);
     const localClose = convertETClockToLocalHHMM(16, 0);
+    const bounds = marketSessionBounds(etDateForInstant(new Date()), { open: '09:30', close: '16:00' });
     await logToBackend('warn', `[Chart] Using fallback market hours: 09:30 ET -> ${localOpen} local, 16:00 ET -> ${localClose} local`);
-    return { open: localOpen, close: localClose };
+    return { open: localOpen, close: localClose, openAt: bounds.open.toISOString(), closeAt: bounds.close.toISOString(), fallback: true };
 }
 
 // Function to filter data to a market date's ET session, working in absolute

@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"time"
 	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
@@ -111,27 +109,6 @@ func apiRequestAllowed(r *http.Request) bool {
 	return true
 }
 
-func installCrashOutput() {
-	dir := "logs"
-	// Refuse a symlinked logs directory; MkdirAll would follow it elsewhere.
-	if info, err := os.Lstat(dir); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
-		return
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
-	}
-	crashPath := filepath.Join(dir, "crash.log")
-	if info, err := os.Lstat(crashPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return
-	}
-	f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		return
-	}
-	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
-	_ = f.Close() // SetCrashOutput duplicates the descriptor
-}
-
 func main() {
 	if versionRequested(os.Args[1:]) {
 		fmt.Println(app.Version)
@@ -156,7 +133,7 @@ func main() {
 
 	// Initialize file logger conditionally based on EnableLogging setting
 	if enableLogging {
-		installCrashOutput()
+		utils.InstallCrashOutput()
 		if err := utils.InitLogger("./logs"); err != nil {
 			log.Printf("WARNING: Failed to initialize file logger: %v. Continuing with console logging only.", err)
 		} else {
@@ -329,8 +306,10 @@ func main() {
 			// previous session's cached values.
 			w.Header().Set("Cache-Control", "no-store")
 			json.NewEncoder(w).Encode(map[string]string{
-				"open":  openET.Format("15:04"),
-				"close": closeET.Format("15:04"),
+				"open":     openET.Format("15:04"),
+				"close":    closeET.Format("15:04"),
+				"open_at":  openET.Format(time.RFC3339),
+				"close_at": closeET.Format(time.RFC3339),
 			})
 			return
 		}

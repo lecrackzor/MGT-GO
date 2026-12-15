@@ -88,11 +88,17 @@ type App struct {
 	lastLoggedMarketOpen *bool
 	lastLoggedNextOpen   string
 	marketOpenLogLock    sync.Mutex
+	// Ingest log change tracking: cumulative reject counters must not emit a
+	// new [INGEST] line every minute once any historical rejection exists.
+	ingestLogLock   sync.Mutex
+	ingestLogTotals [5]int64
+	ingestLogKnown  bool
 
 	// Ninja historical majors cache, keyed by ticker and date.
-	majorsMu    sync.Mutex
-	majorsCache map[string]*majorsEntry
-	majorsErr   map[string]error
+	majorsMu     sync.Mutex
+	majorsCache  map[string]*majorsEntry
+	majorsErr    map[string]error
+	majorsStored map[string]uint64 // sample hash last stored per cache key
 	// majorsFetch overrides the client call in tests; nil uses apiClient.
 	majorsFetch func(ctx context.Context, apiKey, ticker string, start, end int64) ([]api.HistMajor, error)
 }

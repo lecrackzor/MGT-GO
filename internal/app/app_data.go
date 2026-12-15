@@ -184,7 +184,7 @@ func (a *App) attachHistoricalMajors(ticker string, date time.Time, result map[s
 	key := majorsCacheKey(settings.NinjaAPIKey, ticker, date)
 	samples, fresh := a.cachedHistoricalMajors(key)
 	if len(samples) > 0 {
-		a.applyHistoricalMajors(ticker, date, result, times, samples)
+		a.applyHistoricalMajors(key, ticker, date, result, times, samples)
 	}
 	if !fresh {
 		a.warmHistoricalMajors(key, ticker, date)
@@ -193,13 +193,22 @@ func (a *App) attachHistoricalMajors(ticker string, date time.Time, result map[s
 
 // applyHistoricalMajors merges cached samples into one chart response and
 // keeps them in the day's file.
-func (a *App) applyHistoricalMajors(ticker string, date time.Time, result map[string]interface{}, times database.ChartSeries, samples []api.HistMajor) {
+func (a *App) applyHistoricalMajors(key, ticker string, date time.Time, result map[string]interface{}, times database.ChartSeries, samples []api.HistMajor) {
 	if len(samples) == 0 {
 		return
 	}
 	call, put := alignHistoricalMajors(times, samples)
 	result["major_call_gamma"] = mergeMajorLevels(seriesOf(result["major_call_gamma"], len(times)), call)
 	result["major_put_gamma"] = mergeMajorLevels(seriesOf(result["major_put_gamma"], len(times)), put)
+	sampleHash := majorsSamplesHash(samples)
+	a.majorsMu.Lock()
+	sameSamples := a.majorsStored != nil && a.majorsStored[key] == sampleHash
+	a.majorsMu.Unlock()
+	if sameSamples {
+		// The cached samples are unchanged and were already stored. Skip the
+		// pending-bars DB check on every chart poll of a fixed historical day.
+		return
+	}
 	// Store what the feed gave us. A chart is the only way some days are
 	// ever drawn, and the feed forgets a session, so this is the one chance to
 	// keep the levels for that day.
@@ -211,9 +220,36 @@ func (a *App) applyHistoricalMajors(ticker string, date time.Time, result map[st
 	defer a.bgWG.Done()
 	if stored, err := a.storeMajorLevels(ticker, date, samples); err != nil {
 		a.debugPrint(fmt.Sprintf("GetChartData: store historical majors for %s: %v", ticker, err), "error")
-	} else if stored.Filled > 0 {
-		a.debugPrint(fmt.Sprintf("GetChartData: stored %d major level row(s) for %s on %s", stored.Filled, ticker, date.Format("2006-01-02")), "app")
+	} else {
+		a.majorsMu.Lock()
+		if a.majorsStored == nil {
+			a.majorsStored = make(map[string]uint64)
+		}
+		a.majorsStored[key] = sampleHash
+		a.majorsMu.Unlock()
+		if stored.Filled > 0 {
+			a.debugPrint(fmt.Sprintf("GetChartData: stored %d major level row(s) for %s on %s", stored.Filled, ticker, date.Format("2006-01-02")), "app")
+		}
 	}
+}
+
+// majorsSamplesHash fingerprints the cached samples so a poll can skip the DB
+// store check when the feed data has not changed since the last store.
+func majorsSamplesHash(samples []api.HistMajor) uint64 {
+	h := uint64(14695981039346656037)
+	mix := func(v uint64) {
+		for i := 0; i < 8; i++ {
+			h ^= v & 0xff
+			h *= 1099511628211
+			v >>= 8
+		}
+	}
+	for _, s := range samples {
+		mix(uint64(s.Timestamp))
+		mix(math.Float64bits(s.Call))
+		mix(math.Float64bits(s.Put))
+	}
+	return h
 }
 
 // mergeMajorLevels keeps every stored value and fills the gaps from the feed.

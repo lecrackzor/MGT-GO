@@ -187,6 +187,14 @@ func (sm *SettingsManager) detectAndMigrateDuplicateConfig() {
 		if err != nil {
 			continue
 		}
+		// Validate before installing a duplicate as canonical: a corrupt file
+		// copied here would fail LoadSettings and later SaveSettings refuses
+		// to overwrite it, wedging every save until it is manually removed.
+		var parsed Settings
+		if err := yaml.Unmarshal(data, &parsed); err != nil {
+			log.Printf("Config: skipping corrupt duplicate config at %s: %v", alt, err)
+			continue
+		}
 		dir := filepath.Dir(canonicalAbs)
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			continue
