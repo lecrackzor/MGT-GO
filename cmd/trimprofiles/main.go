@@ -41,6 +41,7 @@ func main() {
 	}
 
 	var files []string
+	var walkProblems int
 	for _, root := range roots {
 		info, err := os.Stat(root)
 		if err != nil {
@@ -55,6 +56,8 @@ func main() {
 		}
 		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
+				fmt.Fprintf(os.Stderr, "walk %s: %v\n", path, err)
+				walkProblems++
 				return nil
 			}
 			if info.IsDir() {
@@ -77,7 +80,7 @@ func main() {
 
 	var totalSource, totalDest int64
 	var totalDropped, totalDroppedChanged int
-	problems := 0
+	problems := walkProblems
 	for i, src := range files {
 		dst := filepath.Join(*outDir, src)
 		if !insideOut(dst) {

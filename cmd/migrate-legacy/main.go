@@ -25,10 +25,12 @@ func main() {
 	}
 
 	var files []string
+	walkProblems := 0
 	for _, root := range roots {
 		info, err := os.Stat(root)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", root, err)
+			walkProblems++
 			continue
 		}
 		if !info.IsDir() {
@@ -38,7 +40,12 @@ func main() {
 			continue
 		}
 		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "walk %s: %v\n", path, err)
+				walkProblems++
+				return nil
+			}
+			if info.IsDir() {
 				return nil
 			}
 			if isChartDB(path) {
@@ -48,8 +55,7 @@ func main() {
 		})
 	}
 
-	migrated, skipped, problems := 0, 0, 0
-	migratedPaths := make(map[string]bool)
+	migrated, skipped, problems := 0, 0, walkProblems
 	for i, path := range files {
 		rep, err := database.InspectLegacyChart(path)
 		if err != nil {
@@ -58,6 +64,7 @@ func main() {
 			continue
 		}
 		if rep.Skipped != "" && !rep.OrphanedProfile {
+			skipped++
 			continue // already clean or unmigratable; not counted as a problem
 		}
 		if !*apply {
@@ -83,21 +90,11 @@ func main() {
 		}
 		fmt.Printf("[%d/%d] %s  %d blob rows -> %d ladder rows across %d endpoints (backup: %s)\n",
 			i+1, len(files), path, rep.BlobRows, rep.LadderRows, rep.Endpoints, filepath.Base(rep.BackupPath))
-		migratedPaths[path] = true
 		migrated++
 	}
 
-	for _, path := range files {
-		if migratedPaths[path] {
-			// A just-migrated chart no longer carries profiles_blob; counting it
-			// as skipped as well as migrated made the summary contradictory.
-			continue
-		}
-		if rep, err := database.InspectLegacyChart(path); err == nil && rep.Skipped != "" {
-			skipped++
-		}
-	}
-
+	// The classification loop above already counted every migrated/skipped
+	// file; a second inspection pass would only double the I/O.
 	if !*apply {
 		fmt.Printf("\nDRY RUN: %d chart DBs would be migrated. Rerun with --apply to write.\n", migrated)
 	} else {

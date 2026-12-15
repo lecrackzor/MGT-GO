@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"market-terminal/internal/utils"
@@ -68,7 +67,9 @@ func PruneOldDays(dataDir string, keepDays int, now time.Time) ([]string, error)
 
 	location := utils.GetMarketTimezone()
 	nowET := now.In(location)
-	today := utils.GetMarketDateForDate(nowET)
+	// Normalize to ET midnight: carrying the clock time into the cutoff pruned
+	// the boundary day once the clock passed its folder timestamp.
+	today := time.Date(nowET.Year(), nowET.Month(), nowET.Day(), 0, 0, 0, 0, location)
 	cutoff := today.AddDate(0, 0, -keepDays)
 
 	var removed []string
@@ -76,7 +77,9 @@ func PruneOldDays(dataDir string, keepDays int, now time.Time) ([]string, error)
 		if !entry.IsDir() || !hasPrefixFold(entry.Name(), prefix) {
 			continue
 		}
-		stamp := strings.TrimPrefix(entry.Name(), prefix)
+		// Slice by the matched prefix length; TrimPrefix is case-sensitive and
+		// would leave the whole name on a differently-cased Windows root.
+		stamp := entry.Name()[len(prefix):]
 		day, parseErr := time.ParseInLocation(dayFolderLayout, stamp, location)
 		if parseErr != nil {
 			continue

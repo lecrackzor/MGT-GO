@@ -599,14 +599,14 @@ func auditDay(folder dayFolder, want func(string) bool) DayReport {
 		switch {
 		case strings.HasSuffix(lowerName, ".profiles.db"):
 			day.hasAnyDB = true
-			ticker := strings.TrimSuffix(name, ".profiles.db")
+			ticker := name[:len(name)-len(".profiles.db")]
 			if !want(ticker) {
 				continue
 			}
 			day.Files = append(day.Files, auditProfiles(full, ticker))
 		case strings.HasSuffix(lowerName, ".db"):
 			day.hasAnyDB = true
-			ticker := strings.TrimSuffix(name, ".db")
+			ticker := name[:len(name)-len(".db")]
 			if !want(ticker) {
 				continue
 			}

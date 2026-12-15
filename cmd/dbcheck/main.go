@@ -99,10 +99,10 @@ func main() {
 			var rep fileReport
 			switch {
 			case strings.HasSuffix(lowerName, ".profiles.db"):
-				ticker := strings.TrimSuffix(name, ".profiles.db")
+				ticker := name[:len(name)-len(".profiles.db")]
 				rep = auditProfiles(full, ticker, folder)
 			case strings.HasSuffix(lowerName, ".db"):
-				ticker := strings.TrimSuffix(name, ".db")
+				ticker := name[:len(name)-len(".db")]
 				rep = auditChart(full, ticker, folder)
 			default:
 				continue

@@ -1128,7 +1128,7 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 	}
 	if err := tx.Commit(); err != nil {
 		dw.pool.Discard(path)
-		dw.forgetProfileHeads(path)
+		dw.forgetProfileHeadsLocked(path)
 		return fmt.Errorf("failed to commit profiles: %w", err)
 	}
 	for _, endpoint := range order {
@@ -1538,6 +1538,9 @@ func (dw *DataWriter) deduplicateWrites(writes []*PendingWrite, tolerance float6
 				// earlier ladder falls back to the later row time and looks fresh.
 				sorted[i+1].Profiles = mergeProfiles(sorted[i].Profiles, sorted[i+1].Profiles)
 				sorted[i+1].EndpointTS = mergeEndpointTS(sorted[i].EndpointTS, sorted[i+1].EndpointTS)
+				// Scalars present only in the earlier sample must not be lost
+				// just because the later sample is the one kept.
+				sorted[i+1].Scalars = mergeProfiles(sorted[i].Scalars, sorted[i+1].Scalars)
 				continue
 			}
 		}

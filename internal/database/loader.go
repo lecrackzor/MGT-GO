@@ -110,7 +110,6 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 		return nil, 0, fmt.Errorf("failed to check file existence: %w", err)
 	}
 	dl.logf("loader", "LoadChartData: Database file exists for %s: %s (size: %d bytes)", ticker, dbPath, fileInfo.Size())
-	dl.migrateFile(dbPath)
 
 	// Get connection
 	db, err := dl.pool.GetConnection(dbPath, true) // Read-only
@@ -317,7 +316,6 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 		}
 		return nil, fmt.Errorf("failed to check file existence: %w", err)
 	}
-	dl.migrateFile(dbPath)
 	db, err := dl.pool.GetConnection(dbPath, true) // Read-only
 	if err != nil {
 		dl.pool.Discard(dbPath)
@@ -404,7 +402,6 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		return nil, fmt.Errorf("failed to check file existence: %w", err)
 	}
 	dl.logf("loader", "LoadTickerData: Database file exists for %s: %s (size: %d bytes)", ticker, dbPath, fileInfo.Size())
-	dl.migrateFile(dbPath)
 
 	// Get connection
 	db, err := dl.pool.GetConnection(dbPath, true) // Read-only
@@ -983,9 +980,6 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 // Each endpoint keeps its own latest row, then deltas are applied back to the
 // last full ladder. A nil snapshot means the file has no rows for the request.
 func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []string, minTS float64) (*ProfileSnapshot, error) {
-	if err := prepareProfileStore(path); err != nil {
-		return nil, fmt.Errorf("failed to prepare profile file: %w", err)
-	}
 	db, err := dl.pool.GetConnection(path, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get profile connection: %w", err)

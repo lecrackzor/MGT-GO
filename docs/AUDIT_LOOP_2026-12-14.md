@@ -408,6 +408,18 @@ rows were deleted or rewritten by hand).
     with the shutdown wait group. Deferred: zip/gzip/JSON expansion limits, an
     aggregate spool budget, same-timestamp majors-cache refresh and flight
     results, and scheduled task/unit definition refresh.
+  - Command Code recovery/database R21: the profile commit-error path uses the
+    locked head-forget helper (no self-deadlock); a discard requested while a
+    handle is pinned is deferred to the last Unpin; dedup merges scalars from
+    both samples; retention slices by the matched prefix length and normalizes
+    the boundary to ET midnight; `migrate-legacy` counts skipped files once and
+    reports walk errors/exit status; `trimprofiles` reports walk errors; audit
+    tools strip uppercase suffixes by length; the majors sweep skips full NYSE
+    closures; intraday ladder fills flush at the chunk bound; read paths no
+    longer run index DDL or create profile tables. Deferred: trim online
+    backup/swap guard, concurrent-migration lock, orphan-backup marker,
+    per-field ledger merge, Windows trim roots, multi-entry prior cache, and
+    spool/expansion limits.
 
 ## Verification
 
@@ -468,6 +480,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R22 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R21 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

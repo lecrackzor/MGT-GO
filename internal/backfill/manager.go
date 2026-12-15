@@ -1028,6 +1028,14 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 					Endpoint:  category.Endpoint,
 					Payload:   payload,
 				})
+				// Bound the buffer the same way the archive path does; a long
+				// full-session gap must not accumulate every ladder in memory.
+				if len(fills) >= database.ProfileFillChunkRows {
+					if err := m.writeRecovered(ticker, date, settings, nil, fills, report, database.RowSourceIntraday); err != nil {
+						return err
+					}
+					fills = nil
+				}
 				return nil
 			})
 			report.Requests++
@@ -1301,7 +1309,7 @@ func (m *Manager) sweepMajors(ctx context.Context, settings *config.Settings, da
 enqueue:
 	for offset := 1; offset <= days; offset++ {
 		day := today.AddDate(0, 0, -offset)
-		if day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+		if utils.IsWeekend(day) || utils.IsFullMarketClosure(day) {
 			continue
 		}
 		dateStr := day.Format("2006-01-02")

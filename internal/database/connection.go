@@ -151,6 +151,11 @@ type pooledConnection struct {
 	// entry: the holder never re-enters GetConnection, so lastUsed cannot be
 	// refreshed and the reaper would otherwise close a handle still being used.
 	pins int
+	// discardPending records that an error path asked to discard this handle
+	// while it was pinned. Closing it immediately would make the holder's next
+	// chunk fail through no fault of its own, so the close happens on the last
+	// Unpin instead.
+	discardPending bool
 }
 
 // NewConnectionPool creates a new connection pool.
@@ -457,6 +462,12 @@ func (p *ConnectionPool) Unpin(path string) {
 	if pc, ok := p.connections[path]; ok && pc.pins > 0 {
 		pc.pins--
 		pc.lastUsed = time.Now()
+		if pc.pins == 0 && pc.discardPending {
+			// A failed COMMIT may have left a transaction open on this handle;
+			// close it now that no holder is using it.
+			pc.db.Close()
+			delete(p.connections, path)
+		}
 	}
 }
 
@@ -579,7 +590,8 @@ func (p *ConnectionPool) Discard(filepath string) {
 		if pc.pins > 0 {
 			// A live FillLadderSession still owns this handle. Closing it from
 			// an error path would make its next chunk fail through no fault of
-			// its own; Unpin/cleanup handles it after the holder is done.
+			// its own; remember the request and close on the last Unpin.
+			pc.discardPending = true
 			return
 		}
 		pc.db.Close()
