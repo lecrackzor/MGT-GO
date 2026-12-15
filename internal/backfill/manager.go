@@ -1519,6 +1519,7 @@ func (m *Manager) processTickerEOD(ctx context.Context, settings *config.Setting
 		} else if isSubscriptionDenied(majorsErr) {
 			m.mu.Lock()
 			m.majorsDenied = true
+			m.majorsDeniedKey = denialKey(settings)
 			m.mu.Unlock()
 			m.log("backfill", "archive pass %s: majors access denied for %s: %v", date.Format("2006-01-02"), ticker, majorsErr)
 		}
@@ -1664,7 +1665,9 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// this ledger's share: an intraday fill followed by an archive retry must
 	// not get a second full EODMaxLadderMB.
 	capBase := baseBytes
-	if onDisk, err := m.writer.FillLadderBytes(ticker, date); err == nil && onDisk > capBase {
+	if onDisk, err := m.writer.FillLadderBytes(ticker, date); err != nil {
+		return fail(fmt.Errorf("read existing ladder bytes: %w", err))
+	} else if onDisk > capBase {
 		capBase = onDisk
 	}
 
@@ -1855,10 +1858,12 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// is a silent parse failure, not a completed download, so leave the day
 	// open and let the next pass retry instead of recording success.
 	if baseScalars+report.Scalars+baseLadders+report.Ladders == 0 {
-		if inSessionSamples > 0 {
-			// The archive carried in-session rows but every one was already on
-			// disk (a crash after the commit, before the ledger save). Settle
-			// the day instead of re-downloading the same archive forever.
+		if inSessionSamples > 0 && (baseScalars > 0 || baseLadders > 0) {
+			// The archive carried in-session rows and the ledger shows earlier
+			// progress from this ticker-day, so the retry is a no-op against
+			// rows already on disk. Settle instead of re-downloading forever.
+			// Without ledger progress, a rejected/empty archive must not be
+			// recorded as complete.
 			store.set(dateStr, ticker, record{
 				Source:      "eod",
 				ArchiveDate: dateStr,
@@ -2001,6 +2006,12 @@ func mergeScalars(into map[float64]map[string]interface{}, ranks map[float64]map
 			}
 		}
 		row[key] = value
+	}
+	// Allocating the row before knowing a field is accepted left empty maps in
+	// scalars; the writer then stamped them with src and created a hole bar.
+	if len(row) == 0 {
+		delete(into, ts)
+		delete(ranks, ts)
 	}
 }
 

@@ -336,7 +336,7 @@ func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared in
 		if spot == 0 {
 			continue
 		}
-		c, ok := cash[int64(ts)]
+		c, ok := cash[ts]
 		if !ok || c == 0 {
 			continue
 		}
@@ -355,8 +355,9 @@ func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared in
 	return sum / float64(shared), min, max, shared, nil
 }
 
-// spotByTimestamp reads a chart file's non-null spots keyed by integer second.
-func spotByTimestamp(db *sql.DB) (map[int64]float64, error) {
+// spotByTimestamp reads a chart file's non-null spots keyed by the exact
+// vendor timestamp. Truncating to whole seconds collapsed sub-second samples.
+func spotByTimestamp(db *sql.DB) (map[float64]float64, error) {
 	if ok, err := tableExists(db, "ticker_data"); err != nil {
 		return nil, err
 	} else if !ok {
@@ -367,13 +368,13 @@ func spotByTimestamp(db *sql.DB) (map[int64]float64, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[int64]float64)
+	out := make(map[float64]float64)
 	for rows.Next() {
 		var ts, spot float64
 		if err := rows.Scan(&ts, &spot); err != nil {
 			return nil, err
 		}
-		out[int64(ts)] = spot
+		out[ts] = spot
 	}
 	return out, rows.Err()
 }
@@ -593,16 +594,17 @@ func auditDay(folder dayFolder, want func(string) bool) DayReport {
 			continue
 		}
 		name := entry.Name()
+		lowerName := strings.ToLower(name)
 		full := filepath.Join(folder.path, name)
 		switch {
-		case strings.HasSuffix(name, ".profiles.db"):
+		case strings.HasSuffix(lowerName, ".profiles.db"):
 			day.hasAnyDB = true
 			ticker := strings.TrimSuffix(name, ".profiles.db")
 			if !want(ticker) {
 				continue
 			}
 			day.Files = append(day.Files, auditProfiles(full, ticker))
-		case strings.HasSuffix(name, ".db"):
+		case strings.HasSuffix(lowerName, ".db"):
 			day.hasAnyDB = true
 			ticker := strings.TrimSuffix(name, ".db")
 			if !want(ticker) {

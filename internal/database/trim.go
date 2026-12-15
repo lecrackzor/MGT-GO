@@ -147,7 +147,11 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 	stmt.Close()
 
 	// The fill table is already normalized full ladders; copy it unchanged.
-	if tableExists(read, "endpoint_profile_fill") {
+	fillExists, err := tableExists(read, "endpoint_profile_fill")
+	if err != nil {
+		return nil, fmt.Errorf("check fill table: %w", err)
+	}
+	if fillExists {
 		if _, err := tx.Exec(`
 			CREATE TABLE IF NOT EXISTS endpoint_profile_fill (
 				timestamp REAL NOT NULL,
@@ -196,7 +200,11 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 
 	// Revamp's tagged fill chains are copied verbatim too: a trim must not drop
 	// the recovered ladders that only fill2 holds.
-	if tableExists(read, "endpoint_profile_fill2") {
+	fill2Exists, err := tableExists(read, "endpoint_profile_fill2")
+	if err != nil {
+		return nil, fmt.Errorf("check fill2 table: %w", err)
+	}
+	if fill2Exists {
 		if _, err := tx.Exec(`
 			CREATE TABLE IF NOT EXISTS endpoint_profile_fill2 (
 				timestamp REAL NOT NULL,
@@ -250,7 +258,11 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 
 	// endpoint_seen carries per-endpoint vendor/fetch times used for layer-age
 	// and staleness notes. Trimming used to drop it, losing that evidence.
-	if tableExists(read, "endpoint_seen") {
+	seenExists, err := tableExists(read, "endpoint_seen")
+	if err != nil {
+		return nil, fmt.Errorf("check endpoint_seen table: %w", err)
+	}
+	if seenExists {
 		if _, err := tx.Exec(`
 			CREATE TABLE IF NOT EXISTS endpoint_seen (
 				endpoint TEXT PRIMARY KEY,
@@ -435,7 +447,14 @@ func trimEndpoint(read *sql.DB, stmt *sql.Stmt, endpoint string, cadence float64
 	return ep
 }
 
-func tableExists(db *sql.DB, name string) bool {
+func tableExists(db *sql.DB, name string) (bool, error) {
 	var got string
-	return db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`, name).Scan(&got) == nil
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`, name).Scan(&got)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }

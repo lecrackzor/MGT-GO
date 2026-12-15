@@ -239,7 +239,12 @@ func (dl *DataLoader) extendLiveFrom(db profileQuery, endpoint string, at *float
 		return nil, 0, 0, false, err
 	}
 	if len(items) == 0 {
-		// Nothing newer; the cached body already answers at.
+		// Nothing newer in the range, but a commit between the version read and
+		// this query can have changed rows at or before the cached instant.
+		// Re-read the version before serving the cached body.
+		if after, ok := readDataVersion(db); haveBefore && ok && after != before {
+			return nil, 0, 0, false, nil
+		}
 		return body, lastTS, 0, true, nil
 	}
 	for _, item := range items {

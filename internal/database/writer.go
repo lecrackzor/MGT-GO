@@ -890,6 +890,9 @@ func (dw *DataWriter) writeChartRows(ticker string, date time.Time, writes []*Pe
 	// Commit transaction. WAL checkpointing stays on the background flusher.
 	// A per-flush TRUNCATE checkpoint contended with readers.
 	if err := tx.Commit(); err != nil {
+		// A failed COMMIT can leave the transaction open on the pooled
+		// connection; discard it so the next borrower starts clean.
+		dw.pool.Discard(dbPath)
 		return fmt.Errorf("failed to commit: %w", err)
 	}
 	return nil
@@ -1124,6 +1127,8 @@ func (dw *DataWriter) flushProfiles(ticker, chartPath string, writes []*PendingW
 		heads[endpoint] = head
 	}
 	if err := tx.Commit(); err != nil {
+		dw.pool.Discard(path)
+		dw.forgetProfileHeads(path)
 		return fmt.Errorf("failed to commit profiles: %w", err)
 	}
 	for _, endpoint := range order {

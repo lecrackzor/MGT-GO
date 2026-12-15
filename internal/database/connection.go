@@ -103,6 +103,11 @@ func NewDBConnection(path string) (*sql.DB, error) {
 	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
 		return nil, fmt.Errorf("open read-only %s: live WAL sidecar (%d bytes); checkpoint it or audit a copy", path, info.Size())
 	}
+	// A hot rollback journal means a crashed writer left uncommitted changes
+	// that only SQLite's recovery can undo; immutable=1 would read them raw.
+	if info, err := os.Stat(path + "-journal"); err == nil && info.Size() > 0 {
+		return nil, fmt.Errorf("open read-only %s: hot rollback journal (%d bytes); let SQLite recover it or audit a copy", path, info.Size())
+	}
 	db, err := sql.Open("sqlite", ImmutableDSN(path))
 	if err != nil {
 		return nil, err

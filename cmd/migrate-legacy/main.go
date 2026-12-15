@@ -49,6 +49,7 @@ func main() {
 	}
 
 	migrated, skipped, problems := 0, 0, 0
+	migratedPaths := make(map[string]bool)
 	for i, path := range files {
 		rep, err := database.InspectLegacyChart(path)
 		if err != nil {
@@ -82,10 +83,16 @@ func main() {
 		}
 		fmt.Printf("[%d/%d] %s  %d blob rows -> %d ladder rows across %d endpoints (backup: %s)\n",
 			i+1, len(files), path, rep.BlobRows, rep.LadderRows, rep.Endpoints, filepath.Base(rep.BackupPath))
+		migratedPaths[path] = true
 		migrated++
 	}
 
 	for _, path := range files {
+		if migratedPaths[path] {
+			// A just-migrated chart no longer carries profiles_blob; counting it
+			// as skipped as well as migrated made the summary contradictory.
+			continue
+		}
 		if rep, err := database.InspectLegacyChart(path); err == nil && rep.Skipped != "" {
 			skipped++
 		}
@@ -96,10 +103,14 @@ func main() {
 	} else {
 		fmt.Printf("\nDONE: %d migrated, %d skipped (flat or already clean), %d problems.\n", migrated, skipped, problems)
 	}
+	if problems > 0 {
+		os.Exit(1)
+	}
 }
 
 func isChartDB(path string) bool {
-	return strings.HasSuffix(path, ".db") &&
-		!strings.HasSuffix(path, ".profiles.db") &&
-		!strings.HasSuffix(path, ".pre-migrate")
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".db") &&
+		!strings.HasSuffix(lower, ".profiles.db") &&
+		!strings.HasSuffix(lower, ".pre-migrate")
 }

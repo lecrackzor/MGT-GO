@@ -89,11 +89,18 @@ func hasDayFolders(root string) bool {
 		if !entry.IsDir() {
 			continue
 		}
-		if strings.HasPrefix(entry.Name(), prefix) && isDayFolderName(entry.Name()) {
+		if hasPrefixFold(entry.Name(), prefix) && isDayFolderName(entry.Name()) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasPrefixFold compares a day-folder prefix case-insensitively. Windows paths
+// are case-insensitive, so a differently-cased configured root must still match
+// the folders it created.
+func hasPrefixFold(name, prefix string) bool {
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
 }
 
 // IsDayFolderName reports whether name ends in the " MM.DD.YYYY" day suffix,

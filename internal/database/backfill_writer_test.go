@@ -84,13 +84,15 @@ func TestBackfillDropsPlaceholderZero(t *testing.T) {
 		t.Fatalf("zero_gamma = %v, want 345.5", zeroGamma)
 	}
 
-	// D6: the recovered spot of 0 at base+120 must be stored NULL, not 0.
-	var spotZero sql.NullFloat64
-	if err := db.QueryRow(`SELECT spot FROM ticker_data WHERE timestamp = ?`, base+120).Scan(&spotZero); err != nil {
-		t.Fatalf("read spot at base+120: %v", err)
+	// D6/R18-7: the recovered spot of 0 at base+120 is the only field in that
+	// sample. It is a placeholder, so the row has no value at all and must be
+	// dropped rather than stored as a timestamp-only phantom bar.
+	var phantom int
+	if err := db.QueryRow(`SELECT count(*) FROM ticker_data WHERE timestamp = ?`, base+120).Scan(&phantom); err != nil {
+		t.Fatalf("count row at base+120: %v", err)
 	}
-	if spotZero.Valid {
-		t.Fatalf("recovered spot = %v, want NULL (a non-positive spot is a placeholder)", spotZero.Float64)
+	if phantom != 0 {
+		t.Fatalf("placeholder-only sample created %d phantom row(s)", phantom)
 	}
 	// The real recovered spot survives.
 	var spotReal float64

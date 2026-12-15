@@ -73,7 +73,7 @@ func PruneOldDays(dataDir string, keepDays int, now time.Time) ([]string, error)
 
 	var removed []string
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+		if !entry.IsDir() || !hasPrefixFold(entry.Name(), prefix) {
 			continue
 		}
 		stamp := strings.TrimPrefix(entry.Name(), prefix)

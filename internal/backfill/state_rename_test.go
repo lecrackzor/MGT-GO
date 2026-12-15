@@ -53,20 +53,19 @@ func TestStateStoreCleansOrphanTempsOnLoad(t *testing.T) {
 }
 
 // A rename that cannot land must be logged and must not leave its temp file
-// behind. Making the destination a directory forces os.Rename to fail without
-// any timing.
+// behind. The rename seam forces the failure without timing.
 func TestStateStoreFailedRenameIsLoggedAndCleansTemp(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "eod-state.json")
-	// A non-empty directory at the destination makes every rename fail.
-	if err := os.MkdirAll(filepath.Join(path, "blocker"), 0755); err != nil {
-		t.Fatal(err)
-	}
+
+	previous := renameFile
+	defer func() { renameFile = previous }()
+	renameFile = func(from, to string) error { return os.ErrPermission }
 
 	var buf bytes.Buffer
-	previous := log.Writer()
+	previousLog := log.Writer()
 	log.SetOutput(&buf)
-	defer log.SetOutput(previous)
+	defer log.SetOutput(previousLog)
 
 	store := newStateStore(path)
 	store.set("2026-11-17", "SPX", record{Source: "eod", At: time.Now()})

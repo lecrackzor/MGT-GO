@@ -350,6 +350,21 @@ rows were deleted or rewritten by hand).
     follows the EOD-recovery dependency; the session-validity tooltip is neutral;
     the Settings sidebar is keyboard operable. Scheduled task/unit definition
     refresh on a scheduled-only upgrade remains open (platform).
+  - Command Code recovery/database R18: the missing-majors query uses the
+    feed's exact session window; the ledger refuses to overwrite a torn, empty
+    or transiently unreadable file; failed COMMITs discard the pooled handle;
+    the archive majors 403 records its credential key; a no-op retry settles
+    only when the ledger has prior progress; hot rollback journals are rejected
+    like a live WAL; rejected scalars no longer create timestamp+src hole rows;
+    the profile cache rechecks `data_version` on an empty extension; the EOD cap
+    fails on a byte-read error; trim aborts on a `sqlite_master` error instead
+    of omitting a table; migration refuses invalid endpoint names and syncs the
+    temp file; retention prefix matching is case-insensitive; `migrate-legacy`
+    no longer double-counts and exits 1 on problems; `budget` embeds tzdata and
+    the tool suffix checks are case-insensitive; the basis join keeps exact
+    sub-second timestamps. Deferred: per-field cross-process ledger merge,
+    consistent online backup/swap guard, Windows trim path roots, and a
+    multi-entry prior cache.
 
 ## Verification
 
@@ -393,6 +408,10 @@ rows were deleted or rewritten by hand).
   tests and the Windows cross-build pass (the new binding is included);
   `mgt-audit` reports zero warnings, `dbcheck` zero problems on 2026-12-14, the
   archive pass settled 59/59 and the verifier 59/59.
+- R18 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59,
+  `mgt-audit` reported zero warnings, the verifier 59/59 and no nonempty WAL
+  remained.
 
 ## Remaining audit notes
 

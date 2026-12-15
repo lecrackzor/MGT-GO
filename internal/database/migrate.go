@@ -108,7 +108,7 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 	// A crash before the column drop can leave a partial temp file while the
 	// chart still carries profiles_blob; rebuild it from scratch rather than
 	// appending into stale rows.
-	for _, stale := range []string{profileTmp, profileTmp + "-wal", profileTmp + "-shm"} {
+	for _, stale := range []string{profileTmp, profileTmp + "-wal", profileTmp + "-shm", profileTmp + "-journal"} {
 		if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
 			return rep, fmt.Errorf("remove stale migration file: %w", err)
 		}
@@ -122,6 +122,11 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 	if err != nil {
 		_ = os.Remove(profileTmp)
 		return rep, fmt.Errorf("verification failed, chart database untouched: %w", err)
+	}
+	// Make the verified temp file durable before the destructive column drop.
+	if f, err := os.Open(profileTmp); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
 	}
 
 	// Backup, then drop the column. A non-empty backup is never overwritten:
@@ -330,7 +335,7 @@ func migrateBlobsToProfileFile(db *sql.DB, profilePath string) error {
 		}
 		for name, raw := range endpoints {
 			if !endpointNameOK(name) {
-				continue
+				return fmt.Errorf("profiles_blob at %v has invalid endpoint %q; refusing to drop the column", ts, name)
 			}
 			// Compress the endpoint value verbatim; json.Marshal would compact
 			// whitespace and make verifyProfileFile reject a valid legacy blob.
@@ -385,7 +390,7 @@ func verifyProfileFile(src *sql.DB, profilePath string, blobRows int) (endpoints
 		}
 		for name, raw := range endpoints {
 			if !endpointNameOK(name) {
-				continue
+				return 0, 0, fmt.Errorf("invalid endpoint %q in profiles_blob", name)
 			}
 			want++
 			var payload []byte

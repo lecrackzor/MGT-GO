@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -12,6 +13,12 @@ import (
 // copy instead. With no live WAL, immutable=1 is safe and cheapest.
 func openReadOnlyForTool(path string) (*sql.DB, func(), error) {
 	cleanup := func() {}
+	// A hot rollback journal is the DELETE-mode counterpart of a live WAL: the
+	// main file does not contain the last transaction and immutable=1 will not
+	// roll it back. Refuse rather than audit a torn state.
+	if info, err := os.Stat(path + "-journal"); err == nil && info.Size() > 0 {
+		return nil, cleanup, fmt.Errorf("live rollback journal beside %s (%d bytes); let SQLite recover it first", path, info.Size())
+	}
 	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
 		dir, err := os.MkdirTemp("", "mgt-readonly-*")
 		if err != nil {

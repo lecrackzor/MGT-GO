@@ -65,17 +65,10 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	// Stamp provenance on every recovered row. Live rows already carry src=0, and
-	// ON CONFLICT DO NOTHING means a recovered row never overwrites one.
+	// Drop placeholder values first, then skip rows that retained no value at
+	// all. Stamping src before the drop turned an all-placeholder sample into a
+	// timestamp+src hole row that drew as a phantom bar.
 	for i := range rows {
-		if rows[i].Scalars == nil {
-			rows[i].Scalars = make(map[string]interface{}, 1)
-		}
-		rows[i].Scalars["src"] = source
-		// A level column's literal 0 is the vendor's placeholder, not a price
-		// (MGT-004). The live path drops it in splitCollectedFields; the recovery
-		// path must drop it too, or a recovered row stores a 0 that draws as a
-		// gap on read and blocks a later real value.
 		for field, value := range rows[i].Scalars {
 			if keep, _ := dropPlaceholderZero(field, value); !keep {
 				delete(rows[i].Scalars, field)
@@ -89,6 +82,18 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 				}
 			}
 		}
+	}
+	filtered := rows[:0]
+	for i := range rows {
+		if len(rows[i].Scalars) == 0 {
+			continue
+		}
+		rows[i].Scalars["src"] = source
+		filtered = append(filtered, rows[i])
+	}
+	rows = filtered
+	if len(rows) == 0 {
+		return 0, nil
 	}
 	path := dw.getDBPath(ticker, date)
 	db, err := dw.pool.GetConnection(path, false)
@@ -129,6 +134,7 @@ func (dw *DataWriter) WriteBackfillScalars(ticker string, date time.Time, rows [
 		written, err := dw.insertBackfillChunk(db, rows[start:end])
 		inserted += written
 		if err != nil {
+			dw.pool.Discard(path)
 			return inserted, err
 		}
 	}
@@ -182,6 +188,8 @@ func (dw *DataWriter) insertBackfillChunk(db *sql.DB, rows []BackfillRow) (int, 
 		stmt.Close()
 	}
 	if err := tx.Commit(); err != nil {
+		// The caller discards the pooled handle on this error; a failed COMMIT
+		// can leave the transaction open on it.
 		return 0, fmt.Errorf("failed to commit recovered rows: %w", err)
 	}
 	return inserted, nil

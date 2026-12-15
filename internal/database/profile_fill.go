@@ -737,6 +737,8 @@ func (s *FillLadderSession) checkpoint() error {
 	s.stmts.close()
 	if err := s.tx.Commit(); err != nil {
 		s.closed = true
+		s.releasePin()
+		s.pool.Discard(s.path)
 		return fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
 	s.committedWritten = s.res.Written
@@ -780,6 +782,8 @@ func (s *FillLadderSession) Commit() (FillWriteResult, error) {
 	err := s.tx.Commit()
 	s.releasePin()
 	if err != nil {
+		// The connection may still hold the open transaction; discard it.
+		s.pool.Discard(s.path)
 		return s.res, fmt.Errorf("failed to commit filled ladders: %w", err)
 	}
 	s.committedWritten = s.res.Written

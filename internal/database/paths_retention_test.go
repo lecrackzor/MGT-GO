@@ -63,3 +63,14 @@ func TestSanitizeFieldNameAvoidsKeywordsAndEmpty(t *testing.T) {
 		t.Fatalf("leading-digit key sanitized to %q", got)
 	}
 }
+
+// R18-16: Windows paths are case-insensitive, so a differently-cased root
+// prefix must still match the folders it created.
+func TestHasPrefixFold(t *testing.T) {
+	if !hasPrefixFold("Tickers 12.15.2026", "tickers ") {
+		t.Fatal("case-insensitive prefix did not match")
+	}
+	if hasPrefixFold("Tickers-backup", "Tickers ") {
+		t.Fatal("short non-matching name matched")
+	}
+}

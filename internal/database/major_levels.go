@@ -77,7 +77,14 @@ func (dw *DataWriter) FillMajorLevels(ticker string, date time.Time, levels []Ma
 	if err := dw.ensureSchema(db, path, []string{"major_call_gamma", "major_put_gamma"}); err != nil {
 		return 0, fmt.Errorf("failed to ensure schema: %w", err)
 	}
-	return dw.updateMajorLevels(db, levels)
+	filled, err := dw.updateMajorLevels(db, levels)
+	if err != nil {
+		// A failed COMMIT inside a chunk can leave the transaction open on the
+		// pooled handle; discard it.
+		dw.pool.Discard(path)
+		return filled, err
+	}
+	return filled, nil
 }
 
 // updateMajorLevels fills the two columns in one transaction, in chunks so a

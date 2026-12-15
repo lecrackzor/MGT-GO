@@ -434,15 +434,30 @@ func (s *stateStore) save() {
 	// wrote since this store last reloaded.
 	var disk stateFile
 	haveDisk := false
-	if rawDisk, readErr := os.ReadFile(s.path); readErr == nil && len(rawDisk) > 0 {
-		var loaded stateFile
-		if json.Unmarshal(rawDisk, &loaded) == nil && loaded.Dates != nil {
-			if loaded.Majors == nil {
-				loaded.Majors = map[string]majorsRecord{}
-			}
-			disk = loaded
-			haveDisk = true
+	rawDisk, readErr := os.ReadFile(s.path)
+	switch {
+	case readErr == nil:
+		if len(rawDisk) == 0 {
+			// An existing empty ledger is torn, not absent. Overwriting it with
+			// this process's snapshot would delete another process's records.
+			s.warn("ledger is empty; refusing to overwrite it", nil)
+			return
 		}
+		var loaded stateFile
+		if json.Unmarshal(rawDisk, &loaded) != nil || loaded.Dates == nil {
+			s.warn("ledger could not be parsed; refusing to overwrite it", nil)
+			return
+		}
+		if loaded.Majors == nil {
+			loaded.Majors = map[string]majorsRecord{}
+		}
+		disk = loaded
+		haveDisk = true
+	case !os.IsNotExist(readErr):
+		// A transient read error (for example a Windows sharing violation) is
+		// not "no ledger"; writing now would erase another process's state.
+		s.warn("could not read ledger for save", readErr)
+		return
 	}
 
 	s.mu.Lock()
@@ -574,5 +589,9 @@ func (s *stateStore) renameIntoPlace(tempName string) error {
 // warn logs a save failure with the store's path, so a snapshot that did not
 // land on disk is visible instead of silently reported as saved.
 func (s *stateStore) warn(message string, err error) {
-	log.Printf("[backfill] warning: ledger %s %s: %v", s.path, message, err)
+	if err != nil {
+		log.Printf("[backfill] warning: ledger %s %s: %v", s.path, message, err)
+		return
+	}
+	log.Printf("[backfill] warning: ledger %s %s", s.path, message)
 }

@@ -94,13 +94,14 @@ func main() {
 				continue
 			}
 			name := entry.Name()
+			lowerName := strings.ToLower(name)
 			full := filepath.Join(folder.path, name)
 			var rep fileReport
 			switch {
-			case strings.HasSuffix(name, ".profiles.db"):
+			case strings.HasSuffix(lowerName, ".profiles.db"):
 				ticker := strings.TrimSuffix(name, ".profiles.db")
 				rep = auditProfiles(full, ticker, folder)
-			case strings.HasSuffix(name, ".db"):
+			case strings.HasSuffix(lowerName, ".db"):
 				ticker := strings.TrimSuffix(name, ".db")
 				rep = auditChart(full, ticker, folder)
 			default:

@@ -334,8 +334,10 @@ func (dl *DataLoader) LoadBarsMissingMajorLevels(ticker string, date time.Time) 
 	// Absent means every row is missing a level, so the fill adds the columns
 	// and populates them.
 	// Rows outside this date's session belong to another session and can never
-	// be filled from it; counting them keeps Pending > 0 forever.
-	openAt, closeAt := sessionBounds(date)
+	// be filled from it; counting them keeps Pending > 0 forever. Use the same
+	// exact window the majors feed request uses, not the chart's skew window.
+	openTime, closeTime := utils.MarketOpenCloseTimes(date)
+	openAt, closeAt := float64(openTime.Unix()), float64(closeTime.Unix())
 	clause := "1=1"
 	// Both columns are LevelFields: a stored 0 is the vendor placeholder and
 	// reads as a gap. Treat NULL or 0 as missing so a legacy fabricated zero

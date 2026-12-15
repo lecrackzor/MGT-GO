@@ -48,7 +48,7 @@ func main() {
 			continue
 		}
 		if !info.IsDir() {
-			if strings.HasSuffix(root, ".profiles.db") {
+			if strings.HasSuffix(strings.ToLower(root), ".profiles.db") {
 				files = append(files, root)
 			}
 			continue
@@ -63,7 +63,7 @@ func main() {
 				}
 				return nil
 			}
-			if strings.HasSuffix(path, ".profiles.db") && !insideOut(path) {
+			if strings.HasSuffix(strings.ToLower(path), ".profiles.db") && !insideOut(path) {
 				files = append(files, path)
 			}
 			return nil

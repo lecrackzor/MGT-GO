@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	_ "time/tzdata" // Embed IANA timezone database for Windows compatibility
 
 	"market-terminal/internal/api"
 	"market-terminal/internal/config"
