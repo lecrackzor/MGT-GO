@@ -275,7 +275,16 @@ function captureWindow() {
             }
             function saveChartPrefs(tickerKey, dateStr, prefs) {
                 try {
-                    localStorage.setItem(chartPrefsKey(tickerKey), JSON.stringify(prefs));
+                    // Profile handlers merge their own keys into the same
+                    // record. Keep the freshest stored profile values instead
+                    // of clobbering them with this snapshot's older copy.
+                    const stored = readChartPrefs(tickerKey, dateStr);
+                    const merged = Object.assign({}, prefs);
+                    const profileKeys = Object.keys(chartProfileFields(stored));
+                    for (const key of profileKeys) {
+                        if (Object.prototype.hasOwnProperty.call(stored, key)) merged[key] = stored[key];
+                    }
+                    localStorage.setItem(chartPrefsKey(tickerKey), JSON.stringify(merged));
                 } catch (e) {}
             }
             let currentChartPrefs = loadChartPrefs('', ''); // seriesTitleVisible[endpoint]=false hides series name (text left of value); value on scale always shown unless follow crosshair
@@ -482,6 +491,9 @@ function captureWindow() {
             const PRICE_SCALE_WIDTH = 70;
             const TIME_SCALE_HEIGHT = 40;
             chartContainer.addEventListener('wheel', function (e) {
+                // The side profile pane, metrics, info box and replay control
+                // own their wheel handling; the chart must not zoom under them.
+                if (e.target && e.target.closest && e.target.closest('#profile-pane, #profile-metrics, #crosshair-info-box, #profile-hover, #profile-replay')) return;
                 const rect = chartContainer.getBoundingClientRect();
                 const axisOnLeft = globalChartSettings.PriceAxisLocation === 'left';
                 const isOverPriceScale = axisOnLeft
@@ -504,6 +516,9 @@ function captureWindow() {
             }, { passive: false, capture: true });
             chartContainer.addEventListener('pointerdown', function (e) {
                 if (e.button !== 0) return;
+                // Dragging the profile/metrics/info-box surface is not chart
+                // panning; it must not disable Auto-Follow.
+                if (e.target && e.target.closest && e.target.closest('#profile-pane, #profile-metrics, #crosshair-info-box, #profile-hover, #profile-replay')) return;
                 const rect = chartContainer.getBoundingClientRect();
                 const axisOnLeft = globalChartSettings.PriceAxisLocation === 'left';
                 const onPrice = axisOnLeft
@@ -531,7 +546,10 @@ function captureWindow() {
             window.addEventListener('pointerup', endTimePan);
             window.addEventListener('pointercancel', endTimePan);
             
-            await logToBackend('info', '[Chart] Lightweight Charts instance created');
+            // Do not await here: the crosshair and global-settings bindings are
+            // declared below this point, and yielding lets an event handler run
+            // against them in their temporal dead zone.
+            logToBackend('info', '[Chart] Lightweight Charts instance created').catch(function () {});
         
         // Crosshair Info Box Setup
         let crosshairLine = null;
@@ -1226,14 +1244,17 @@ function captureWindow() {
                 } else {
                     await logToBackend('info', `[Chart] Full refresh: ${url} (market date: ${dateStr})`);
                 }
+                if (myUpdateId !== chartUpdateId) return;
                 
                 const response = await fetch(url);
+                if (myUpdateId !== chartUpdateId) return;
                 
                 await logToBackend('info', `[Chart] Response status: ${response.status} ${response.statusText}`);
                 
                 if (!response.ok) {
                     const errorText = await response.text();
                     await logToBackend('error', `[Chart] HTTP error: ${response.status} - ${errorText}`);
+                    if (myUpdateId !== chartUpdateId) return;
                     statusEl.textContent = `Error: HTTP ${response.status} - ${response.statusText}`;
                     statusEl.className = 'error';
                     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -1345,8 +1366,7 @@ function captureWindow() {
                     if (segmentPrimitive) { try { segmentPrimitive.clearAll(); } catch (e) {} }
                     if (!segmentPrimitiveAttachedToPane) useSegmentPrimitive = false;
                     updateHeaderDate();
-                    updateSpotReadout();
-                    if (crosshairInfoBox) crosshairInfoBox.style.display = 'none';
+                    resetEmptyChartOverlays();
                     const fromT = dateToLWTime(xAxisMin);
                     const toT = dateToLWTime(xAxisMax);
                     chartDataMinTime = fromT;
@@ -1460,6 +1480,7 @@ function captureWindow() {
                 }
                 if (optimizedLabels.length === 0) {
                     await logToBackend('warn', `[Chart] No data after filtering/optimization for ${ticker} on ${dateStr}`);
+                    if (myUpdateId !== chartUpdateId) return;
                     try {
                         chartDataMinTime = dateToLWTime(xAxisMin);
                         chartDataMaxTime = dateToLWTime(xAxisMax);
@@ -1467,6 +1488,10 @@ function captureWindow() {
                         markProgrammaticRange();
                         chart.timeScale().setVisibleRange({ from: chartDataMinTime, to: chartDataMaxTime });
                     } catch (e) {}
+                    updateHeaderDate();
+                    resetEmptyChartOverlays();
+                    statusEl.textContent = 'No data in session';
+                    statusEl.className = '';
                     return;
                 }
                 if (canUpdateInPlace && optimizedLabels.length === chartAppliedPointCount && !levelStyleChanged && !chartDataChanged) {
@@ -1508,6 +1533,7 @@ function captureWindow() {
                         const valuesForEndpoint = optimizedData[endpoint].slice(0, minLength);
                         if (valuesLength !== labelsLength) {
                             await logToBackend('warn', `[Chart] Data length mismatch for ${endpoint}: ${valuesLength} values vs ${labelsLength} labels`);
+                            if (myUpdateId !== chartUpdateId) return;
                         }
                         
                         const isSpot = endpoint === 'spot';
@@ -1561,6 +1587,7 @@ function captureWindow() {
                             let series = canUpdateInPlace ? lwSeriesByEndpoint[endpoint] : null;
                             if (!series) {
                                 await logToBackend('info', `[Chart] Adding series ${endpoint} with ${lwData.length} data points`);
+                                if (myUpdateId !== chartUpdateId) return;
                                 const LineSeriesType = (typeof LightweightCharts !== 'undefined' && LightweightCharts.LineSeries) ? LightweightCharts.LineSeries : null;
                                 series = LineSeriesType
                                     ? chart.addSeries(LineSeriesType, {
@@ -1634,6 +1661,7 @@ function captureWindow() {
                             let series = canUpdateInPlace ? lwSeriesByEndpoint[endpoint] : null;
                             if (!series) {
                                 await logToBackend('info', `[Chart] Adding ${endpoint} horizontal-segments series (${segmentArrays.length} segments)`);
+                                if (myUpdateId !== chartUpdateId) return;
                                 series = chart.addCustomSeries(new HorizontalSegmentsPaneView(chart.timeScale()), {
                                     color: colors.border,
                                     title: seriesTitle,
@@ -1800,6 +1828,7 @@ function captureWindow() {
                                 }
                             }
                             await logToBackend('info', `[Chart] Forwarded ${endpoint} with previous value ${lastValue} (no new data)`);
+                            if (myUpdateId !== chartUpdateId) return;
                         } else {
                             await logToBackend('info', `[Chart] Skipping ${endpoint}: no data or empty array`);
                         }
@@ -1830,6 +1859,7 @@ function captureWindow() {
                 if (!isMouseOverChart) updateCrosshairToLatest();
                 
                 await logToBackend('info', `[Chart] Chart updated with ${lwSeriesList.length} series and ${optimizedLabels.length} labels`);
+                if (myUpdateId !== chartUpdateId) return;
                 
                 const dataPoints = optimizedLabels.length;
                 const optimizationNote = originalPointCount > dataPoints ? ` (optimized from ${originalPointCount})` : '';
@@ -1844,6 +1874,7 @@ function captureWindow() {
             } catch (error) {
                 await logToBackend('error', `[Chart] Error updating chart: ${error.message || error}`);
                 await logToBackend('error', `[Chart] Error details: name=${error.name}, message=${error.message}, stack=${error.stack || 'N/A'}`);
+                if (myUpdateId !== chartUpdateId) return;
                 statusEl.textContent = `Error: ${error.message || 'Failed to load data'}`;
                 statusEl.className = 'error';
             }
@@ -1935,6 +1966,7 @@ function captureWindow() {
                 if (spot == null || typeof spot !== 'number' || !isFinite(spot)) {
                     if (priceEl) priceEl.textContent = '—';
                     if (chgEl) chgEl.textContent = '';
+                    wrap.classList.remove('up', 'down');
                     return;
                 }
                 if (lastSpotValue == null) lastSpotValue = spot;
@@ -1954,6 +1986,29 @@ function captureWindow() {
                 wrap.classList.toggle('up', (lastSpotChange || 0) > 0);
                 wrap.classList.toggle('down', (lastSpotChange || 0) < 0);
                 lastSpotValue = spot;
+            }
+
+            // One reset for both empty paths: a no-data response must not leave
+            // the previous crosshair overlays, delta classes or spot readout in
+            // place under the new date/status.
+            function resetEmptyChartOverlays() {
+                ['crosshair-line', 'crosshair-x-marker', 'crosshair-pulse-dots'].forEach(function (id) {
+                    const el = document.getElementById(id);
+                    if (el) el.style.display = 'none';
+                });
+                if (crosshairInfoBox) crosshairInfoBox.style.display = 'none';
+                if (crosshairInfoContent) crosshairInfoContent.innerHTML = '';
+                if (crosshairInfoHeader) crosshairInfoHeader.textContent = '';
+                const wrap = document.getElementById('spot-readout');
+                if (wrap) {
+                    wrap.classList.remove('up', 'down');
+                    const priceEl = wrap.querySelector('.spot-price');
+                    const chgEl = wrap.querySelector('.spot-chg');
+                    if (priceEl) priceEl.textContent = '—';
+                    if (chgEl) chgEl.textContent = '';
+                }
+                lastSpotValue = null;
+                lastSpotChange = null;
             }
 
             async function pollRequestCount() {

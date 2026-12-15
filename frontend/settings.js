@@ -824,7 +824,7 @@ function wireFooter() {
             return;
         }
         const el = document.activeElement;
-        if (el && (el.tagName === 'SELECT' || el.type === 'color' || el.tagName === 'TEXTAREA')) return;
+        if (el && (el.tagName === 'SELECT' || el.tagName === 'BUTTON' || el.type === 'color' || el.tagName === 'TEXTAREA')) return;
         if (e.key === 'Enter') {
             e.preventDefault();
             save();

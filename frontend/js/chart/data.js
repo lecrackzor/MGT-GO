@@ -138,7 +138,9 @@ export async function getMarketHoursET(dateStr) {
     } catch (error) {
         await logToBackend('warn', `[Chart] Could not fetch market hours for ${key}: ${error.message || error}`);
     }
-    return { open: '09:30', close: '16:00' };
+    // Mark the fallback: callers that cache the session close must not treat a
+    // failed fetch as an authoritative 16:00 (early-close days differ).
+    return { open: '09:30', close: '16:00', fallback: true };
 }
 
 // Function to get market hours in local timezone
@@ -180,8 +182,11 @@ export async function filterToMarketHours(labels, data, marketHours, dateStr) {
         day = labels[0] ? etDateForInstant(labels[0]) : etDateForInstant(new Date());
     }
     const bounds = marketSessionBounds(day, marketHours || { open: '09:30', close: '16:00' });
-    const marketOpen = bounds.open;
-    const marketClose = bounds.close;
+    // The backend accepts rows within 60 s of the session edges (clock skew);
+    // filter with the same slack or those bars vanish from the chart.
+    const SESSION_SLACK_MS = 60 * 1000;
+    const marketOpen = new Date(bounds.open.getTime() - SESSION_SLACK_MS);
+    const marketClose = new Date(bounds.close.getTime() + SESSION_SLACK_MS);
 
     // Filter labels and all data arrays.
     const filteredLabels = [];

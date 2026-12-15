@@ -716,7 +716,11 @@ export function installProfile(live) {
     }
 
     function saveLayerPrefs() {
-        writeChartPrefs(live.ticker, profileDate(), { profileLayers: copyProfileLayers(layersOn) });
+        const layers = copyProfileLayers(layersOn);
+        writeChartPrefs(live.ticker, profileDate(), { profileLayers: layers });
+        // Keep the chart window's in-memory prefs current; its next whole-object
+        // save would otherwise write the old layers back over this one.
+        if (live.currentChartPrefs) live.currentChartPrefs.profileLayers = layers;
     }
 
     function syncLayersFromPrefs() {
@@ -1181,6 +1185,10 @@ export function installProfile(live) {
             draw();
         } catch (err) {
             if (mine !== requestId) return;
+            // Do not leave the previous ladder on screen under the newly
+            // selected time; clear it before reporting the failure.
+            cached = null;
+            draw();
             showNote('Profile could not be loaded.');
         }
     }
@@ -1902,7 +1910,9 @@ export function installProfile(live) {
     live.priceTickMode = priceTickMode;
     live.setPriceTickMode = function (mode) {
         setPriceTickMode(mode);
-        writeChartPrefs(live.ticker, profileDate(), { priceTickMode: priceTickMode() });
+        const saved = priceTickMode();
+        writeChartPrefs(live.ticker, profileDate(), { priceTickMode: saved });
+        if (live.currentChartPrefs) live.currentChartPrefs.priceTickMode = saved;
         if (open) draw();
     };
     live.profileDocked = function () { return docked; };
@@ -1922,7 +1932,9 @@ export function installProfile(live) {
     live.profileOver = profileOver;
     live.setProfileOver = function (over) {
         drawOver = !!over;
-        writeChartPrefs(live.ticker, profileDate(), { profileDrawOrder: drawOver ? 'over' : 'under' });
+        const order = drawOver ? 'over' : 'under';
+        writeChartPrefs(live.ticker, profileDate(), { profileDrawOrder: order });
+        if (live.currentChartPrefs) live.currentChartPrefs.profileDrawOrder = order;
         if (primitive._series && typeof primitive._series.detachPrimitive === 'function') {
             try { primitive._series.detachPrimitive(primitive); } catch (err) {}
         }
@@ -2041,6 +2053,7 @@ export function installProfile(live) {
     dteSelect.addEventListener('change', () => {
         dte = dteSelect.value === 'one' || dteSelect.value === 'full' ? dteSelect.value : 'zero';
         writeChartPrefs(live.ticker, profileDate(), { profileDte: dte });
+        if (live.currentChartPrefs) live.currentChartPrefs.profileDte = dte;
         schedule();
     });
     layersBox.addEventListener('change', (ev) => {
@@ -2989,7 +3002,11 @@ function ensureSessionClose(unixSeconds, onReady) {
     if (!date || sessionCloseByDate.has(date) || sessionClosePending.has(date)) return;
     sessionClosePending.add(date);
     getMarketHoursET(date).then((hours) => {
-        sessionCloseByDate.set(date, hours && hours.close ? hours.close : '16:00');
+        // A fallback 16:00 is not that date's real close; leave the date
+        // uncached so a later draw retries the fetch.
+        if (hours && !hours.fallback && hours.close) {
+            sessionCloseByDate.set(date, hours.close);
+        }
         if (typeof onReady === 'function') onReady();
     }).catch(() => {}).finally(() => {
         sessionClosePending.delete(date);
@@ -4165,6 +4182,8 @@ export function installStandaloneProfile() {
             draw();
         } catch (err) {
             if (mine !== requestId) return;
+            cached = null;
+            draw();
             showNote('Profile could not be loaded.');
         }
     }
@@ -4256,12 +4275,16 @@ export function installStandaloneProfile() {
         playTimer = setInterval(playStep, Math.max(16, Math.round(1000 / speed)));
     }
 
+    let clockGeneration = 0;
     async function refreshClock() {
+        const mine = ++clockGeneration;
         if (followSession) {
             try {
                 const res = await fetch('/api/market-date');
+                if (mine !== clockGeneration) return;
                 if (res.ok) {
                     const body = await res.json();
+                    if (mine !== clockGeneration) return;
                     const next = typeof body === 'string' ? body : (body.date || body.market_date || '');
                     if (next && next !== date) {
                         date = next;
@@ -4298,14 +4321,20 @@ export function installStandaloneProfile() {
                 }
             } catch (err) {}
         }
+        if (mine !== clockGeneration) return;
         if (!ticker || !date) return;
+        const fetchDate = date;
         const since = times.length ? String(times[times.length - 1]) : '';
         let url = '/api/chart-data/' + encodeURIComponent(ticker) + '/' + encodeURIComponent(date);
         if (since) url += '?since=' + encodeURIComponent(since);
         try {
             const res = await fetch(url);
+            if (mine !== clockGeneration) return;
             if (!res.ok) return;
             const data = await res.json();
+            // A stale poll must not merge pre-rollover timestamps into the
+            // freshly reset clock for the new date.
+            if (mine !== clockGeneration || date !== fetchDate) return;
             const incoming = Array.isArray(data.timestamp) ? data.timestamp : [];
             if (!times.length) times = incoming.map(Number);
             else {

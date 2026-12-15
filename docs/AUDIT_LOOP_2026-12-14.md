@@ -298,6 +298,19 @@ rows were deleted or rewritten by hand).
     the cache in the background; `DataWriter` publishes `DataDirectory`
     atomically to avoid lock re-entry in flush paths; `trimprofiles` exits 1
     when problems remain and reports a rejected swap.
+  - Command Code platform/UI R14: profile and chart prefs no longer clobber
+    each other (profile writes sync the live prefs and chart saves preserve
+    newer profile keys); chart polling re-checks its generation after every
+    await (HTTP error, series add, catch); the chart filter uses the loader's
+    60 s session skew; chart wheel/pointer handlers ignore the side
+    profile/metrics/info-box surfaces; an empty response resets the crosshair
+    overlays and spot delta classes; a failed profile fetch clears the previous
+    ladder; standalone rollover discards stale clock responses; "Show all" uses
+    `every`; a failed market-hours fetch no longer caches a fake 16:00 close;
+    Enter on a focused button activates it instead of saving settings; invalid
+    dates answer 400 and non-finite `since`/`at` are ignored; `CheckFirstRun`
+    accepts an environment-only API key; the early chart log no longer yields
+    into temporal-dead-zone bindings.
 
 ## Verification
 
@@ -324,6 +337,9 @@ rows were deleted or rewritten by hand).
   fixes — pass; the archive pass found 59/59 already settled, `mgt-audit`
   reported 59 tickers with zero warnings, the verifier reported 59/59 with zero
   problems, and no nonempty WAL remained.
+- R14 gate (2026-12-15): full Go tests, race tests, vet/gofmt, 62 frontend node
+  tests and the Windows cross-build pass; the archive pass again settled 59/59,
+  `mgt-audit` reported zero warnings and the verifier 59/59 with zero problems.
 
 ## Remaining audit notes
 

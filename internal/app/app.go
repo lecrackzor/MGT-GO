@@ -594,20 +594,9 @@ func (a *App) SaveWindowSize(width, height int) error {
 
 // CheckFirstRun checks if this is the first run (no API key configured)
 func (a *App) CheckFirstRun() bool {
-	configPath, err := config.GetConfigPath()
-	if err != nil {
-		log.Printf("CheckFirstRun: Could not get config path: %v", err)
-		return true // Assume first run if we can't get config path
-	}
-
-	// Check if config file exists
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		log.Printf("CheckFirstRun: Config file does not exist: %s", configPath)
-		return true // Config file doesn't exist, first run
-	}
-
-	// Config file exists, check if it has been configured
-	// Reload settings to get latest from file
+	// LoadSettings merges the environment key and performs the old-settings
+	// migration, so a missing config file is not by itself a first run: an
+	// environment-only deployment must not be pushed through the wizard.
 	settings, err := a.settingsManager.LoadSettings()
 	if err != nil {
 		log.Printf("CheckFirstRun: Failed to load settings: %v", err)
@@ -616,7 +605,7 @@ func (a *App) CheckFirstRun() bool {
 
 	apiKey := settings.APITKey
 	if apiKey == "" {
-		log.Printf("CheckFirstRun: config exists but the API key is empty")
+		log.Printf("CheckFirstRun: no API key in settings or environment")
 	}
 
 	// Show wizard if API key is missing, regardless of tiers

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -13,6 +14,10 @@ import (
 	"market-terminal/internal/database"
 	"market-terminal/internal/utils"
 )
+
+// ErrInvalidDate marks an unparseable date so the HTTP layer can answer 400
+// instead of reporting a client mistake as a server failure.
+var ErrInvalidDate = errors.New("invalid date")
 
 // GetTickerData loads ticker data from the database
 // dateStr is in format "2006-01-02" (YYYY-MM-DD). Empty string means "current market date" (resolved at request time so rollover works without restart).
@@ -33,7 +38,7 @@ func (a *App) GetTickerData(ticker string, dateStr string) (map[string]interface
 		date, err = utils.ParseDateInET(dateStr)
 		if err != nil {
 			// MGT-015: a bad date is an error, not a silent fallback to today.
-			return nil, fmt.Errorf("invalid date %q", dateStr)
+			return nil, fmt.Errorf("%w %q", ErrInvalidDate, dateStr)
 		}
 	}
 
@@ -79,7 +84,7 @@ func (a *App) GetChartData(ticker string, dateStr string, sinceStr string) (map[
 	} else {
 		date, err = utils.ParseDateInET(dateStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid date %q", dateStr)
+			return nil, fmt.Errorf("%w %q", ErrInvalidDate, dateStr)
 		}
 	}
 	a.debugPrint(fmt.Sprintf("GetChartData: Parsed date for %s: %s (original: %s, ET: %s)",
@@ -89,7 +94,7 @@ func (a *App) GetChartData(ticker string, dateStr string, sinceStr string) (map[
 
 	var since *float64
 	if sinceStr != "" {
-		if v, errParse := strconv.ParseFloat(strings.TrimSpace(sinceStr), 64); errParse == nil {
+		if v, errParse := strconv.ParseFloat(strings.TrimSpace(sinceStr), 64); errParse == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
 			since = &v
 			a.debugPrint(fmt.Sprintf("GetChartData: Incremental load for %s on %s (since=%v)", ticker, dateStr, v), "app")
 		}
@@ -306,12 +311,12 @@ func (a *App) GetProfile(ticker string, dateStr string, atStr string, endpointsS
 	} else {
 		date, err = utils.ParseDateInET(dateStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid date %q", dateStr)
+			return nil, fmt.Errorf("%w %q", ErrInvalidDate, dateStr)
 		}
 	}
 	var at *float64
 	if strings.TrimSpace(atStr) != "" {
-		if v, errParse := strconv.ParseFloat(strings.TrimSpace(atStr), 64); errParse == nil {
+		if v, errParse := strconv.ParseFloat(strings.TrimSpace(atStr), 64); errParse == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
 			at = &v
 		}
 	}

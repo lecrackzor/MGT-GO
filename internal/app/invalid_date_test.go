@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,14 +22,14 @@ func TestInvalidDateIsAnError(t *testing.T) {
 	a := &App{dataLoader: dl, settingsManager: sm, debugPrint: func(string, string) {}}
 
 	const bad = "2026-13-40"
-	if _, err := a.GetChartData("SPX", bad, ""); err == nil || !strings.Contains(err.Error(), "invalid date") {
-		t.Fatalf("GetChartData(bad) err = %v, want invalid date", err)
+	if _, err := a.GetChartData("SPX", bad, ""); err == nil || !strings.Contains(err.Error(), "invalid date") || !errors.Is(err, ErrInvalidDate) {
+		t.Fatalf("GetChartData(bad) err = %v, want wrapped ErrInvalidDate", err)
 	}
-	if _, err := a.GetTickerData("SPX", bad); err == nil || !strings.Contains(err.Error(), "invalid date") {
-		t.Fatalf("GetTickerData(bad) err = %v, want invalid date", err)
+	if _, err := a.GetTickerData("SPX", bad); err == nil || !strings.Contains(err.Error(), "invalid date") || !errors.Is(err, ErrInvalidDate) {
+		t.Fatalf("GetTickerData(bad) err = %v, want wrapped ErrInvalidDate", err)
 	}
-	if _, err := a.GetProfile("SPX", bad, "", ""); err == nil || !strings.Contains(err.Error(), "invalid date") {
-		t.Fatalf("GetProfile(bad) err = %v, want invalid date", err)
+	if _, err := a.GetProfile("SPX", bad, "", ""); err == nil || !strings.Contains(err.Error(), "invalid date") || !errors.Is(err, ErrInvalidDate) {
+		t.Fatalf("GetProfile(bad) err = %v, want wrapped ErrInvalidDate", err)
 	}
 
 	// An empty date is "today" and must not error on a ticker with no data.

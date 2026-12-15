@@ -717,7 +717,7 @@ function openChartContextMenu(clientX, clientY, view) {
                     live.currentChartPrefs.seriesTitleVisible[entry.endpoint] = cb.checked;
                     live.saveChartPrefs(live.ticker, live.currentChartDateStr || dateStr, live.currentChartPrefs);
                     live.applySeriesAppearance(entry.endpoint, { title: cb.checked ? priceScaleTag(entry.label) : '' });
-                    const anyShown = live.lwSeriesList.some((e) => live.currentChartPrefs.seriesTitleVisible[e.endpoint] !== false);
+                    const anyShown = live.lwSeriesList.every((e) => live.currentChartPrefs.seriesTitleVisible[e.endpoint] !== false);
                     if (allCb) allCb.checked = anyShown;
                 });
                 item.appendChild(cb);

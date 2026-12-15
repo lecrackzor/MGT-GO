@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -337,7 +338,11 @@ func main() {
 				snap, err := appInstance.GetProfile(parts[0], parts[1], r.URL.Query().Get("at"), r.URL.Query().Get("endpoints"))
 				if err != nil {
 					utils.Logf("[HTTP] ERROR: GetProfile failed for %s: %v", parts[0], err)
-					http.Error(w, err.Error(), http.StatusInternalServerError)
+					status := http.StatusInternalServerError
+					if errors.Is(err, app.ErrInvalidDate) {
+						status = http.StatusBadRequest
+					}
+					http.Error(w, err.Error(), status)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -378,7 +383,11 @@ func main() {
 				data, err := appInstance.GetChartData(ticker, dateStr, sinceStr)
 				if err != nil {
 					utils.Logf("[HTTP] ERROR: GetChartData failed for %s: %v", ticker, err)
-					http.Error(w, err.Error(), http.StatusInternalServerError)
+					status := http.StatusInternalServerError
+					if errors.Is(err, app.ErrInvalidDate) {
+						status = http.StatusBadRequest
+					}
+					http.Error(w, err.Error(), status)
 					return
 				}
 
