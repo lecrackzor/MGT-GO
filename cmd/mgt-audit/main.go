@@ -267,7 +267,7 @@ func fillBasis(days []DayReport, want func(string) bool) {
 			if !fileExists(futPath) || !fileExists(cashPath) {
 				continue
 			}
-			mean, min, max, shared, err := dailyBasis(futPath, cashPath)
+			mean, min, max, shared, err := dailyBasis(futPath, cashPath, days[i].Date)
 			if err != nil {
 				days[i].Basis = append(days[i].Basis, BasisReport{
 					Futures: futures, Cash: cash, Note: "skipped: " + err.Error(),
@@ -303,7 +303,16 @@ func fillBasis(days []DayReport, want func(string) bool) {
 // a price, so including it would tilt the mean by the whole index level. Rows
 // are joined on the exact timestamp, which is how the two files are written
 // (same poll, same vendor timestamp).
-func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared int64, err error) {
+func dailyBasis(futuresPath, cashPath, dateStr string) (mean, min, max float64, shared int64, err error) {
+	// Restrict both legs to this date's session (with the loader's skew): a
+	// stray out-of-session row on one leg would shift the mean or mask a roll.
+	et := utils.GetMarketTimezone()
+	day, err := time.ParseInLocation("2006-01-02", dateStr, et)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("invalid basis date %q", dateStr)
+	}
+	openTime, closeTime := utils.MarketOpenCloseTimes(day)
+	openS, closeS := float64(openTime.Unix())-60, float64(closeTime.Unix())+60
 	fdb, err := database.NewDBConnection(futuresPath)
 	if err != nil {
 		return 0, 0, 0, 0, err
@@ -315,12 +324,12 @@ func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared in
 	}
 	defer cdb.Close()
 
-	cash, err := spotByTimestamp(cdb)
+	cash, err := spotByTimestamp(cdb, openS, closeS)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
 
-	rows, err := fdb.Query(`SELECT timestamp, spot FROM ticker_data WHERE spot IS NOT NULL ORDER BY timestamp ASC`)
+	rows, err := fdb.Query(`SELECT timestamp, spot FROM ticker_data WHERE spot IS NOT NULL AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC`, openS, closeS)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -357,13 +366,13 @@ func dailyBasis(futuresPath, cashPath string) (mean, min, max float64, shared in
 
 // spotByTimestamp reads a chart file's non-null spots keyed by the exact
 // vendor timestamp. Truncating to whole seconds collapsed sub-second samples.
-func spotByTimestamp(db *sql.DB) (map[float64]float64, error) {
+func spotByTimestamp(db *sql.DB, openS, closeS float64) (map[float64]float64, error) {
 	if ok, err := tableExists(db, "ticker_data"); err != nil {
 		return nil, err
 	} else if !ok {
 		return nil, fmt.Errorf("no ticker_data table")
 	}
-	rows, err := db.Query(`SELECT timestamp, spot FROM ticker_data WHERE spot IS NOT NULL`)
+	rows, err := db.Query(`SELECT timestamp, spot FROM ticker_data WHERE spot IS NOT NULL AND timestamp >= ? AND timestamp <= ?`, openS, closeS)
 	if err != nil {
 		return nil, err
 	}

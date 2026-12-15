@@ -30,10 +30,21 @@ func SamePath(a, b string) bool {
 	}
 	a = filepath.Clean(a)
 	b = filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
+	if a == b {
+		return true
 	}
-	return a == b
+	if runtime.GOOS == "windows" && strings.EqualFold(a, b) {
+		return true
+	}
+	// Catch symlink and hardlink aliases: os.Stat follows links and SameFile
+	// compares the underlying file. Lexical equality alone let a trim delete
+	// the source through a symlinked --out tree.
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB)
+	}
+	return false
 }
 
 // TrimReport is the result of compacting one profile file.
@@ -148,16 +159,17 @@ func TrimProfileFile(src, dst string, cadence float64) (*TrimReport, error) {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare(`INSERT INTO endpoint_profile VALUES (?, ?, ?)`)
-	if err != nil {
-		return nil, fmt.Errorf("prepare dest insert: %w", err)
+	if liveExists {
+		stmt, err := tx.Prepare(`INSERT INTO endpoint_profile VALUES (?, ?, ?)`)
+		if err != nil {
+			return nil, fmt.Errorf("prepare dest insert: %w", err)
+		}
+		sort.Strings(endpoints)
+		for _, endpoint := range endpoints {
+			report.Endpoints = append(report.Endpoints, trimEndpoint(read, stmt, endpoint, cadence))
+		}
+		stmt.Close()
 	}
-
-	sort.Strings(endpoints)
-	for _, endpoint := range endpoints {
-		report.Endpoints = append(report.Endpoints, trimEndpoint(read, stmt, endpoint, cadence))
-	}
-	stmt.Close()
 
 	// The fill table is already normalized full ladders; copy it unchanged.
 	fillExists, err := tableExists(read, "endpoint_profile_fill")

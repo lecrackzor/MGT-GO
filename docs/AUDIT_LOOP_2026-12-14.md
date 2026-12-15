@@ -457,6 +457,15 @@ rows were deleted or rewritten by hand).
     and spool budgets, task/unit definition comparison, platform command
     timeouts, Wails binding/chart poll timeouts, profile time labels, and a
     standalone full reload.
+  - Command Code recovery/database R29: trim wraps the live prepare/loop in
+    the table-exists guard (fill-only days); the post-open pool publication
+    never returns a discard-pending handle; `SamePath` detects symlink and
+    hardlink aliases; fill-session reopen/rollback failures discard the handle;
+    intraday fill reads existing fill bytes only on the first ladder write; the
+    basis audit restricts both legs to the session skew window. Deferred: trim
+    swap guard, migration lock and orphan marker, per-field ledger merge,
+    multi-entry cache, expansion/spool limits, Windows trim roots, and intraday
+    transaction batching inside the watchdog window.
 
 ## Verification
 
@@ -537,6 +546,10 @@ rows were deleted or rewritten by hand).
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.
 - R27 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
+  tests and the Windows cross-build pass; the archive pass settled 59/59 and
+  exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
+  nonempty WAL remained.
+- R29 gate (2026-12-15): full Go and race tests, vet/gofmt, 63 frontend node
   tests and the Windows cross-build pass; the archive pass settled 59/59 and
   exited 0, `mgt-audit` reported zero warnings, the verifier 59/59 and no
   nonempty WAL remained.

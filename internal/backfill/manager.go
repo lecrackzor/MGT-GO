@@ -983,16 +983,22 @@ func (m *Manager) fillTickerIntraday(ctx context.Context, settings *config.Setti
 	// encoding and flushing ladders; otherwise every later chunk pays the
 	// encode/transaction cost and logs a fresh cap hit.
 	ladderCap := false
-	// Read the day's existing fill bytes once and accumulate the bytes this
-	// call writes. Re-running FillLadderBytes per chunk opened a fresh SQLite
-	// connection and scanned both growing tables for every 41 ladders.
-	spentBytes, err := m.writer.FillLadderBytes(ticker, date)
-	if err != nil {
-		return err
-	}
+	// Read the day's existing fill bytes lazily on the first ladder chunk and
+	// accumulate bytes written. Reading up front abandoned a readable chart
+	// gap when the profile DB was unreadable and no profile endpoint was kept.
+	var spentBytes int64
+	spentReady := false
 	writeLadders := func(ladders []database.LadderFill) error {
 		if len(ladders) == 0 || ladderCap {
 			return nil
+		}
+		if !spentReady {
+			existing, err := m.writer.FillLadderBytes(ticker, date)
+			if err != nil {
+				return err
+			}
+			spentBytes = existing
+			spentReady = true
 		}
 		res, err := m.writer.WriteFillLadderChunks(ticker, date, [][]database.LadderFill{ladders}, settings.EODMaxLadderMB, spentBytes)
 		if err != nil {

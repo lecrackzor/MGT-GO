@@ -748,12 +748,16 @@ func (s *FillLadderSession) checkpoint() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		s.closed = true
+		s.pool.Discard(s.path)
+		s.releasePin()
 		return fmt.Errorf("failed to reopen fill transaction: %w", err)
 	}
 	stmts, err := prepareFillStatements(tx)
 	if err != nil {
 		tx.Rollback()
 		s.closed = true
+		s.pool.Discard(s.path)
+		s.releasePin()
 		return err
 	}
 	s.tx = tx
@@ -812,13 +816,18 @@ func (s *FillLadderSession) Close() {
 	if s == nil {
 		return
 	}
-	s.releasePin()
 	if s.closed {
+		s.releasePin()
 		return
 	}
 	s.closed = true
 	s.stmts.close()
-	_ = s.tx.Rollback()
+	// Roll back while still pinned: releasePin first could let the reaper or a
+	// checkout observe the open transaction before rollback.
+	if err := s.tx.Rollback(); err != nil {
+		s.pool.Discard(s.path)
+	}
+	s.releasePin()
 }
 
 // releasePin drops the pool pin the session took in OpenFillLadderSession, so

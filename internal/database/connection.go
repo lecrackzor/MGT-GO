@@ -265,6 +265,11 @@ func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB,
 		return nil, fmt.Errorf("database pool is closed")
 	}
 	if cur, ok := p.connections[filepath]; ok {
+		if cur.discardPending {
+			p.mu.Unlock()
+			db.Close()
+			return nil, fmt.Errorf("connection for %s is being discarded", filepath)
+		}
 		cur.lastUsed = time.Now()
 		p.mu.Unlock()
 		db.Close()
