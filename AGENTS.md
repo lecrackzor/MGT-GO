@@ -25,6 +25,22 @@ you rebuild it** — and a stale binary does not fail loudly, it keeps running t
 - One writer at a time: `.Tickers.writer.lock` in the data root; a second instance reports `Busy` and
   defers tickers instead of writing.
 
+## Wails / GTK
+
+- Wails v3.1.0 (Go 1.26; pulls modernc.org/sqlite 1.44.3 through its own graph). The old
+  `v3.0.0-alpha.57` is the source of the repeated native SIGSEGV: it completed
+  `WebKitURISchemeRequest`s and their final `g_object_unref` from asset-server worker goroutines, off
+  the GTK main thread. Every frontend `/api/*` poll is such a request, so a long session crashed every
+  7–60 min inside `g_application_run`. Upstream fixed it in alpha.101 (#5557) and alpha2.105 (#5631).
+- `GOTRACEBACK=crash` is set for the autostart unit via
+  `~/.config/systemd/user/market-terminal-autostart.service.d/gotraceback.conf`: without it the Go
+  runtime handles the SIGSEGV and exits 2 with no core. `coredumpctl info market-terminal` after a
+  crash gives the C backtrace.
+- **Launching from a temp or worktree path rewrites both unit files** (`ExecStart` and
+  `WorkingDirectory`) to that path, because the app refreshes its own scheduled-task definitions from
+  `os.Executable()`. Always launch `bin/market-terminal`; after any other path, check
+  `systemctl --user show market-terminal-autostart.service -p ExecStart`.
+
 ## Checks before calling a change done
 
 `go build ./... && go vet ./... && go test ./... && gofmt -l . && node --test frontend/js/shared/`
