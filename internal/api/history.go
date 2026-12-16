@@ -21,10 +21,10 @@ import (
 
 const (
 	maxArchiveBytes         = int64(512 << 20)
-	maxExpandedEntryBytes   = int64(128 << 20)
-	maxExpandedArchiveBytes = int64(512 << 20)
-	maxSampleJSONBytes      = int64(8 << 20)
-	maxActiveSpoolBytes     = int64(2 << 30)
+	maxExpandedEntryBytes   = int64(8 << 30)
+	maxExpandedArchiveBytes = int64(16 << 30)
+	maxSampleJSONBytes      = int64(32 << 20)
+	maxActiveSpoolBytes     = int64(8 << 30)
 )
 
 var activeArchiveSpool atomic.Int64
