@@ -27,9 +27,15 @@ import (
 var frontend embed.FS
 
 func scheduledStartShouldExit(args []string) bool {
+	return scheduledStartDecision(args, utils.NowMarketTime())
+}
+
+// scheduledStartDecision is the scheduled-start gate. It exits when a
+// --scheduled-start launch is outside the useful window, and returns false
+// (start the terminal) inside it.
+func scheduledStartDecision(args []string, now time.Time) bool {
 	for _, arg := range args {
 		if arg == "--scheduled-start" {
-			now := utils.NowMarketTime()
 			if utils.SessionSkipsOpen(now) {
 				return true
 			}
@@ -37,11 +43,17 @@ func scheduledStartShouldExit(args []string) bool {
 			// time. A pre-open launch is only useful in the short window before
 			// the open; an extra DST-offset trigger that lands an hour early or
 			// late exits instead of opening the terminal at the wrong hour.
-			open, _ := utils.MarketOpenCloseTimes(now)
+			open, close := utils.MarketOpenCloseTimes(now)
 			if now.Before(open.Add(-15 * time.Minute)) {
 				return true
 			}
-			return !now.Before(open)
+			// The unit restarts on failure (Restart=on-failure). A crash after
+			// the open must relaunch: refusing it as a late trigger is what left
+			// the terminal dead for the rest of the session on 2026-12-16 08:45
+			// after the Wails cgo SIGSEGV. A mid-session launch is useful too —
+			// startup runs an intraday gap fill for the missed span. Only a
+			// launch at/after the close is still refused.
+			return !now.Before(close)
 		}
 	}
 	return false

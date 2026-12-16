@@ -3,6 +3,9 @@ package main
 import (
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"market-terminal/internal/utils"
 )
 
 // The API must refuse a non-loopback Host even when Origin matches it (a web
@@ -36,4 +39,64 @@ func TestAPIRequestAllowedRefusesRebindingAndCrossOrigin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A --scheduled-start launch must still be refused at an hour a DST-shifted
+// trigger can land on, but a restart after the open must run: the unit restarts
+// on failure, and refusing it left the terminal dead for the rest of the
+// session after the 2026-12-16 08:45 crash.
+func TestScheduledStartGate(t *testing.T) {
+	et := utils.GetMarketTimezone()
+	// Wednesday 2026-12-16: regular 09:30-16:00 ET session.
+	day := func(hour, minute int) time.Time {
+		return time.Date(2026, 12, 16, hour, minute, 0, 0, et)
+	}
+
+	cases := []struct {
+		name string
+		now  time.Time
+		want bool // true = exit without starting
+	}{
+		{"hour early (DST-shifted trigger)", day(8, 0), true},
+		{"one minute before the pre-open window", day(9, 14), true},
+		{"pre-open window opens", day(9, 15), false},
+		{"just before the open", day(9, 29), false},
+		{"restart after the open", day(9, 45), false},
+		{"mid-session catch-up", day(14, 0), false},
+		{"just before the close", day(15, 59), false},
+		{"at the close", day(16, 0), true},
+		{"after the close", day(18, 0), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scheduledStartDecision([]string{"--scheduled-start"}, tc.now); got != tc.want {
+				t.Fatalf("scheduledStartDecision(%s) = %v, want %v", tc.now.Format(time.RFC3339), got, tc.want)
+			}
+		})
+	}
+
+	t.Run("weekend", func(t *testing.T) {
+		saturday := time.Date(2026, 12, 19, 9, 20, 0, 0, et)
+		if !scheduledStartDecision([]string{"--scheduled-start"}, saturday) {
+			t.Fatal("a weekend scheduled start must exit")
+		}
+	})
+	t.Run("holiday", func(t *testing.T) {
+		christmas := time.Date(2026, 12, 25, 9, 20, 0, 0, et)
+		if !scheduledStartDecision([]string{"--scheduled-start"}, christmas) {
+			t.Fatal("a holiday scheduled start must exit")
+		}
+	})
+	t.Run("no flag", func(t *testing.T) {
+		if scheduledStartDecision(nil, day(3, 0)) {
+			t.Fatal("a plain launch must never be gated")
+		}
+	})
+	t.Run("early close day", func(t *testing.T) {
+		// 2026-11-27 (day after Thanksgiving) closes at 13:00 ET.
+		early := time.Date(2026, 11, 27, 14, 0, 0, 0, et)
+		if !scheduledStartDecision([]string{"--scheduled-start"}, early) {
+			t.Fatal("a launch after an early close must exit")
+		}
+	})
 }
