@@ -560,28 +560,99 @@ func CheckpointWALContext(ctx context.Context, q checkpointQuerier) error {
 	return nil
 }
 
+// A checkpoint's wait is dominated by the writer that currently holds the
+// file, not by the bytes in the WAL. Measured on the research NVMe
+// (2026-12-15): TRUNCATE of a 115 MB WAL with no contention takes 0.12 s, while
+// one blocked by a writer holding the file for 8 s waits the full 8 s and then
+// succeeds. WritableDSN sets busy_timeout(10000), so a shorter context can
+// never finish a checkpoint that has to wait out a chunk commit — which is
+// exactly the "context deadline exceeded" burst a recovery pass produced.
+const (
+	// checkpointBusyAllowance matches busy_timeout in WritableDSN.
+	checkpointBusyAllowance = 10 * time.Second
+	// checkpointBaseTimeout is the busy allowance plus a margin for the commit
+	// that is in flight when the wait starts.
+	checkpointBaseTimeout = 15 * time.Second
+	// checkpointCopyRate prices the WAL copy at a deliberately slow 8 MB/s.
+	// The measurement above is ~1 GB/s, so this is only protection against a
+	// stalled disk, not the normal path.
+	checkpointCopyRate = 8 << 20
+	// checkpointMaxTimeout bounds a single file so one pathological checkpoint
+	// cannot hold the cycle open indefinitely.
+	checkpointMaxTimeout = 60 * time.Second
+	// checkpointWorkers is the number of files checkpointed at once. A recovery
+	// pass opens one writable handle per ticker (59 on 2026-12-15); running them
+	// serially multiplies the per-file wait by that count.
+	checkpointWorkers = 4
+)
+
+// checkpointTimeout budgets one file's TRUNCATE checkpoint.
+func checkpointTimeout(walBytes int64) time.Duration {
+	if walBytes < 0 {
+		walBytes = 0
+	}
+	d := checkpointBaseTimeout + time.Duration(walBytes/checkpointCopyRate)*time.Second
+	if d > checkpointMaxTimeout {
+		d = checkpointMaxTimeout
+	}
+	return d
+}
+
+// walFileBytes reports the size of path's WAL sidecar, or 0 when it is absent.
+func walFileBytes(path string) int64 {
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
 // CheckpointAll runs a verified TRUNCATE WAL checkpoint on all open
 // connections. Called periodically by the writer's background flusher (and on
 // Close) to keep WAL files from growing unbounded.
 func (p *ConnectionPool) CheckpointAll() {
+	type target struct {
+		path string
+		db   *sql.DB
+	}
 	// Snapshot writable handles under lock, checkpoint outside it. A read-only
 	// handle cannot checkpoint; asking it to just returns a disk I/O error.
 	p.mu.RLock()
-	dbs := make([]*sql.DB, 0, len(p.connections))
+	targets := make([]target, 0, len(p.connections))
 	for _, pc := range p.connections {
 		if !pc.readOnly {
-			dbs = append(dbs, pc.db)
+			targets = append(targets, target{path: pc.filepath, db: pc.db})
 		}
 	}
 	p.mu.RUnlock()
-
-	for _, db := range dbs {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := CheckpointWALContext(ctx, db); err != nil {
-			log.Printf("[database] WAL checkpoint failed: %v", err)
-		}
-		cancel()
+	if len(targets) == 0 {
+		return
 	}
+
+	workers := checkpointWorkers
+	if workers > len(targets) {
+		workers = len(targets)
+	}
+	jobs := make(chan target)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range jobs {
+				ctx, cancel := context.WithTimeout(context.Background(), checkpointTimeout(walFileBytes(t.path)))
+				if err := CheckpointWALContext(ctx, t.db); err != nil {
+					log.Printf("[database] WAL checkpoint failed: %v", err)
+				}
+				cancel()
+			}
+		}()
+	}
+	for _, t := range targets {
+		jobs <- t
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 // Close closes all connections and stops cleanup

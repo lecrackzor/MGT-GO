@@ -375,6 +375,11 @@ func (dw *DataWriter) startBackgroundFlusher() {
 
 		const checkpointEverySec = 60
 		secondsSinceCheckpoint := 0
+		// A checkpoint can wait seconds for an in-flight chunk commit (its
+		// timeout is sized for that), so it runs off this goroutine: a 1 s
+		// pending-write flush must not wait behind it. One cycle at a time is
+		// enough; a cycle still running when the next is due skips.
+		var checkpointing atomic.Bool
 
 		for {
 			select {
@@ -387,7 +392,14 @@ func (dw *DataWriter) startBackgroundFlusher() {
 				secondsSinceCheckpoint++
 				if secondsSinceCheckpoint >= checkpointEverySec {
 					secondsSinceCheckpoint = 0
-					dw.pool.CheckpointAll()
+					if checkpointing.CompareAndSwap(false, true) {
+						dw.wg.Add(1)
+						go func() {
+							defer dw.wg.Done()
+							defer checkpointing.Store(false)
+							dw.pool.CheckpointAll()
+						}()
+					}
 				}
 			}
 		}
