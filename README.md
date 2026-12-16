@@ -29,7 +29,7 @@ Download `market-terminal.exe` from the latest [release](https://github.com/lecr
 
 ## Build from source
 
-Requires Go 1.25 and, optionally, [Task](https://taskfile.dev).
+Requires Go 1.26 and, optionally, [Task](https://taskfile.dev).
 
 ```powershell
 go-winres make          # regenerate the Windows icon/version resource
