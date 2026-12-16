@@ -17,6 +17,9 @@ import (
 func TestFillLadderBytesCountsLegacyOnlyFile(t *testing.T) {
 	settings := &config.Settings{DataDirectory: filepath.Join(t.TempDir(), "Tickers")}
 	dw := NewDataWriter(settings, func(string, string) {})
+	// Close before t.TempDir's cleanup: its writer lock keeps the lock file
+	// open, and Windows refuses to delete a file another process holds.
+	defer dw.Close()
 	date := time.Date(2026, 11, 17, 0, 0, 0, 0, utils.GetMarketTimezone())
 	path := ProfileDBPath(dw.getDBPath("SPY", date))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

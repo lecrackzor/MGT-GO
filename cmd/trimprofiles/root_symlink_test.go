@@ -27,7 +27,20 @@ func TestCollectProfileFilesResolvesSymlinkedRoot(t *testing.T) {
 	if problems != 0 {
 		t.Fatalf("problems = %d, want 0", problems)
 	}
-	if len(files) != 1 || files[0] != want {
+	if len(files) != 1 {
+		t.Fatalf("files = %v, want one entry for %s", files, want)
+	}
+	// t.TempDir() can carry Windows' 8.3 short name (RUNNER~1) while the walk
+	// returns the resolved long path; compare identity, not spelling.
+	gotInfo, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInfo, err := os.Stat(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
 		t.Fatalf("files = %v, want [%s]", files, want)
 	}
 }

@@ -2,6 +2,8 @@ package database
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -10,22 +12,26 @@ import (
 // larger than the bound (many tickers x endpoints).
 func TestPruneProfileHeadsKeepsLiveDateAndEvictsOldDates(t *testing.T) {
 	dw := &DataWriter{profileHeads: make(map[string]profileHead)}
-	oldDir := "/data/Tickers 11.16.2026"
-	liveDir := "/data/Tickers 11.17.2026"
+	// Build the paths with the host separator: pruneProfileHeadsLocked compares
+	// against filepath.Dir, which is backslash-separated on Windows.
+	oldDir := filepath.Join(string(filepath.Separator), "data", "Tickers 11.16.2026")
+	liveDir := filepath.Join(string(filepath.Separator), "data", "Tickers 11.17.2026")
+	oldPrefix := oldDir + string(filepath.Separator)
 	for i := 0; i < 10; i++ {
-		key := profileHeadKey(fmt.Sprintf("%s/OLD%02d.profiles.db", oldDir, i), "classic_zero")
+		key := profileHeadKey(filepath.Join(oldDir, fmt.Sprintf("OLD%02d.profiles.db", i)), "classic_zero")
 		dw.profileHeads[key] = profileHead{}
 	}
-	currentPath := profileHeadKey(liveDir+"/SPX.profiles.db", "classic_zero")
+	livePath := filepath.Join(liveDir, "SPX.profiles.db")
+	currentPath := profileHeadKey(livePath, "classic_zero")
 	for i := 0; i < profileHeadsMaxEntries+5; i++ {
-		path := fmt.Sprintf("%s/TICK%03d.profiles.db", liveDir, i)
+		path := filepath.Join(liveDir, fmt.Sprintf("TICK%03d.profiles.db", i))
 		dw.profileHeads[profileHeadKey(path, "classic_zero")] = profileHead{}
 	}
 	dw.profileHeads[currentPath] = profileHead{at: 1}
 
-	dw.pruneProfileHeadsLocked(liveDir + "/SPX.profiles.db")
+	dw.pruneProfileHeadsLocked(livePath)
 	for key := range dw.profileHeads {
-		if len(key) > len(oldDir) && key[:len(oldDir)] == oldDir {
+		if strings.HasPrefix(key, oldPrefix) {
 			t.Fatalf("old date head was not evicted: %s", key)
 		}
 	}

@@ -1,8 +1,17 @@
 name: test
 
+# Run on main and release tags only; a push to a working branch must not spam
+# the owner with failure mail on every push. PRs and manual dispatch still run.
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   go:
@@ -10,10 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Wails libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+        # Wails v3.1.0 builds against GTK4 + WebKitGTK 6.0 on Linux by default.
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.25"
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: gofmt
         run: |
           unformatted=$(gofmt -l . | grep -v '^frontend/bindings/' || true)
@@ -26,7 +39,7 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - name: Frontend transform tests
-        run: node --test frontend/js/shared/
+        run: node --test frontend/js/shared/*.test.mjs frontend/js/shared/*.test.js
 
   windows:
     runs-on: windows-latest
@@ -36,7 +49,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.25"
+          go-version-file: go.mod
       - name: Build
         shell: bash
         run: |

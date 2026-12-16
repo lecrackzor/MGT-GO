@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,13 @@ func TestImmutableDSNDoesNotDecodePercent(t *testing.T) {
 // must encode it so SQLite opens the literal path instead of a fragment/query.
 func TestSQLiteDSNsEncodeSpecialPaths(t *testing.T) {
 	dir := t.TempDir()
-	literal := filepath.Join(dir, "a#b?c%d db.db")
+	// '?' is a query separator in a URI but illegal in a Windows file name, so
+	// the fixture covers the separators each OS can actually create.
+	name := "a#b%20c db.db"
+	if runtime.GOOS != "windows" {
+		name = "a#b?c%d db.db"
+	}
+	literal := filepath.Join(dir, name)
 	w, err := sql.Open("sqlite", WritableDSN(literal))
 	if err != nil {
 		t.Fatal(err)
