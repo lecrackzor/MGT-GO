@@ -56,8 +56,9 @@ func TestInsideOutDirRootTrailingSeparatorAndSiblingPrefix(t *testing.T) {
 	if insideOutDir(out, sibling) {
 		t.Fatal("sibling directory sharing a prefix was treated as inside --out")
 	}
-	// The filesystem root contains every absolute path.
-	if !insideOutDir(string(os.PathSeparator), inside) {
-		t.Fatal("path under the filesystem root --out was not treated as output")
+	// The filesystem root contains every absolute path on its drive.
+	root := filepath.VolumeName(inside) + string(os.PathSeparator)
+	if !insideOutDir(root, inside) {
+		t.Fatalf("path under the filesystem root --out %q was not treated as output", root)
 	}
 }
