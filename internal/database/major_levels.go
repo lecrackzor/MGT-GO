@@ -63,7 +63,7 @@ func (dw *DataWriter) FillMajorLevels(ticker string, date time.Time, levels []Ma
 		dw.pool.Discard(path)
 		return 0, fmt.Errorf("failed to open database: %w", err)
 	}
-	defer dw.pool.Release(path)
+	defer dw.pool.Release(path, db)
 	// A full-session fill runs many chunk transactions and can outlive the
 	// pool's idle timeout; pin the exact handle so the reaper cannot close it
 	// mid-fill.

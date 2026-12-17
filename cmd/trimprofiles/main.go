@@ -150,7 +150,13 @@ func insideOutDir(outDir, path string) bool {
 		return false
 	}
 	abs = resolveLongestExisting(abs)
-	return abs == outAbs || strings.HasPrefix(abs, outAbs+string(os.PathSeparator))
+	// filepath.Rel handles a filesystem root (no "//" prefix to get wrong) and
+	// compares Windows path elements case-insensitively.
+	rel, err := filepath.Rel(outAbs, abs)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
 // resolveLongestExisting resolves symlinks in the longest existing ancestor

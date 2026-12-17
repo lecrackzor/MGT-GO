@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+// errFlatLegacyBlob marks a pre-namespaced legacy blob. Migration treats it as
+// a skip, not a failure.
+var errFlatLegacyBlob = errors.New("flat legacy format (no per-endpoint names)")
 
 // MigrateReport summarizes one legacy chart-database migration.
 type MigrateReport struct {
@@ -42,7 +47,7 @@ func legacyBlobEndpoints(blob []byte) (map[string]json.RawMessage, error) {
 // profile data, without modifying anything. A non-empty Skipped means it is
 // either already clean or cannot be migrated (flat legacy format).
 func InspectLegacyChart(chartPath string) (*MigrateReport, error) {
-	rep, db, err := openAndInspect(chartPath)
+	rep, db, err := openAndInspect(chartPath, true)
 	if db != nil {
 		db.Close()
 	}
@@ -58,7 +63,10 @@ func InspectLegacyChart(chartPath string) (*MigrateReport, error) {
 // so a bad conversion can be rolled back. A flat (pre-namespaced) blob has no
 // per-endpoint names and is left untouched.
 func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
-	rep, inspect, err := openAndInspect(chartPath)
+	// Skip the inspection-mode full validation scan: migrateBlobsToProfileFile
+	// validates every blob itself while streaming, so the --apply path decodes
+	// each blob once instead of twice.
+	rep, inspect, err := openAndInspect(chartPath, false)
 	if err != nil {
 		if rep != nil && rep.cleanup != nil {
 			rep.cleanup()
@@ -116,6 +124,10 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 	}
 	if err := migrateBlobsToProfileFile(db, profileTmp); err != nil {
 		_ = os.Remove(profileTmp)
+		if errors.Is(err, errFlatLegacyBlob) {
+			rep.Skipped = errFlatLegacyBlob.Error()
+			return rep, nil
+		}
 		return rep, err
 	}
 
@@ -241,7 +253,11 @@ func recoverOrphanedMigration(chartPath string) (*MigrateReport, error) {
 // openAndInspect opens the chart database read-only and fills the detection
 // fields of the report. A dry run never checkpoints or otherwise mutates the
 // archive; MigrateLegacyChart opens a writable handle after this returns.
-func openAndInspect(chartPath string) (*MigrateReport, *sql.DB, error) {
+// validateBlobs makes the inspection scan and decode every blob to reject a
+// flat or corrupt row before reporting the file as migratable. The --apply
+// path passes false because migrateBlobsToProfileFile validates each row while
+// it writes; the dry-run and InspectLegacyChart pass true.
+func openAndInspect(chartPath string, validateBlobs bool) (*MigrateReport, *sql.DB, error) {
 	rep := &MigrateReport{Path: chartPath}
 
 	db, cleanup, err := openReadOnlyForTool(chartPath)
@@ -281,60 +297,65 @@ func openAndInspect(chartPath string) (*MigrateReport, *sql.DB, error) {
 		return rep, db, nil
 	}
 
-	// Validate every blob before reporting migratable; a later flat or corrupt
-	// row must be rejected in the dry run too, not only under --apply.
-	allRows, err := db.Query(`SELECT timestamp, profiles_blob FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0 ORDER BY timestamp`)
-	if err != nil {
-		db.Close()
-		return rep, nil, fmt.Errorf("scan blobs: %w", err)
-	}
-	for allRows.Next() {
-		var ts float64
-		var blob []byte
-		if err := allRows.Scan(&ts, &blob); err != nil {
-			allRows.Close()
-			db.Close()
-			return rep, nil, fmt.Errorf("sample blob: %w", err)
-		}
-		flat, err := validateLegacyBlob(ts, blob)
+	if validateBlobs {
+		// Validate every blob before reporting migratable; a later flat or
+		// corrupt row must be rejected in the dry run too, not only under
+		// --apply.
+		allRows, err := db.Query(`SELECT timestamp, profiles_blob FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0 ORDER BY timestamp`)
 		if err != nil {
+			db.Close()
+			return rep, nil, fmt.Errorf("scan blobs: %w", err)
+		}
+		for allRows.Next() {
+			var ts float64
+			var blob []byte
+			if err := allRows.Scan(&ts, &blob); err != nil {
+				allRows.Close()
+				db.Close()
+				return rep, nil, fmt.Errorf("sample blob: %w", err)
+			}
+			flat, _, err := validateLegacyBlob(ts, blob)
+			if err != nil {
+				allRows.Close()
+				db.Close()
+				return rep, nil, err
+			}
+			if flat {
+				allRows.Close()
+				rep.Skipped = errFlatLegacyBlob.Error()
+				return rep, db, nil
+			}
+		}
+		if err := allRows.Err(); err != nil {
 			allRows.Close()
 			db.Close()
 			return rep, nil, err
 		}
-		if flat {
-			allRows.Close()
-			rep.Skipped = "flat legacy format (no per-endpoint names)"
-			return rep, db, nil
-		}
-	}
-	if err := allRows.Err(); err != nil {
 		allRows.Close()
-		db.Close()
-		return rep, nil, err
 	}
-	allRows.Close()
 
 	return rep, db, nil
 }
 
-func validateLegacyBlob(ts float64, blob []byte) (bool, error) {
+// validateLegacyBlob decodes one blob once and returns its endpoint map, so
+// the migration can write the values without decoding the blob a second time.
+func validateLegacyBlob(ts float64, blob []byte) (bool, map[string]json.RawMessage, error) {
 	endpoints, err := legacyBlobEndpoints(blob)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if profilesAreLegacy(endpoints) {
-		return true, nil
+		return true, nil, nil
 	}
 	for name, raw := range endpoints {
 		if !endpointNameOK(name) {
-			return false, fmt.Errorf("profiles_blob at %v has invalid endpoint %q; refusing to drop the column", ts, name)
+			return false, nil, fmt.Errorf("profiles_blob at %v has invalid endpoint %q; refusing to drop the column", ts, name)
 		}
 		if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-			return false, fmt.Errorf("profiles_blob at %v endpoint %q is not a ladder object; refusing to drop the column", ts, name)
+			return false, nil, fmt.Errorf("profiles_blob at %v endpoint %q is not a ladder object; refusing to drop the column", ts, name)
 		}
 	}
-	return false, nil
+	return false, endpoints, nil
 }
 
 // migrateBlobsToProfileFile streams every blob row into the endpoint_profile
@@ -379,16 +400,12 @@ func migrateBlobsToProfileFile(db *sql.DB, profilePath string) error {
 		if err := rows.Scan(&ts, &blob); err != nil {
 			return err
 		}
-		flat, err := validateLegacyBlob(ts, blob)
+		flat, endpoints, err := validateLegacyBlob(ts, blob)
 		if err != nil {
 			return err
 		}
 		if flat {
-			return fmt.Errorf("profiles_blob at %v is flat legacy format; refusing to drop the column", ts)
-		}
-		endpoints, err := legacyBlobEndpoints(blob)
-		if err != nil {
-			return err
+			return errFlatLegacyBlob
 		}
 		for name, raw := range endpoints {
 			// Compress the endpoint value verbatim; json.Marshal would compact

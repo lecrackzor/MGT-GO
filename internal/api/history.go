@@ -492,7 +492,16 @@ func nonEmptyLadderValue(value interface{}) bool {
 		}
 	case string:
 		trimmed := strings.TrimSpace(v)
-		return trimmed != "" && trimmed != "[]" && trimmed != "{}" && trimmed != "null"
+		if trimmed == "" {
+			return false
+		}
+		// A JSON-encoded ladder can arrive as a string carrying an array or
+		// object (for example "[ ]"). Parse it instead of comparing the raw
+		// text, so whitespace-only containers are not mistaken for data.
+		if trimmed[0] == '[' || trimmed[0] == '{' {
+			return nonEmptyLadderValue(json.RawMessage(trimmed))
+		}
+		return trimmed != "null"
 	case []interface{}:
 		return len(v) > 0
 	case map[string]interface{}:
@@ -505,27 +514,55 @@ func nonEmptyLadderValue(value interface{}) bool {
 func nonEmptyLadderObject(value interface{}) bool {
 	switch v := value.(type) {
 	case json.RawMessage:
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(v, &obj) != nil {
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) == 0 {
 			return false
 		}
-		for _, key := range []string{"strikes", "mini_contracts"} {
-			if raw, ok := obj[key]; ok && nonEmptyLadderValue(raw) {
-				return true
+		switch trimmed[0] {
+		case '[':
+			// An array-shaped profiles value can carry endpoint objects too.
+			var arr []json.RawMessage
+			if json.Unmarshal(trimmed, &arr) != nil {
+				return false
 			}
-		}
-		for _, raw := range obj {
-			if nonEmptyLadderObject(raw) {
-				return true
+			for _, item := range arr {
+				if nonEmptyLadderObject(item) {
+					return true
+				}
 			}
+			return false
+		case '{':
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &obj) != nil {
+				return false
+			}
+			for _, key := range []string{"strikes", "mini_contracts"} {
+				if raw, ok := obj[key]; ok && nonEmptyLadderValue(raw) {
+					return true
+				}
+			}
+			for _, raw := range obj {
+				if nonEmptyLadderObject(raw) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
 		}
-		return false
 	case map[string]interface{}:
 		for _, key := range []string{"strikes", "mini_contracts"} {
 			if nonEmptyLadderValue(v[key]) {
 				return true
 			}
 		}
+		for _, item := range v {
+			if nonEmptyLadderObject(item) {
+				return true
+			}
+		}
+		return false
+	case []interface{}:
 		for _, item := range v {
 			if nonEmptyLadderObject(item) {
 				return true

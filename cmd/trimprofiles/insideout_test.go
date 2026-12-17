@@ -35,3 +35,29 @@ func TestInsideOutDirResolvesSymlinkedOut(t *testing.T) {
 		t.Fatal("file outside the output directory was treated as output")
 	}
 }
+
+// The containment check must not depend on appending a separator to the output
+// root: that breaks for the filesystem root ("//") and misreads sibling names
+// that merely share a prefix.
+func TestInsideOutDirRootTrailingSeparatorAndSiblingPrefix(t *testing.T) {
+	base := t.TempDir()
+	out := filepath.Join(base, "out")
+	if err := os.MkdirAll(out, 0700); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(out, "SPX.profiles.db")
+	if !insideOutDir(out, inside) {
+		t.Fatal("file inside --out was not treated as output")
+	}
+	if !insideOutDir(out+string(os.PathSeparator), inside) {
+		t.Fatal("--out with a trailing separator was not treated as output")
+	}
+	sibling := filepath.Join(base, "out2", "SPX.profiles.db")
+	if insideOutDir(out, sibling) {
+		t.Fatal("sibling directory sharing a prefix was treated as inside --out")
+	}
+	// The filesystem root contains every absolute path.
+	if !insideOutDir(string(os.PathSeparator), inside) {
+		t.Fatal("path under the filesystem root --out was not treated as output")
+	}
+}

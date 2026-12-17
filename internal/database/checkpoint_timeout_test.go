@@ -42,7 +42,7 @@ func TestCheckpointSurvivesWriterHoldingFilePastOldTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer pool.Release(path)
+	defer pool.Release(path, db)
 	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)`); err != nil {
 		t.Fatalf("create: %v", err)
 	}

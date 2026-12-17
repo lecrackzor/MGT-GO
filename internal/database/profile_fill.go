@@ -481,7 +481,7 @@ func (dw *DataWriter) WriteFillLadderChunks(ticker string, date time.Time, chunk
 		dw.pool.Discard(path)
 		return res, fmt.Errorf("failed to open profile database: %w", err)
 	}
-	defer dw.pool.Release(path)
+	defer dw.pool.Release(path, db)
 	if err := dw.pinForWrite(path, db); err != nil {
 		return res, err
 	}
@@ -643,7 +643,7 @@ func (dw *DataWriter) OpenFillLadderSession(ticker string, date time.Time, maxBy
 		dw.pool.Discard(path)
 		return nil, fmt.Errorf("failed to open profile database: %w", err)
 	}
-	defer dw.pool.Release(path)
+	defer dw.pool.Release(path, db)
 	// Pin the handle for the session's lifetime. The session keeps one
 	// transaction open across a whole archive parse and never calls
 	// GetConnection again, so its lastUsed cannot be refreshed; without the pin

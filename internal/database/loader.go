@@ -117,7 +117,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 		dl.logf("error", "LoadChartData: Failed to get connection for %s: %v", ticker, err)
 		return nil, 0, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer dl.pool.Release(dbPath)
+	defer dl.pool.Release(dbPath, db)
 	dl.logf("loader", "LoadChartData: Got database connection for %s", ticker)
 
 	// Only load columns needed for charts (explicitly exclude profiles_blob)
@@ -338,7 +338,7 @@ func (dl *DataLoader) missingMajorRows(ticker string, date time.Time) ([]missing
 		dl.pool.Discard(dbPath)
 		return nil, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer dl.pool.Release(dbPath)
+	defer dl.pool.Release(dbPath, db)
 	columns, err := dl.tableColumnsCached(db, dbPath, []string{"major_call_gamma", "major_put_gamma"})
 	if err != nil {
 		dl.pool.Discard(dbPath)
@@ -369,6 +369,7 @@ func (dl *DataLoader) missingMajorRows(ticker string, date time.Time) ([]missing
 	for rows.Next() {
 		var ts, call, put sql.NullFloat64
 		if err := rows.Scan(&ts, &call, &put); err != nil {
+			dl.pool.Discard(dbPath)
 			return nil, fmt.Errorf("failed to scan timestamp: %w", err)
 		}
 		if !ts.Valid {
@@ -384,6 +385,7 @@ func (dl *DataLoader) missingMajorRows(ticker string, date time.Time) ([]missing
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
+		dl.pool.Discard(dbPath)
 		return nil, fmt.Errorf("failed to read empty major level timestamps: %w", err)
 	}
 	return out, nil
@@ -462,7 +464,7 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 		dl.logf("error", "LoadTickerData: Failed to get connection for %s: %v", ticker, err)
 		return nil, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer dl.pool.Release(dbPath)
+	defer dl.pool.Release(dbPath, db)
 	dl.logf("loader", "LoadTickerData: Got database connection for %s", ticker)
 
 	// No checkpoint needed here: WAL readers always see committed data
@@ -956,7 +958,7 @@ func (dl *DataLoader) LoadProfile(ticker string, date time.Time, at *float64, en
 	if err != nil {
 		return nil, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer dl.pool.Release(dbPath)
+	defer dl.pool.Release(dbPath, db)
 
 	cols, err := tableColumns(db)
 	if err != nil {
@@ -1040,7 +1042,7 @@ func (dl *DataLoader) loadProfileFile(path string, at *float64, endpoints []stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to get profile connection: %w", err)
 	}
-	defer dl.pool.Release(path)
+	defer dl.pool.Release(path, db)
 	names := endpoints
 	if len(names) == 0 {
 		var listErr error
@@ -1291,7 +1293,7 @@ func (dl *DataLoader) attachChartLevels(snap *ProfileSnapshot, chartPath string)
 	if err != nil {
 		return
 	}
-	defer dl.pool.Release(chartPath)
+	defer dl.pool.Release(chartPath, db)
 	cols, err := tableColumns(db)
 	if err != nil || !cols["timestamp"] {
 		return

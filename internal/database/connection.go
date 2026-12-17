@@ -193,29 +193,28 @@ func NewConnectionPool(maxSize int, idleTimeout, cleanupInterval time.Duration) 
 // GetConnection gets or creates a database connection.
 // The pool lock is not held across Ping or open. One slow file must not
 // block every other file. The lock is taken again only to publish the handle.
+// GetConnection gets or creates a database connection and leases it to the
+// caller. The lease is counted under the same pool lock that hands the handle
+// out (getConnection), so a concurrent Discard or replacement can never mark
+// the handle broken or swap it between lookup and lease.
 func (p *ConnectionPool) GetConnection(filepath string, readOnly bool) (*sql.DB, error) {
-	db, err := p.getConnection(filepath, readOnly)
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	pc, ok := p.connections[filepath]
-	if !ok || pc.db != db {
-		p.mu.Unlock()
-		return nil, fmt.Errorf("connection for %s vanished before lease", filepath)
-	}
-	pc.loans++
-	p.mu.Unlock()
-	return db, nil
+	return p.getConnection(filepath, readOnly)
 }
 
-// Release ends one borrow started by GetConnection. A discarded handle is
+// Release ends one borrow of db started by GetConnection. A discarded handle is
 // closed only when no borrower or session pin still uses it.
-func (p *ConnectionPool) Release(filepath string) {
+//
+// db is the handle the caller borrowed, not just the path: the pool can
+// replace the entry at the same path, and decrementing whichever connection
+// currently occupies the path would steal another borrower's lease.
+func (p *ConnectionPool) Release(filepath string, db *sql.DB) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pc, ok := p.connections[filepath]
-	if !ok {
+	if !ok || pc.db != db {
 		return
 	}
 	if pc.loans > 0 {
@@ -244,10 +243,13 @@ func (p *ConnectionPool) getConnection(filepath string, readOnly bool) (*sql.DB,
 			delete(p.connections, filepath)
 			p.mu.Unlock()
 			pc.db.Close()
-		} else if time.Since(pc.lastUsed) < 30*time.Second {
-			// A connection used in the last 30 seconds is reused without a ping.
-			// Discard removes it when a query fails, and the next checkout opens a new one.
+		} else if pc.pins > 0 || pc.loans > 0 || time.Since(pc.lastUsed) < 30*time.Second {
+			// A connection used in the last 30 seconds, or one another holder
+			// is still using, is reused without a ping. Pinging an in-use
+			// handle would wait on the single pooled connection and can
+			// outlive its holder; Discard removes a broken handle on failure.
 			pc.lastUsed = time.Now()
+			pc.loans++
 			db := pc.db
 			p.mu.Unlock()
 			return db, nil
@@ -259,19 +261,13 @@ func (p *ConnectionPool) getConnection(filepath string, readOnly bool) (*sql.DB,
 				p.mu.Lock()
 				if cur, ok := p.connections[filepath]; ok && cur.db == db && !cur.discardPending {
 					cur.lastUsed = time.Now()
+					cur.loans++
 					p.mu.Unlock()
 					return db, nil
 				}
 				p.mu.Unlock()
 			} else {
-				p.mu.Lock()
-				if cur, ok := p.connections[filepath]; ok && cur.db == db {
-					delete(p.connections, filepath)
-					p.mu.Unlock()
-					db.Close()
-				} else {
-					p.mu.Unlock()
-				}
+				p.dropFailedPing(filepath, db)
 			}
 		}
 	} else {
@@ -292,8 +288,13 @@ func (p *ConnectionPool) getConnection(filepath string, readOnly bool) (*sql.DB,
 	// A concurrent opener may have published the handle while this caller
 	// waited for the gate; reuse it instead of opening a second one.
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("database pool is closed")
+	}
 	if cur, ok := p.connections[filepath]; ok && !cur.discardPending {
 		cur.lastUsed = time.Now()
+		cur.loans++
 		db := cur.db
 		p.mu.Unlock()
 		return db, nil
@@ -318,18 +319,40 @@ func (p *ConnectionPool) getConnection(filepath string, readOnly bool) (*sql.DB,
 			return nil, fmt.Errorf("connection for %s is being discarded", filepath)
 		}
 		cur.lastUsed = time.Now()
+		cur.loans++
+		keep := cur.db
 		p.mu.Unlock()
 		db.Close()
-		return cur.db, nil
+		return keep, nil
 	}
 	p.connections[filepath] = &pooledConnection{
 		db:       db,
 		lastUsed: time.Now(),
 		filepath: filepath,
 		readOnly: readOnly,
+		loans:    1,
 	}
 	p.mu.Unlock()
 	return db, nil
+}
+
+// dropFailedPing drops db from the pool after a failed idleness ping. If a
+// holder took the handle while the ping was in flight (pins or loans > 0) the
+// handle must not be closed underneath them: it is marked discard-pending and
+// the last Release/Unpin closes it.
+func (p *ConnectionPool) dropFailedPing(filepath string, db *sql.DB) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cur, ok := p.connections[filepath]
+	if !ok || cur.db != db {
+		return
+	}
+	if cur.pins > 0 || cur.loans > 0 {
+		cur.discardPending = true
+		return
+	}
+	delete(p.connections, filepath)
+	db.Close()
 }
 
 // acquireOpenGate returns the per-path gate held until releaseOpenGate. The

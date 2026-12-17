@@ -1723,10 +1723,15 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	profilePath := database.ProfileDBPath(database.DBPath(settings.DataDirectory, ticker, date, nil, "backfill"))
 	liveByEndpoint, err := liveProfileTimestampsAll(profilePath, open, closeAt)
 	coverageFailed := false
+	var coverageErr error
 	if err != nil {
 		// A corrupt profile DB must not abandon a recoverable archive day, but
 		// treating coverage as empty could rewrite live ladders; disable them.
+		// The day is left unsettled below: settling it here would mark the day
+		// complete with the ladders missing and the archive only serves the
+		// latest session, so they could never be added later.
 		coverageFailed = true
+		coverageErr = err
 		m.log("backfill", "live profile coverage for %s on %s: %v", ticker, date.Format("2006-01-02"), err)
 		liveByEndpoint = map[string][]float64{}
 	}
@@ -1747,12 +1752,19 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 	// A corrupt/unreadable profile DB disables ladder writes only, so the
 	// archive still recovers its chart scalars.
 	ladderDisabled := coverageFailed
+	// storeUsable records whether the profile store accepted a write-path read
+	// in this attempt. With a corrupt store it does not, and the scalar-only
+	// fallback below is the only way to recover anything. If the store IS
+	// usable, a coverage-read failure was transient and the day must not settle
+	// without ladders (see the coverageFailed block after the write).
+	storeUsable := true
 	// The cap counts every ladder already on disk for this ticker-day, not just
 	// this ledger's share: an intraday fill followed by an archive retry must
 	// not get a second full EODMaxLadderMB.
 	capBase := baseBytes
 	if onDisk, err := m.writer.FillLadderBytes(ticker, date); err != nil {
 		ladderDisabled = true
+		storeUsable = false
 		m.log("backfill", "ladder recovery disabled for %s on %s: read existing bytes: %v", ticker, dateStr, err)
 	} else if onDisk > capBase {
 		capBase = onDisk
@@ -1966,6 +1978,24 @@ func (m *Manager) recoverTickerEOD(ctx context.Context, settings *config.Setting
 		// exist when an earlier majors fill settled this day; clear that record
 		// so processTickerEOD fills the new bars.
 		store.forgetMajorsState(dateStr, ticker)
+	}
+	// Coverage that could not be read disabled every ladder write while the
+	// scalars were still recovered. When the profile store is otherwise usable,
+	// that failure was transient and this is partial progress, not a complete
+	// day: the archive serves only the latest session, so settling without the
+	// ladders would lose them for good. Keep the scalar rows, record progress
+	// and leave the day unsettled so the next pass retries the coverage read.
+	// A store that cannot be used at all (corrupt file, no write handle) keeps
+	// the scalar-only fallback and settles as before.
+	if coverageFailed && storeUsable {
+		if report.Scalars > 0 {
+			store.progress(dateStr, ticker, report.Scalars, report.Ladders, report.LadderBytes)
+		}
+		covErr := fmt.Errorf("live profile coverage for %s unavailable: %w", dateStr, coverageErr)
+		if ctx.Err() == nil {
+			store.attempt(dateStr, ticker, covErr.Error())
+		}
+		return recoveryResult{scalars: report.Scalars, ladders: report.Ladders, bytes: report.LadderBytes, requests: 1, capHit: report.LadderCapHit, err: covErr}
 	}
 	// A settled day is never retried. If the pass recovered nothing — every
 	// sample filtered out, or a payload whose timestamp key was missing — that
