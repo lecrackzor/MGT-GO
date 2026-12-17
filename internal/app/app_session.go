@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -443,6 +444,12 @@ func (a *App) syncArchiveTask(settings *config.Settings) {
 	}
 	a.archiveTaskLock.Unlock()
 	if err := platform.SyncArchive(enabled, timeStr); err != nil {
+		if errors.Is(err, platform.ErrScheduleBusy) {
+			// The task is running its pass right now; do not cache the new
+			// definition as applied. The next settings save or startup retries.
+			utils.Logf("[system] scheduled archive run: task is running; deferring definition refresh")
+			return
+		}
 		utils.Logf("[system] scheduled archive run: %v", err)
 		return
 	}

@@ -2079,41 +2079,66 @@ function captureWindow() {
                 if (live && typeof live.resetCrosshairDelta === 'function') live.resetCrosshairDelta();
             }
 
+            // A slow backend must not let the 5 s header polls stack: bound
+            // each request with a timeout and keep one in flight per readout,
+            // matching the main window's boundedFetch/headerStatusBusy pattern.
+            let requestCountBusy = false;
+            let feedHealthBusy = false;
+
+            function fetchHeader(path, timeoutMs) {
+                const opts = { cache: 'no-store' };
+                if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+                    opts.signal = AbortSignal.timeout(timeoutMs || 5000);
+                }
+                return fetch(path, opts);
+            }
+
             async function pollRequestCount() {
+                if (requestCountBusy) return;
+                requestCountBusy = true;
                 try {
-                    const res = await fetch('/api/request-count', { cache: 'no-store' });
+                    const res = await fetchHeader('/api/request-count', 5000);
                     if (res.ok) {
                         const d = await res.json();
                         const b = document.querySelector('#chart-req-counter b');
                         if (b) b.textContent = ((d && d.count) || 0).toLocaleString('en-US');
                     }
-                } catch (e) {}
+                } catch (e) {
+                } finally {
+                    requestCountBusy = false;
+                }
             }
 
             // M2: show a stalled feed or a failing writer in the header, and grey
             // the spot readout while the feed is stalled so a frozen price is not
             // read as live. Aged against the server clock, not this window's.
             async function pollFeedHealth() {
-                let payload = null;
+                if (feedHealthBusy) return;
+                feedHealthBusy = true;
                 try {
-                    const res = await fetch('/api/health', { cache: 'no-store' });
-                    if (res.ok) payload = await res.json();
-                } catch (e) {}
-                if (payload && typeof payload.market_open === 'boolean') {
-                    marketOpenFromServer = payload.market_open;
-                    updateMarketPill();
-                }
-                const d = describeHealth(payload);
-                const chip = document.getElementById('feed-health-chip');
-                if (chip) {
-                    chip.className = 'feed-chip' + (d.level ? ' ' + d.level : '');
-                    chip.textContent = d.text;
-                    chip.title = d.title;
-                }
-                const wrap = document.getElementById('spot-readout');
-                if (wrap) {
-                    wrap.classList.toggle('stale', !!d.stalled);
-                    wrap.title = d.stalled ? d.title : '';
+                    let payload = null;
+                    try {
+                        const res = await fetchHeader('/api/health', 5000);
+                        if (res.ok) payload = await res.json();
+                    } catch (e) {}
+                    if (payload && typeof payload.market_open === 'boolean') {
+                        marketOpenFromServer = payload.market_open;
+                        updateMarketPill();
+                    }
+                    const d = describeHealth(payload);
+                    const chip = document.getElementById('feed-health-chip');
+                    if (chip) {
+                        chip.className = 'feed-chip' + (d.level ? ' ' + d.level : '');
+                        chip.textContent = d.text;
+                        chip.title = d.title;
+                    }
+                    const wrap = document.getElementById('spot-readout');
+                    if (wrap) {
+                        wrap.classList.toggle('stale', !!d.stalled);
+                        wrap.title = d.stalled ? d.title : '';
+                    }
+                } finally {
+                    feedHealthBusy = false;
                 }
             }
 

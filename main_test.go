@@ -42,15 +42,19 @@ func TestAPIRequestAllowedRefusesRebindingAndCrossOrigin(t *testing.T) {
 }
 
 // A --scheduled-start launch must still be refused at an hour a DST-shifted
-// trigger can land on, but a restart after the open must run: the unit restarts
-// on failure, and refusing it left the terminal dead for the rest of the
-// session after the 2026-12-16 08:45 crash.
+// trigger can land on. A mid-session launch runs only when today's session
+// marker shows a dead owner (a crash restart); with no crashed session an extra
+// trigger after the open exits instead of opening/focusing a duplicate window.
 func TestScheduledStartGate(t *testing.T) {
 	et := utils.GetMarketTimezone()
 	// Wednesday 2026-12-16: regular 09:30-16:00 ET session.
 	day := func(hour, minute int) time.Time {
 		return time.Date(2026, 12, 16, hour, minute, 0, 0, et)
 	}
+
+	previous := scheduledRestartPending
+	t.Cleanup(func() { scheduledRestartPending = previous })
+	scheduledRestartPending = func(time.Time) bool { return false }
 
 	cases := []struct {
 		name string
@@ -61,9 +65,9 @@ func TestScheduledStartGate(t *testing.T) {
 		{"one minute before the pre-open window", day(9, 14), true},
 		{"pre-open window opens", day(9, 15), false},
 		{"just before the open", day(9, 29), false},
-		{"restart after the open", day(9, 45), false},
-		{"mid-session catch-up", day(14, 0), false},
-		{"just before the close", day(15, 59), false},
+		{"late DST trigger after the open, no crashed session", day(9, 45), true},
+		{"mid-session trigger with no crashed session", day(14, 0), true},
+		{"just before the close with no crashed session", day(15, 59), true},
 		{"at the close", day(16, 0), true},
 		{"after the close", day(18, 0), true},
 	}
@@ -74,6 +78,29 @@ func TestScheduledStartGate(t *testing.T) {
 			}
 		})
 	}
+
+	// With today's session marker showing a dead owner (a crash), a mid-session
+	// scheduled launch is the crash restart and must run.
+	scheduledRestartPending = func(time.Time) bool { return true }
+	restartCases := []struct {
+		name string
+		now  time.Time
+		want bool
+	}{
+		{"crash restart after the open", day(9, 45), false},
+		{"crash restart mid-session", day(14, 0), false},
+		{"crash restart just before the close", day(15, 59), false},
+		{"early trigger still refused", day(8, 0), true},
+		{"after the close still refused", day(16, 0), true},
+	}
+	for _, tc := range restartCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scheduledStartDecision([]string{"--scheduled-start"}, tc.now); got != tc.want {
+				t.Fatalf("scheduledStartDecision(%s) = %v, want %v", tc.now.Format(time.RFC3339), got, tc.want)
+			}
+		})
+	}
+	scheduledRestartPending = func(time.Time) bool { return false }
 
 	t.Run("weekend", func(t *testing.T) {
 		saturday := time.Date(2026, 12, 19, 9, 20, 0, 0, et)

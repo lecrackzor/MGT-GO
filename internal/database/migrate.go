@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -96,62 +98,72 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 		}
 		return rep, nil
 	}
-	inspect.Close()
-	if rep.cleanup != nil {
-		rep.cleanup()
-	}
-
-	db, err := sql.Open("sqlite", WritableDSN(chartPath))
-	if err != nil {
-		return rep, err
-	}
-	defer db.Close()
-	if err := CheckpointWAL(db); err != nil {
-		return rep, fmt.Errorf("checkpoint before migration: %w", err)
-	}
-
-	// Write the sibling profile file to a temp path, then verify before any
-	// change to the chart database.
+	// Build and verify the profile temp file from the read-only inspection
+	// handle BEFORE opening the chart writable: a flat/corrupt blob or a failed
+	// verification then leaves the chart untouched (no checkpoint, no backup),
+	// and a busy or read-only chart reports the same skip as the dry run.
 	profilePath := ProfileDBPath(chartPath)
 	profileTmp := profilePath + ".migrating"
+	removeTmp := func() {
+		for _, p := range []string{profileTmp, profileTmp + "-wal", profileTmp + "-shm", profileTmp + "-journal"} {
+			_ = os.Remove(p)
+		}
+	}
 	// A crash before the column drop can leave a partial temp file while the
 	// chart still carries profiles_blob; rebuild it from scratch rather than
 	// appending into stale rows.
-	for _, stale := range []string{profileTmp, profileTmp + "-wal", profileTmp + "-shm", profileTmp + "-journal"} {
-		if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
-			return rep, fmt.Errorf("remove stale migration file: %w", err)
+	removeTmp()
+	closeInspect := func() {
+		inspect.Close()
+		if rep.cleanup != nil {
+			rep.cleanup()
 		}
 	}
-	if err := migrateBlobsToProfileFile(db, profileTmp); err != nil {
-		_ = os.Remove(profileTmp)
+
+	if err := migrateBlobsToProfileFile(inspect, profileTmp); err != nil {
+		removeTmp()
+		closeInspect()
 		if errors.Is(err, errFlatLegacyBlob) {
 			rep.Skipped = errFlatLegacyBlob.Error()
 			return rep, nil
 		}
 		return rep, err
 	}
-
-	endpoints, ladderRows, err := verifyProfileFile(db, profileTmp, rep.BlobRows)
+	endpoints, ladderRows, err := verifyProfileFile(inspect, profileTmp, rep.BlobRows)
 	if err != nil {
-		_ = os.Remove(profileTmp)
+		removeTmp()
+		closeInspect()
 		return rep, fmt.Errorf("verification failed, chart database untouched: %w", err)
 	}
+	closeInspect()
+
 	// Make the verified temp file durable before the destructive column drop.
 	// Open writable: Windows FlushFileBuffers (f.Sync) fails on a read-only
 	// handle. A failure must abort before the drop, not be ignored.
 	f, err := os.OpenFile(profileTmp, os.O_RDWR, 0)
 	if err != nil {
-		_ = os.Remove(profileTmp)
+		removeTmp()
 		return rep, fmt.Errorf("open verified profile for sync: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(profileTmp)
+		removeTmp()
 		return rep, fmt.Errorf("sync verified profile: %w", err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(profileTmp)
+		removeTmp()
 		return rep, fmt.Errorf("close verified profile: %w", err)
+	}
+
+	db, err := sql.Open("sqlite", WritableDSN(chartPath))
+	if err != nil {
+		removeTmp()
+		return rep, err
+	}
+	defer db.Close()
+	if err := CheckpointWAL(db); err != nil {
+		removeTmp()
+		return rep, fmt.Errorf("checkpoint before migration: %w", err)
 	}
 
 	// Backup, then drop the column. A non-empty backup is never overwritten:
@@ -161,11 +173,11 @@ func MigrateLegacyChart(chartPath string) (*MigrateReport, error) {
 		backupPath = fmt.Sprintf("%s.pre-migrate-%d", chartPath, time.Now().Unix())
 	}
 	if err := copyFile(chartPath, backupPath); err != nil {
-		_ = os.Remove(profileTmp)
+		removeTmp()
 		return rep, fmt.Errorf("backup: %w", err)
 	}
 	if _, err := db.Exec(`ALTER TABLE ticker_data DROP COLUMN profiles_blob`); err != nil {
-		_ = os.Remove(profileTmp)
+		removeTmp()
 		return rep, fmt.Errorf("drop column: %w", err)
 	}
 
@@ -197,25 +209,69 @@ func recoverOrphanedMigration(chartPath string) (*MigrateReport, error) {
 		return nil, err
 	}
 
-	backupPath := chartPath + ".pre-migrate"
-	var blobRows, endpoints, ladderRows int
-	backup, err := sql.Open("sqlite", ReadOnlyExistingDSN(backupPath))
+	// A second migration keeps the first backup and writes a timestamped
+	// sibling, so the backup taken by the interrupted run may be any of them.
+	// Try the backups newest first and keep the one that verifies the orphan.
+	dir := filepath.Dir(chartPath)
+	base := filepath.Base(chartPath) + ".pre-migrate"
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("orphaned profile exists but backup cannot be opened: %w", err)
+		return nil, fmt.Errorf("orphaned profile: read backup directory: %w", err)
 	}
-	defer backup.Close()
-	var blobCols int
-	if err := backup.QueryRow(`SELECT count(*) FROM pragma_table_info('ticker_data') WHERE name = 'profiles_blob'`).Scan(&blobCols); err != nil {
-		return nil, fmt.Errorf("orphaned profile: inspect backup: %w", err)
+	var backups []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || (name != base && !strings.HasPrefix(name, base+"-")) {
+			continue
+		}
+		backups = append(backups, name)
 	}
-	if blobCols == 0 {
-		return nil, fmt.Errorf("orphaned profile exists but backup has no profiles_blob to verify it against")
+	sort.Strings(backups)
+
+	var blobRows, endpoints, ladderRows int
+	var backupPath string
+	verified := false
+	var lastErr error
+	for i := len(backups) - 1; i >= 0; i-- {
+		candidate := filepath.Join(dir, backups[i])
+		backup, err := sql.Open("sqlite", ReadOnlyExistingDSN(candidate))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var blobCols int
+		if err := backup.QueryRow(`SELECT count(*) FROM pragma_table_info('ticker_data') WHERE name = 'profiles_blob'`).Scan(&blobCols); err != nil {
+			backup.Close()
+			lastErr = fmt.Errorf("inspect backup %s: %w", backups[i], err)
+			continue
+		}
+		if blobCols == 0 {
+			backup.Close()
+			lastErr = fmt.Errorf("backup %s has no profiles_blob to verify against", backups[i])
+			continue
+		}
+		var rows int
+		if err := backup.QueryRow(`SELECT count(*) FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0`).Scan(&rows); err != nil {
+			backup.Close()
+			lastErr = fmt.Errorf("count backup %s rows: %w", backups[i], err)
+			continue
+		}
+		eps, ladders, err := verifyProfileFile(backup, profileTmp, rows)
+		backup.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("backup %s: %w", backups[i], err)
+			continue
+		}
+		blobRows, endpoints, ladderRows = rows, eps, ladders
+		backupPath = candidate
+		verified = true
+		break
 	}
-	if err := backup.QueryRow(`SELECT count(*) FROM ticker_data WHERE profiles_blob IS NOT NULL AND length(profiles_blob) > 0`).Scan(&blobRows); err != nil {
-		return nil, fmt.Errorf("orphaned profile: count backup rows: %w", err)
-	}
-	if endpoints, ladderRows, err = verifyProfileFile(backup, profileTmp, blobRows); err != nil {
-		return nil, fmt.Errorf("orphaned profile failed verification: %w", err)
+	if !verified {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no pre-migration backup found")
+		}
+		return nil, fmt.Errorf("orphaned profile exists but no backup verifies it: %w", lastErr)
 	}
 
 	// Merge any WAL frames into the orphan and leave it in WAL mode before the

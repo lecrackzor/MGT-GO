@@ -531,7 +531,9 @@ func (p *ConnectionPool) Pin(path string) *sql.DB {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pc, ok := p.connections[path]
-	if !ok {
+	if !ok || pc.discardPending {
+		// Never resurrect a handle an error path already slated for close; the
+		// caller sees nil and retries with a fresh checkout.
 		return nil
 	}
 	pc.pins++

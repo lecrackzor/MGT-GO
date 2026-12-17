@@ -5,23 +5,35 @@ package utils
 import (
 	"fmt"
 	"os"
+	"syscall"
 )
 
-// openLogFileNoFollow rejects a symlink at path and verifies the opened
-// descriptor is a regular file.
+// openLogFileNoFollow opens path without following a final-component reparse
+// point (symlink/junction) and verifies the opened descriptor is a regular
+// file. FILE_FLAG_OPEN_REPARSE_POINT makes the check atomic with the open,
+// closing the Lstat/OpenFile swap window.
 func openLogFileNoFollow(path string, readWrite bool) (*os.File, error) {
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a symlink", path)
-	}
-	flags := os.O_CREATE | os.O_APPEND
+	flags := syscall.O_CREAT | syscall.O_APPEND | syscall.O_WRONLY | syscall.FILE_FLAG_OPEN_REPARSE_POINT
 	if readWrite {
-		flags |= os.O_RDWR
-	} else {
-		flags |= os.O_WRONLY
+		flags = syscall.O_CREAT | syscall.O_APPEND | syscall.O_RDWR | syscall.FILE_FLAG_OPEN_REPARSE_POINT
 	}
-	file, err := os.OpenFile(path, flags, 0600)
+	fd, err := syscall.Open(path, flags, 0600)
 	if err != nil {
 		return nil, err
+	}
+	var raw syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(fd, &raw); err != nil {
+		_ = syscall.CloseHandle(fd)
+		return nil, fmt.Errorf("%s: inspect log file: %w", path, err)
+	}
+	if raw.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|syscall.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		_ = syscall.CloseHandle(fd)
+		return nil, fmt.Errorf("%s is a reparse point or directory", path)
+	}
+	file := os.NewFile(uintptr(fd), path)
+	if file == nil {
+		_ = syscall.CloseHandle(fd)
+		return nil, fmt.Errorf("failed to wrap log descriptor for %s", path)
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {

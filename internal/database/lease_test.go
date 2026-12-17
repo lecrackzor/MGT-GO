@@ -128,3 +128,29 @@ func TestPingFailureHonorsActiveLoan(t *testing.T) {
 		t.Fatal("unleased handle survived a failed ping")
 	}
 }
+
+// A handle marked discard-pending must not be pinned back into use by a caller
+// that got its lease just before the discard; the pin fails loudly and the
+// caller retries with a fresh checkout.
+func TestPinRefusesDiscardPendingHandle(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pin.db")
+	pool := NewConnectionPool(4, time.Minute, time.Hour)
+	defer pool.Close()
+
+	db, err := pool.GetConnection(path, false)
+	if err != nil {
+		t.Fatalf("GetConnection: %v", err)
+	}
+	pool.Discard(path)
+	if pinned := pool.Pin(path); pinned != nil {
+		t.Fatal("Pin resurrected a discard-pending handle")
+	}
+	pool.Release(path, db)
+	pool.mu.RLock()
+	_, stillThere := pool.connections[path]
+	pool.mu.RUnlock()
+	if stillThere {
+		t.Fatal("discarded handle was not closed on the last release")
+	}
+}

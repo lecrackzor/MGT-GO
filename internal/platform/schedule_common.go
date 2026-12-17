@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"sort"
 	"strconv"
@@ -9,6 +10,11 @@ import (
 
 	"market-terminal/internal/utils"
 )
+
+// ErrScheduleBusy means the Windows archive task is running right now, so its
+// definition could not be refreshed; the caller must not cache the requested
+// settings as applied.
+var ErrScheduleBusy = errors.New("scheduled task is running")
 
 // LaunchedByScheduler reports whether this process was started by one of the
 // scheduled entry points. A scheduler launch must not rewrite/restart the very

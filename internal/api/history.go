@@ -145,6 +145,14 @@ func (w *idleWatchdog) Close() error {
 	return w.body.Close()
 }
 
+// pause stops the idle timer while the caller is busy with work that does not
+// read the body (a database write in the sample visitor). Without this a slow
+// write would trip the idle deadline and cancel a stream that is still live.
+// A paused stream cannot be declared stalled; resume re-arms a full window.
+func (w *idleWatchdog) pause() { w.timer.Stop() }
+
+func (w *idleWatchdog) resume() { w.timer.Reset(w.idle) }
+
 // stop disarms the idle timer once the body is fully read, so a long parse of
 // the spooled file is not mistaken for a stalled stream.
 func (w *idleWatchdog) stop() {
@@ -222,7 +230,14 @@ func (c *Client) FetchIntradayHistoryStream(ctx context.Context, ticker, pkg, ca
 		return err
 	}
 
-	if err := parseHistoryStream(ctx, wd, visit); err != nil {
+	if err := parseHistoryStream(ctx, wd, func(sample HistorySample) error {
+		// The visitor can write a batch to SQLite (up to the busy timeout).
+		// A slow write is not a stalled stream, so do not let the idle timer
+		// cancel the request while the sample is being processed.
+		wd.pause()
+		defer wd.resume()
+		return visit(sample)
+	}); err != nil {
 		return fmt.Errorf("history %s/%s: %w", pkg, category, err)
 	}
 	return nil
@@ -294,14 +309,9 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 	// session archive can be hundreds of MB, and two recovery workers run at
 	// once; the file also lets zip.NewReader seek without a full copy. The cap
 	// still bounds it, and the shared spool budget bounds all workers.
-	spooled, size, err := spoolToTempFile(c.archiveSpool(), body, maxArchiveBytes)
+	spooled, size, err := spoolToTempFileBudgeted(c.archiveSpool(), body, maxArchiveBytes, true)
 	if err != nil {
 		return archiveDate, err
-	}
-	if !reserveSpoolBytes(size) {
-		spooled.Close()
-		os.Remove(spooled.Name())
-		return archiveDate, fmt.Errorf("archive spool budget exceeded (%d MB active)", activeArchiveSpool.Load()>>20)
 	}
 	defer releaseSpoolBytes(size)
 	// The body is fully spooled; disarm the watchdog so the parse of the local
@@ -395,6 +405,14 @@ func (c *Client) ReadEODArchiveObserved(ctx context.Context, ticker, expect stri
 // from costing 300 MB of heap per recovery worker; putting dir beside the data
 // keeps it off a RAM-backed /tmp as well.
 func spoolToTempFile(dir string, body io.Reader, max int64) (*os.File, int64, error) {
+	return spoolToTempFileBudgeted(dir, body, max, false)
+}
+
+// spoolToTempFileBudgeted also reserves shared spool budget incrementally as
+// bytes arrive, so concurrent workers cannot both write a large archive before
+// one is rejected. On success the caller owns the reservation (releaseSpoolBytes
+// with the returned size); on failure everything reserved here is released.
+func spoolToTempFileBudgeted(dir string, body io.Reader, max int64, budgeted bool) (*os.File, int64, error) {
 	if dir != "" {
 		if info, err := os.Lstat(dir); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -411,21 +429,39 @@ func spoolToTempFile(dir string, body io.Reader, max int64) (*os.File, int64, er
 	if err != nil {
 		return nil, 0, fmt.Errorf("archive temp file: %w", err)
 	}
-	written, err := io.Copy(f, io.LimitReader(body, max+1))
-	if err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return nil, 0, fmt.Errorf("archive read failed: %w", err)
+	fail := func(reserved int64, err error) (*os.File, int64, error) {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		if budgeted && reserved > 0 {
+			releaseSpoolBytes(reserved)
+		}
+		return nil, 0, err
 	}
-	if written > max {
-		f.Close()
-		os.Remove(f.Name())
-		return nil, 0, fmt.Errorf("archive is larger than %d MB", max>>20)
+	var written int64
+	buf := make([]byte, 128<<10)
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			if written+int64(n) > max {
+				return fail(written, fmt.Errorf("archive is larger than %d MB", max>>20))
+			}
+			if budgeted && !reserveSpoolBytes(int64(n)) {
+				return fail(written, fmt.Errorf("archive spool budget exceeded (%d MB active)", activeArchiveSpool.Load()>>20))
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return fail(written+int64(n), fmt.Errorf("archive write failed: %w", werr))
+			}
+			written += int64(n)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fail(written, fmt.Errorf("archive read failed: %w", rerr))
+		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return nil, 0, fmt.Errorf("archive rewind failed: %w", err)
+		return fail(written, fmt.Errorf("archive rewind failed: %w", err))
 	}
 	return f, written, nil
 }

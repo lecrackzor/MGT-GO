@@ -225,7 +225,13 @@ func (a *App) historicalMajors(ctx context.Context, apiKey, ticker string, date 
 	if from <= end {
 		// Detach the shared fetch from any one caller's request context: an
 		// owner chart poll cancelling must not fail every waiter or arm backoff.
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// Keep it tied to the app lifecycle so shutdown cancels a hung Ninja
+		// request promptly instead of waiting out the full 30 s timeout.
+		base := a.bgCtx
+		if base == nil {
+			base = context.Background()
+		}
+		fetchCtx, cancel := context.WithTimeout(base, 30*time.Second)
 		if a.majorsFetch != nil {
 			samples, err = a.majorsFetch(fetchCtx, apiKey, ticker, from, end)
 		} else {

@@ -47,8 +47,15 @@ func WriterLockPathForTarget(target string) string {
 	start := cur
 	for {
 		base := filepath.Base(cur)
-		if strings.HasPrefix(base, "Tickers ") {
-			return writerLockPathForDataRoot(filepath.Dir(cur))
+		// A day folder is "<data-root base> MM.DD.YYYY" (see MarketDataDir), so
+		// the data root is its sibling whose name is the folder name without the
+		// " MM.DD.YYYY" suffix. Passing filepath.Dir(cur) here produced a lock
+		// path for the parent of the data root, which no writer holds.
+		if isDayFolderName(base) && len(base) > 11 {
+			rootBase := strings.TrimSpace(base[:len(base)-11])
+			if rootBase != "" {
+				return writerLockPathForDataRoot(filepath.Join(filepath.Dir(cur), rootBase))
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

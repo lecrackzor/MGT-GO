@@ -55,40 +55,73 @@ type profileCacheEntry struct {
 type profileCache struct {
 	mu  sync.Mutex
 	lru *list.List // of *profileCacheEntry, front = most recent
-	byK map[profileCacheKey]*list.Element
+	// byK keeps several snapshots per (file, endpoint) keyed by their row
+	// timestamp. Lookbacks ask for successively older instants, so one entry per
+	// key thrashed: each older request replaced the newer head and the next
+	// lookup rebuilt from scratch. The cap below bounds total entries.
+	byK map[profileCacheKey]map[float64]*list.Element
 }
 
 func newProfileCache() *profileCache {
-	return &profileCache{lru: list.New(), byK: make(map[profileCacheKey]*list.Element)}
+	return &profileCache{lru: list.New(), byK: make(map[profileCacheKey]map[float64]*list.Element)}
 }
 
+// get returns the newest cached snapshot for key, or nil.
 func (c *profileCache) get(key profileCacheKey) *profileCacheEntry {
+	return c.getAt(key, nil)
+}
+
+// getAt returns the newest cached snapshot for key whose row timestamp is not
+// after *at (any snapshot when at is nil). For a lookback at an older instant
+// this picks the closest base at or before it instead of the head.
+func (c *profileCache) getAt(key profileCacheKey, at *float64) *profileCacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if el, ok := c.byK[key]; ok {
-		c.lru.MoveToFront(el)
-		return el.Value.(*profileCacheEntry)
+	var best *list.Element
+	var bestTS float64
+	for ts, el := range c.byK[key] {
+		if at != nil && ts > *at {
+			continue
+		}
+		if best == nil || ts > bestTS {
+			best, bestTS = el, ts
+		}
 	}
-	return nil
+	if best == nil {
+		return nil
+	}
+	c.lru.MoveToFront(best)
+	return best.Value.(*profileCacheEntry)
 }
 
 func (c *profileCache) put(e *profileCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if el, ok := c.byK[e.key]; ok {
+	inner := c.byK[e.key]
+	if inner == nil {
+		inner = make(map[float64]*list.Element)
+		c.byK[e.key] = inner
+	}
+	if el, ok := inner[e.ts]; ok {
 		el.Value = e
 		c.lru.MoveToFront(el)
 		return
 	}
 	el := c.lru.PushFront(e)
-	c.byK[e.key] = el
+	inner[e.ts] = el
 	for c.lru.Len() > profileCacheCap {
 		back := c.lru.Back()
 		if back == nil {
 			break
 		}
 		c.lru.Remove(back)
-		delete(c.byK, back.Value.(*profileCacheEntry).key)
+		be := back.Value.(*profileCacheEntry)
+		if inn := c.byK[be.key]; inn != nil {
+			delete(inn, be.ts)
+			if len(inn) == 0 {
+				delete(c.byK, be.key)
+			}
+		}
 	}
 }
 
@@ -123,7 +156,7 @@ func (dl *DataLoader) profileAtLiveCached(path string, db profileQuery, endpoint
 		body, ts, chain, err := profileAtLive(db, endpoint, at)
 		return body, ts, chain, err
 	}
-	if e := dl.profileCache.get(key); e != nil && *at >= e.ts && *at-e.ts <= profileKeyframeEvery*10 {
+	if e := dl.profileCache.getAt(key, at); e != nil && *at >= e.ts && *at-e.ts <= profileKeyframeEvery*10 {
 		// Try to extend from the cached body by reading only newer rows. The
 		// extension is refused when a row landed at or before e.ts since the
 		// body was built: a late row would otherwise be skipped and the body

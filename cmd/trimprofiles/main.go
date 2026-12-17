@@ -65,7 +65,7 @@ func main() {
 	var totalDropped, totalDroppedChanged int
 	problems := walkProblems
 	for i, src := range files {
-		dst := filepath.Join(*outDir, src)
+		dst := destPathFor(*outDir, src, roots)
 		if !insideOutDir(*outDir, dst) {
 			fmt.Fprintf(os.Stderr, "[%d/%d] %s: skipped (destination escapes --out)\n", i+1, len(files), src)
 			problems++
@@ -139,6 +139,45 @@ func main() {
 // insideOutDir reports whether path lies inside outDir. The output directory
 // holds copies from an earlier run; walking it would re-compress those copies
 // into out/out and count them twice.
+// destPathFor maps a collected source file to its output path, preserving the
+// path relative to the input root it was found under. Joining an absolute src
+// directly onto --out embeds a volume in the path on Windows (invalid) and
+// nests the whole absolute tree under the output directory on Unix.
+func destPathFor(outDir, src string, roots []string) string {
+	absSrc, err := filepath.Abs(src)
+	if err != nil {
+		absSrc = src
+	}
+	if resolved, rerr := filepath.EvalSymlinks(absSrc); rerr == nil {
+		absSrc = resolved
+	}
+	for _, root := range roots {
+		info, err := os.Stat(root)
+		if err != nil {
+			continue
+		}
+		absRoot, rerr := filepath.Abs(root)
+		if rerr != nil {
+			absRoot = root
+		}
+		if resolved, e := filepath.EvalSymlinks(absRoot); e == nil {
+			absRoot = resolved
+		}
+		if !info.IsDir() {
+			if database.SamePath(absRoot, absSrc) {
+				return filepath.Join(outDir, filepath.Base(src))
+			}
+			continue
+		}
+		rel, rerr := filepath.Rel(absRoot, absSrc)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		return filepath.Join(outDir, rel)
+	}
+	return filepath.Join(outDir, filepath.Base(src))
+}
+
 func insideOutDir(outDir, path string) bool {
 	outAbs, err := filepath.Abs(outDir)
 	if err != nil || outAbs == "" {

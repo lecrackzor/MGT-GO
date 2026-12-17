@@ -126,11 +126,11 @@ type stateStore struct {
 	// epoch increments after every successful save so a reload that raced a
 	// save cannot replace the newer in-memory state with its stale read.
 	epoch uint64
-	// unsaved names the specific records mutated since the last successful
-	// save (including deletions). reload merges these over the disk snapshot so
-	// a transient save failure neither hides other processes' settlements nor
-	// overwrites them with a stale full in-memory copy.
-	unsaved map[dirtyEntry]bool
+	// unsaved keeps the ordered field-level mutations made since the last
+	// successful save, per record. save replays them over the fresh disk
+	// snapshot so a stale full in-memory record cannot overwrite fields another
+	// process wrote.
+	unsaved map[dirtyEntry][]stateMutation
 	// saveMu serializes the whole marshal-write-rename so two saves cannot
 	// interleave, share a temp file, or rename out of order. It is separate
 	// from mu so a writer's disk I/O does not block readers of the in-memory
@@ -144,15 +144,42 @@ type dirtyEntry struct {
 	ticker string
 }
 
-// markDirtyLocked records an in-memory mutation of one record (or its
-// deletion). The caller holds s.mu.
-func (s *stateStore) markDirtyLocked(entry dirtyEntry) {
+type mutationKind uint8
+
+const (
+	mutationSetRecord mutationKind = iota
+	mutationAttempt
+	mutationProgress
+	mutationCapped
+	mutationSetMajors
+	mutationForgetMajors
+)
+
+// stateMutation is one field-level change made in memory since the last save.
+// The mutators append one and save replays them over the fresh disk snapshot,
+// so a field written by another process survives this store's overlay instead
+// of being overwritten by a stale whole-record copy.
+type stateMutation struct {
+	kind        mutationKind
+	date        string
+	ticker      string
+	rec         record
+	majors      majorsRecord
+	reason      string
+	scalars     int
+	ladders     int
+	ladderBytes int64
+	at          time.Time
+}
+
+// markDirtyLocked records an in-memory mutation of one record. The caller holds s.mu.
+func (s *stateStore) markDirtyLocked(entry dirtyEntry, mutation stateMutation) {
 	s.revision++
 	s.dirty = true
 	if s.unsaved == nil {
-		s.unsaved = make(map[dirtyEntry]bool)
+		s.unsaved = make(map[dirtyEntry][]stateMutation)
 	}
-	s.unsaved[entry] = true
+	s.unsaved[entry] = append(s.unsaved[entry], mutation)
 }
 
 func newStateStore(path string) *stateStore {
@@ -223,8 +250,8 @@ func (s *stateStore) reload() {
 	s.mu.Unlock()
 }
 
-// mergeUnsavedLocked overlays this store's unsaved records/deletions onto a
-// disk snapshot. The caller holds s.mu.
+// mergeUnsavedLocked replays this store's pending field-level mutations over a
+// fresh disk snapshot. The caller holds s.mu.
 func (s *stateStore) mergeUnsavedLocked(loaded *stateFile) {
 	if loaded.Dates == nil {
 		loaded.Dates = map[string]map[string]record{}
@@ -232,25 +259,82 @@ func (s *stateStore) mergeUnsavedLocked(loaded *stateFile) {
 	if loaded.Majors == nil {
 		loaded.Majors = map[string]majorsRecord{}
 	}
-	for entry := range s.unsaved {
-		if entry.major {
-			key := majorsKey(entry.date, entry.ticker)
-			if rec, ok := s.data.Majors[key]; ok {
-				loaded.Majors[key] = rec
-			} else {
-				delete(loaded.Majors, key)
-			}
-			continue
-		}
-		if rec, ok := s.data.Dates[entry.date][entry.ticker]; ok {
-			if loaded.Dates[entry.date] == nil {
-				loaded.Dates[entry.date] = map[string]record{}
-			}
-			loaded.Dates[entry.date][entry.ticker] = rec
-		} else if byTicker := loaded.Dates[entry.date]; byTicker != nil {
-			delete(byTicker, entry.ticker)
+	for entry, mutations := range s.unsaved {
+		for _, m := range mutations {
+			applyStateMutation(loaded, entry, m)
 		}
 	}
+}
+
+// applyStateMutation replays one pending mutation on a snapshot loaded from
+// disk. It mirrors the in-memory mutators' guards (a settled record is never
+// made unsettled by attempt/progress/capped), so a settlement another process
+// wrote is not reverted by this store's stale view of the same record.
+func applyStateMutation(loaded *stateFile, entry dirtyEntry, m stateMutation) {
+	switch m.kind {
+	case mutationSetMajors, mutationForgetMajors:
+		if loaded.Majors == nil {
+			loaded.Majors = map[string]majorsRecord{}
+		}
+		key := majorsKey(m.date, m.ticker)
+		if m.kind == mutationSetMajors {
+			loaded.Majors[key] = m.majors
+		} else {
+			delete(loaded.Majors, key)
+		}
+		return
+	}
+	if entry.major {
+		return
+	}
+	byTicker := loaded.Dates[m.date]
+	rec := record{}
+	exists := false
+	if byTicker != nil {
+		rec, exists = byTicker[m.ticker]
+	}
+	switch m.kind {
+	case mutationSetRecord:
+		rec = m.rec
+		exists = true
+	case mutationAttempt:
+		if exists && rec.settled() {
+			return
+		}
+		rec.Attempts++
+		rec.LastError = m.reason
+		at := m.at
+		rec.LastAttempt = &at
+		if rec.Source == "" {
+			rec.Source = "eod"
+		}
+		exists = true
+	case mutationProgress:
+		if exists && rec.settled() {
+			return
+		}
+		if rec.Source == "" {
+			rec.Source = "eod"
+		}
+		rec.Scalars += m.scalars
+		rec.Ladders += m.ladders
+		rec.LadderBytes += m.ladderBytes
+		rec.Pending = true
+		rec.At = m.at
+		exists = true
+	case mutationCapped:
+		if !exists || rec.settled() {
+			return
+		}
+		rec.Capped = true
+	default:
+		return
+	}
+	if byTicker == nil {
+		byTicker = map[string]record{}
+		loaded.Dates[m.date] = byTicker
+	}
+	byTicker[m.ticker] = rec
 }
 
 func (s *stateStore) record(date, ticker string) (record, bool) {
@@ -272,7 +356,12 @@ func (s *stateStore) set(date, ticker string, rec record) {
 		s.data.Dates[date] = byTicker
 	}
 	byTicker[ticker] = rec
-	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
+	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker}, stateMutation{
+		kind:   mutationSetRecord,
+		date:   date,
+		ticker: ticker,
+		rec:    rec,
+	})
 	s.mu.Unlock()
 	s.save()
 }
@@ -306,7 +395,13 @@ func (s *stateStore) attempt(date, ticker, reason string) {
 		rec.Source = "eod"
 	}
 	byTicker[ticker] = rec
-	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
+	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker}, stateMutation{
+		kind:   mutationAttempt,
+		date:   date,
+		ticker: ticker,
+		reason: reason,
+		at:     now,
+	})
 	s.mu.Unlock()
 	s.save()
 }
@@ -341,13 +436,22 @@ func (s *stateStore) progress(date, ticker string, scalars, ladders int, ladderB
 	if rec.Source == "" {
 		rec.Source = "eod"
 	}
+	now := time.Now()
 	rec.Scalars += scalars
 	rec.Ladders += ladders
 	rec.LadderBytes += ladderBytes
 	rec.Pending = true
-	rec.At = time.Now()
+	rec.At = now
 	byTicker[ticker] = rec
-	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
+	s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker}, stateMutation{
+		kind:        mutationProgress,
+		date:        date,
+		ticker:      ticker,
+		scalars:     scalars,
+		ladders:     ladders,
+		ladderBytes: ladderBytes,
+		at:          now,
+	})
 	s.mu.Unlock()
 	s.save()
 }
@@ -358,7 +462,11 @@ func (s *stateStore) markCapped(date, ticker string) {
 		if rec, ok := byTicker[ticker]; ok && !rec.settled() {
 			rec.Capped = true
 			byTicker[ticker] = rec
-			s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker})
+			s.markDirtyLocked(dirtyEntry{date: date, ticker: ticker}, stateMutation{
+				kind:   mutationCapped,
+				date:   date,
+				ticker: ticker,
+			})
 		}
 	}
 	s.mu.Unlock()
@@ -384,7 +492,12 @@ func (s *stateStore) setMajorsState(date, ticker string, rec majorsRecord) {
 		s.data.Majors = map[string]majorsRecord{}
 	}
 	s.data.Majors[majorsKey(date, ticker)] = rec
-	s.markDirtyLocked(dirtyEntry{major: true, date: date, ticker: ticker})
+	s.markDirtyLocked(dirtyEntry{major: true, date: date, ticker: ticker}, stateMutation{
+		kind:   mutationSetMajors,
+		date:   date,
+		ticker: ticker,
+		majors: rec,
+	})
 	s.mu.Unlock()
 	s.save()
 }
@@ -394,7 +507,11 @@ func (s *stateStore) setMajorsState(date, ticker string, rec majorsRecord) {
 func (s *stateStore) forgetMajorsState(date, ticker string) {
 	s.mu.Lock()
 	delete(s.data.Majors, majorsKey(date, ticker))
-	s.markDirtyLocked(dirtyEntry{major: true, date: date, ticker: ticker})
+	s.markDirtyLocked(dirtyEntry{major: true, date: date, ticker: ticker}, stateMutation{
+		kind:   mutationForgetMajors,
+		date:   date,
+		ticker: ticker,
+	})
 	s.mu.Unlock()
 	s.save()
 }

@@ -4,6 +4,7 @@ package archiverun
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"strconv"
@@ -31,8 +32,12 @@ func Run() {
 	settingsManager := config.NewSettingsManager("")
 	settings, err := settingsManager.LoadSettings()
 	if err != nil || settings == nil {
-		utils.Logf("[archive-run] ERROR: failed to load settings: %v", err)
-		return
+		// No logger is initialized yet: print to stderr without lazily creating
+		// ./logs, and exit nonzero so systemd Restart=on-failure / the Windows
+		// task retries a transient settings read failure instead of treating
+		// the skipped pass as a clean success.
+		fmt.Fprintf(os.Stderr, "[archive-run] ERROR: failed to load settings: %v\n", err)
+		os.Exit(1)
 	}
 	if settings.EnableLogging {
 		utils.InstallCrashOutput()

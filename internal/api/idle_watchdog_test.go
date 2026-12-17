@@ -128,6 +128,48 @@ func TestEODArchiveUsesLongerIdleTimeoutThanHistoryStream(t *testing.T) {
 	})
 }
 
+// A slow visitor (for example a SQLite chunk write) must not be mistaken for a
+// stalled stream: the idle timer is paused while the visitor runs, so a write
+// longer than historyReadIdleTimeout does not cancel the rest of the response.
+func TestIdleWatchdogPausedDuringSlowVisit(t *testing.T) {
+	oldLimit := historyReadIdleTimeout
+	historyReadIdleTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { historyReadIdleTimeout = oldLimit })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("test server cannot flush")
+		}
+		fmt.Fprint(w, `{"timestamp":1700000000,"spot":6000}`+"\n")
+		flusher.Flush()
+		time.Sleep(300 * time.Millisecond) // gap alone is < idle limit after the visit pause ends
+		fmt.Fprint(w, `{"timestamp":1700000001,"spot":6001}`+"\n")
+		flusher.Flush()
+	}))
+	defer server.Close()
+
+	client := NewClient("test-key", func(string, string) {})
+	defer client.Close()
+	client.SetBaseURL(server.URL)
+
+	var seen int
+	err := client.FetchIntradayHistoryStream(context.Background(), "SPX", "classic", "gex_zero", 1, 2, func(HistorySample) error {
+		seen++
+		if seen == 1 {
+			time.Sleep(250 * time.Millisecond) // longer than the idle limit
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("slow visitor cancelled the stream: %v", err)
+	}
+	if seen != 2 {
+		t.Fatalf("read %d samples, want 2", seen)
+	}
+}
+
 // The watchdog's clock starts at the response headers, so a body whose first
 // byte is later than the idle limit must be aborted, and one that arrives just
 // inside it must be accepted. This pins the 5 s boundary from headers to first

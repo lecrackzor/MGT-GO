@@ -30,6 +30,10 @@ func scheduledStartShouldExit(args []string) bool {
 	return scheduledStartDecision(args, utils.NowMarketTime())
 }
 
+// scheduledRestartPending is a variable so the gate tests can simulate a
+// crashed earlier session without touching the real per-user marker file.
+var scheduledRestartPending = utils.SessionRestartPending
+
 // scheduledStartDecision is the scheduled-start gate. It exits when a
 // --scheduled-start launch is outside the useful window, and returns false
 // (start the terminal) inside it.
@@ -41,18 +45,24 @@ func scheduledStartDecision(args []string, now time.Time) bool {
 			}
 			// A Persistent/StartWhenAvailable task can catch up at any boot
 			// time. A pre-open launch is only useful in the short window before
-			// the open; an extra DST-offset trigger that lands an hour early or
-			// late exits instead of opening the terminal at the wrong hour.
+			// the open; an extra DST-offset trigger that lands an hour early
+			// exits instead of opening the terminal at the wrong hour.
 			open, close := utils.MarketOpenCloseTimes(now)
 			if now.Before(open.Add(-15 * time.Minute)) {
 				return true
 			}
-			// The unit restarts on failure (Restart=on-failure). A crash after
-			// the open must relaunch: refusing it as a late trigger is what left
-			// the terminal dead for the rest of the session on 2026-12-16 08:45
-			// after the Wails cgo SIGSEGV. A mid-session launch is useful too —
-			// startup runs an intraday gap fill for the missed span. Only a
-			// launch at/after the close is still refused.
+			if !now.Before(open) && now.Before(close) {
+				// The units restart on failure (systemd Restart=on-failure, the
+				// Windows task's RestartOnFailure). A crash after the open must
+				// relaunch: refusing it left the terminal dead for the rest of
+				// the session on 2026-12-16 08:45 after the Wails cgo SIGSEGV.
+				// A DST-misaligned extra Windows trigger also fires in this
+				// window, so accept a mid-session launch only when today's
+				// session marker shows a dead owner (the crashed instance). No
+				// marker, another day's marker, or a live owner exits.
+				return !scheduledRestartPending(now)
+			}
+			// A launch at/after the close is refused.
 			return !now.Before(close)
 		}
 	}
@@ -133,7 +143,45 @@ func main() {
 	if scheduledStartShouldExit(os.Args[1:]) {
 		return
 	}
+	// Record a live session; ServiceShutdown removes this marker on a clean
+	// exit so a scheduled mid-session launch can tell a crash restart from an
+	// extra DST-shifted trigger.
+	utils.MarkSessionStart()
 	platform.Hide()
+
+	// Create the Wails application before loading settings or constructing the
+	// backend. application.New resolves the single-instance name and exits a
+	// second launch here, before this process opens a log file, constructs a
+	// DataWriter (which takes the writer lock and starts a flusher) or creates
+	// an API usage logger. The asset handler is a lazy delegate filled once
+	// appInstance exists; the API service is registered just before Run.
+	var appInstance *app.App
+	var apiHandler http.Handler
+	wailsApp := application.New(application.Options{
+		Name:        "Market Terminal Gexbot",
+		Description: "Market data terminal for GEXBot API",
+		Assets: application.AssetOptions{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if apiHandler == nil {
+					http.Error(w, "application starting", http.StatusServiceUnavailable)
+					return
+				}
+				apiHandler.ServeHTTP(w, r)
+			}),
+		},
+		Mac: application.MacOptions{
+			ApplicationShouldTerminateAfterLastWindowClosed: true,
+		},
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "com.market-terminal.gexbot",
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
+				utils.Logf("Second instance launch detected - focusing existing window")
+				if appInstance != nil {
+					appInstance.FocusMainWindow()
+				}
+			},
+		},
+	})
 
 	// Load settings first to check EnableLogging
 	settingsManager := config.NewSettingsManager("")
@@ -158,15 +206,15 @@ func main() {
 		log.Printf("File logging disabled by user setting")
 	}
 
-	// Create app instance
-	appInstance := app.NewApp()
+	// Create app instance (after the single-instance check in application.New)
+	appInstance = app.NewApp()
 
 	// Create custom handler that serves assets and API routes
 	assetHandler := application.AssetFileServerFS(frontend)
 
 	// Wrap handler to add API routes
 	// IMPORTANT: Don't intercept /wails/* paths - let Wails handle them
-	apiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apiHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// API routes expose local settings and data (including /api/log). Refuse
 		// non-loopback Host values (DNS rebinding) and cross-origin callers on
 		// every API route, read routes included.
@@ -495,29 +543,9 @@ func main() {
 		assetHandler.ServeHTTP(w, r)
 	})
 
-	// Create application
-	wailsApp := application.New(application.Options{
-		Name:        "Market Terminal Gexbot",
-		Description: "Market data terminal for GEXBot API",
-		Assets: application.AssetOptions{
-			Handler: apiHandler,
-		},
-		Services: []application.Service{
-			application.NewService(appInstance),
-		},
-		Mac: application.MacOptions{
-			ApplicationShouldTerminateAfterLastWindowClosed: true,
-		},
-		// Prevent a second app instance from silently doubling API usage.
-		// A second launch focuses the existing window and exits.
-		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID: "com.market-terminal.gexbot",
-			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
-				utils.Logf("Second instance launch detected - focusing existing window")
-				appInstance.FocusMainWindow()
-			},
-		},
-	})
+	// Register the API service now that the single-instance check has passed;
+	// a second launch never reaches this point (application.New exits it).
+	wailsApp.RegisterService(application.NewService(appInstance))
 
 	// Set function to create windows in appInstance
 	app.SetCreateWindowFunc(func(options application.WebviewWindowOptions) *application.WebviewWindow {

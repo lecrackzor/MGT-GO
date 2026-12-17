@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"market-terminal/internal/api"
@@ -174,17 +175,48 @@ func (a *App) startMajorLevelsSync(ctx context.Context) {
 			}
 			date := utils.GetMarketDate()
 			day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, utils.GetMarketTimezone())
-			for _, name := range config.GetLiveTickers(settings.TickerConfigs) {
-				res, err := a.syncMajorLevels(ctx, name, day)
-				if err != nil {
-					// Always logged: this is the only trace of a failed fill.
-					utils.Logf("[majors] %s %s: %v", name, day.Format("2006-01-02"), err)
-					continue
-				}
-				if res.Filled > 0 {
-					utils.Logf("[majors] %s %s: filled %d timestamp(s)", name, day.Format("2006-01-02"), res.Filled)
+			tickers := config.GetLiveTickers(settings.TickerConfigs)
+			if len(tickers) == 0 {
+				continue
+			}
+			// Each fill is an independent Ninja request (30 s timeout); running
+			// them serially let one slow ticker delay every later one past the
+			// minute tick. Bound the pool so a large enabled set cannot burst the
+			// API; four matches the archive majors sweep bound.
+			const liveMajorsSyncWorkers = 4
+			workers := liveMajorsSyncWorkers
+			if workers > len(tickers) {
+				workers = len(tickers)
+			}
+			jobs := make(chan string)
+			var wg sync.WaitGroup
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for name := range jobs {
+						res, err := a.syncMajorLevels(ctx, name, day)
+						if err != nil {
+							// Always logged: this is the only trace of a failed fill.
+							utils.Logf("[majors] %s %s: %v", name, day.Format("2006-01-02"), err)
+							continue
+						}
+						if res.Filled > 0 {
+							utils.Logf("[majors] %s %s: filled %d timestamp(s)", name, day.Format("2006-01-02"), res.Filled)
+						}
+					}
+				}()
+			}
+		feed:
+			for _, name := range tickers {
+				select {
+				case jobs <- name:
+				case <-ctx.Done():
+					break feed
 				}
 			}
+			close(jobs)
+			wg.Wait()
 		}
 	}()
 }

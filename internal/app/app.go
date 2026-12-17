@@ -566,6 +566,9 @@ func (a *App) ServiceShutdown() error {
 	if a.apiClient != nil {
 		a.apiClient.Close()
 	}
+	// The clean shutdown succeeded; drop the session marker so a later
+	// scheduled launch does not mistake this exit for a crash.
+	utils.ClearSession()
 
 	return nil
 }

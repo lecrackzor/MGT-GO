@@ -24,13 +24,6 @@ const (
 // the Windows scheduled task: user-level, no root, and enabled only while the
 // user's session exists, which matches the task's InteractiveToken logon.
 func SyncAutoStart(enabled bool) error {
-	// The timer itself launched this process. The ET OnCalendar needs no
-	// local-clock rewrite, but only skip the write when the unit pair still
-	// exists: a user who disabled and re-enabled it in this same session must
-	// get the deleted units recreated.
-	if enabled && LaunchedByScheduler() && autoStartUnitsExist() {
-		return nil
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -39,7 +32,7 @@ func SyncAutoStart(enabled bool) error {
 	// so DST changes and non-US local zones do not shift the weekday or hour.
 	open, _ := utils.MarketOpenCloseTimes(utils.NowMarketTime())
 	launch := open.Add(-5 * time.Minute)
-	return syncUserTimer(userTimer{
+	t := userTimer{
 		name:        autoStartUnit,
 		description: "Market Terminal Gexbot pre-open launch",
 		exe:         exe,
@@ -47,7 +40,33 @@ func SyncAutoStart(enabled bool) error {
 		hour:        launch.Hour(),
 		minute:      launch.Minute(),
 		graphical:   true,
-	}, enabled)
+	}
+	// The timer itself launched this process. A matching unit pair needs no
+	// rewrite (and restarting the timer is unnecessary churn), but a stale
+	// ExecStart/clock from a moved executable or changed definition must still
+	// be updated — writing the units does not stop the running service.
+	if enabled && LaunchedByScheduler() && autoStartUnitsExist() && timerUnitsMatch(t) {
+		return nil
+	}
+	return syncUserTimer(t, enabled)
+}
+
+// timerUnitsMatch reports whether the installed service/timer pair already has
+// exactly the definition this build wants to install.
+func timerUnitsMatch(t userTimer) bool {
+	dir, err := userUnitDir()
+	if err != nil {
+		return false
+	}
+	service, err := os.ReadFile(filepath.Join(dir, t.name+".service"))
+	if err != nil || string(service) != t.serviceUnit() {
+		return false
+	}
+	timer, err := os.ReadFile(filepath.Join(dir, t.name+".timer"))
+	if err != nil || string(timer) != t.timerUnit() {
+		return false
+	}
+	return true
 }
 
 // SyncArchive installs or removes the systemd user timer that starts the

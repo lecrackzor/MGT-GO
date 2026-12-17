@@ -275,6 +275,7 @@ func (dl *DataLoader) LoadChartData(ticker string, date time.Time, maxRows int, 
 
 	if err := rows.Err(); err != nil {
 		dl.logf("error", "LoadChartData: Error iterating rows for %s: %v", ticker, err)
+		dl.pool.Discard(dbPath)
 		return nil, 0, fmt.Errorf("error iterating rows: %w", err)
 	}
 
@@ -588,6 +589,7 @@ func (dl *DataLoader) LoadTickerData(ticker string, date time.Time) (map[string]
 	rows.Close()
 	if iterErr != nil {
 		dl.logf("error", "LoadTickerData: Error iterating rows for %s: %v", ticker, iterErr)
+		dl.pool.Discard(dbPath)
 		return nil, fmt.Errorf("error iterating rows: %w", iterErr)
 	}
 

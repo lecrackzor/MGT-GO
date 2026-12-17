@@ -19,14 +19,6 @@ const autoStartTaskName = "Market Terminal Gexbot"
 // SyncAutoStart registers or removes the logon task that launches the app
 // before the open. It returns nil on the platforms where that task exists.
 func SyncAutoStart(enabled bool) error {
-	// This process is the running task. Replacing the task stops that run,
-	// which closes the window a moment after it appears. Disabling is still
-	// allowed, so a scheduler-launched session can remove the task; only skip
-	// the rewrite when the task still exists (re-enabling in the same session
-	// must recreate it).
-	if enabled && launchedByScheduler() && scheduledTaskExists(autoStartTaskName) {
-		return nil
-	}
 	if !enabled {
 		return deleteScheduledTask(autoStartTaskName, "start")
 	}
@@ -36,12 +28,21 @@ func SyncAutoStart(enabled bool) error {
 	}
 	now := time.Now()
 	triggers := PreOpenTriggers(now)
+	if launchedByScheduler() && scheduledTaskExists(autoStartTaskName) {
+		// This process is the running task. Replacing the task stops that run,
+		// which closes the window a moment after it appears. Skip when the
+		// installed definition already matches; a stale one is left for the
+		// next non-scheduled launch to refresh rather than terminating this
+		// session to fix itself.
+		return nil
+	}
 	xmlPath, err := writeAutoStartTask(exe, triggers)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(xmlPath)
-	cmd := hiddenCommand("schtasks", "/Create", "/F", "/TN", autoStartTaskName, "/XML", xmlPath)
+	cmd, cancel := hiddenCommand("schtasks", "/Create", "/F", "/TN", autoStartTaskName, "/XML", xmlPath)
+	defer cancel()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("create start task: %w (%s)", err, out)
@@ -162,14 +163,14 @@ func utf16LEBOM(text string) []byte {
 
 const schedulerCommandTimeout = 15 * time.Second
 
-func hiddenCommand(name string, args ...string) *exec.Cmd {
-	ctx, _ := context.WithTimeout(context.Background(), schedulerCommandTimeout)
+func hiddenCommand(name string, args ...string) (*exec.Cmd, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), schedulerCommandTimeout)
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
-	return cmd
+	return cmd, cancel
 }
 
 func launchedByScheduler() bool {
@@ -191,7 +192,8 @@ func deleteScheduledTask(name, label string) error {
 	if !scheduledTaskExists(name) {
 		return nil
 	}
-	cmd := hiddenCommand("schtasks", "/Delete", "/TN", name, "/F")
+	cmd, cancel := hiddenCommand("schtasks", "/Delete", "/TN", name, "/F")
+	defer cancel()
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return nil
@@ -204,7 +206,9 @@ func deleteScheduledTask(name, label string) error {
 }
 
 func scheduledTaskExists(name string) bool {
-	return hiddenCommand("schtasks", "/Query", "/TN", name).Run() == nil
+	cmd, cancel := hiddenCommand("schtasks", "/Query", "/TN", name)
+	defer cancel()
+	return cmd.Run() == nil
 }
 
 // scheduledTaskRunning reports whether the named task is currently executing.
@@ -213,15 +217,64 @@ func scheduledTaskExists(name string) bool {
 // the Task Scheduler API through PowerShell for an invariant state first.
 func scheduledTaskRunning(name string) bool {
 	script := fmt.Sprintf("(Get-ScheduledTask -TaskName '%s' -ErrorAction Stop).State", name)
-	if out, err := hiddenCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput(); err == nil {
+	cmd, cancel := hiddenCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		cancel()
 		return strings.Contains(strings.ToLower(string(out)), "running")
 	}
-	out, err := hiddenCommand("schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V").CombinedOutput()
+	cancel()
+	cmd, cancel = hiddenCommand("schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V")
+	out, err := cmd.CombinedOutput()
+	cancel()
 	if err != nil {
 		return false
 	}
 	text := strings.ToLower(string(out))
 	return strings.Contains(text, "status:") && strings.Contains(text, "running")
+}
+
+// taskDefinitionMatches reports whether the installed Windows task runs the
+// given executable/arguments and has the same calendar trigger clocks. It asks
+// PowerShell (invariant task object) rather than parsing localized schtasks
+// text. Unknown/unavailable task APIs answer false, which only means the
+// caller treats the definition as stale.
+func taskDefinitionMatches(name, exe, args string, triggers []ScheduledTrigger) bool {
+	script := fmt.Sprintf(`$t = Get-ScheduledTask -TaskName '%s' -ErrorAction Stop
+$a = $t.Actions | Select-Object -First 1
+Write-Output ("EXE=" + $a.Execute)
+Write-Output ("ARGS=" + $a.Arguments)
+foreach ($g in $t.Triggers) { Write-Output ("TRIG=" + $g.StartBoundary) }`, strings.ReplaceAll(name, "'", "''"))
+	cmd, cancel := hiddenCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := cmd.CombinedOutput()
+	cancel()
+	if err != nil {
+		return false
+	}
+	var gotExe, gotArgs string
+	gotTriggers := map[string]bool{}
+	for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "EXE="):
+			gotExe = strings.TrimPrefix(line, "EXE=")
+		case strings.HasPrefix(line, "ARGS="):
+			gotArgs = strings.TrimPrefix(line, "ARGS=")
+		case strings.HasPrefix(line, "TRIG="):
+			gotTriggers[strings.TrimPrefix(line, "TRIG=")] = true
+		}
+	}
+	if !strings.EqualFold(gotExe, exe) || gotArgs != args {
+		return false
+	}
+	if len(gotTriggers) != len(triggers) {
+		return false
+	}
+	for _, trigger := range triggers {
+		if !gotTriggers[trigger.Launch.Format("2006-01-02T15:04:05")] {
+			return false
+		}
+	}
+	return true
 }
 
 const archiveTaskName = "Market Terminal Gexbot Archive"
@@ -235,8 +288,9 @@ func SyncArchive(enabled bool, timeStr string) error {
 	}
 	if scheduledTaskExists(archiveTaskName) && scheduledTaskRunning(archiveTaskName) {
 		// The pass is active (it retries through 19:00); replacing the task
-		// would stop it. Refresh on the next startup when it is idle.
-		return nil
+		// would stop it. Tell the caller so it does not cache the requested
+		// definition as installed; the next attempt retries.
+		return ErrScheduleBusy
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -250,7 +304,8 @@ func SyncArchive(enabled bool, timeStr string) error {
 		return err
 	}
 	defer os.Remove(xmlPath)
-	cmd := hiddenCommand("schtasks", "/Create", "/F", "/TN", archiveTaskName, "/XML", xmlPath)
+	cmd, cancel := hiddenCommand("schtasks", "/Create", "/F", "/TN", archiveTaskName, "/XML", xmlPath)
+	defer cancel()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("create archive task: %w (%s)", err, out)

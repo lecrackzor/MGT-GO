@@ -85,6 +85,11 @@ func NewLogger(logDir string) (*Logger, error) {
 	if err := os.MkdirAll(logDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
+	// Re-check after creation: a swap between the Lstat above and MkdirAll (or
+	// right after it) must not leave us writing into a symlinked directory.
+	if info, err := os.Lstat(logDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("log directory %s is not a real directory", logDir)
+	}
 
 	logger := &Logger{
 		logDir: logDir,
