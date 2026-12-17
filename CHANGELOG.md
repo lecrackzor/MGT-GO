@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-04 - revamp (version not yet chosen)
+## 2026-12-17 - v1.4.0
 
 The revamp rewrites the read path, the ingest path and the recovery path around
 one rule: a number on screen must carry its own age and provenance, and no
@@ -13,8 +13,9 @@ directory in place; existing rows are never rewritten or deleted on launch.
   and cross-date rows, delta-chain keyframes, fill rows and per-endpoint timings,
   emitted as JSON for the release checklist.
 - `cmd/dbcheck` audits a data directory without touching it.
-- The NYSE calendar is rule-based across 2020–2030 instead of a hand-written
-  2026–2028 table, so a past holiday is not offered as a trading day.
+- The NYSE calendar is rule-based across 2025–2035 (with explicit tables
+  covering 2020–2030) instead of a hand-written 2026–2028 table, so a past
+  holiday is not offered as a trading day.
 
 ### Ingest gate (Chunk B)
 
@@ -137,6 +138,33 @@ directory in place; existing rows are never rewritten or deleted on launch.
 - **M4 — the untested path is tested.** An intraday fill followed by an EOD fill
   of the same day resolves every recovered instant to the sample its own batch
   wrote; chain tagging keeps the two batches from merging.
+
+### Hardening (audit rounds and v1.4.0 pre-release audit)
+
+- Archive recovery expansion budgets sized for real full-session archives;
+  WAL checkpoints scale with the writer lock wait and run over a bounded pool
+  off the flush goroutine; archive-run exits nonzero when settings cannot load.
+- Scheduled starts accept a mid-session crash restart through a session marker;
+  Linux unit definitions and the Windows task definition are refreshed when
+  stale; the Windows archive task reports a busy refresh instead of caching it.
+- Recovery correctness: transient coverage or ladder-store failures leave the
+  day unsettled for retry (intraday gap fills retry the window too); ledger
+  saves merge field-level mutations across processes; migration validates and
+  verifies from a read-only handle before touching the chart and searches
+  timestamped backups; the profile-prior cache keeps multiple snapshots per
+  key; the history idle watchdog pauses during visitor writes.
+- Pool leases are handle-bound and counted under the pool lock; a failed ping
+  never closes a leased handle; Discard blocks Pin; loader scan/iteration error
+  paths discard their handle.
+- Writer-lock path resolution matches the live app for day folders of any data
+  root; trimprofiles maps absolute roots to relative output paths; the ladder
+  guard parses JSON-encoded strings and array-shaped profiles.
+- Wails upgraded to v3.1.0 (Go 1.26; GTK4/WebKitGTK 6.0 on Linux), fixing the
+  repeated native GTK SIGSEGV; CI runs on main/tag pushes, PRs and manual
+  dispatch with concurrency cancellation; Windows test portability fixes.
+- Windows hardening: command timeouts cancelled, log files opened with
+  OPEN_REPARSE_POINT, bounded parallel live majors sync, bounded chart-header
+  polling, and single-instance detection before backend construction.
 
 ## 2026-11-24 - v1.3.0
 

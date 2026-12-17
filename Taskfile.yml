@@ -26,7 +26,7 @@ tasks:
       - go test ./internal/database -run 'TestMGTMeasure' -v -count=1 -timeout 20m
 
   release-check:
-    desc: Run the release gate (build, vet, test, gofmt, frontend tests, latest-day audit)
+    desc: The release gate (build, vet, test, gofmt, frontend tests)
     cmds:
       - go build ./...
       - go vet ./...

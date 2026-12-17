@@ -45,6 +45,16 @@ task dev                # go run . with a console attached
 
 `go-winres` comes from `go install github.com/tc-hib/go-winres@latest`; the icon and version metadata live in `winres/winres.json` and `gex2.ico`. Run `go generate`-free `go-winres make` before a release build, or use `task windows:build`, which does it for you.
 
+On Linux the same program builds with Go 1.26 and the GTK4 / WebKitGTK 6.0 development packages:
+
+```bash
+sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev   # Debian/Ubuntu; GTK4 + WebKitGTK 6.0 on other distros
+go build -ldflags "-X market-terminal/internal/app.Version=$(git describe --tags --dirty)" -o bin/market-terminal .
+./bin/market-terminal --version
+```
+
+The binary is also what the Desktop shortcut and the systemd user timers run, so rebuild `bin/market-terminal` after a source change before restarting anything.
+
 The Wails v3 CLI is only needed for `wails3 dev` / `wails3 build`; plain `go build` produces the same program. It also generates the committed frontend bindings, so run `wails3 generate bindings` after adding or renaming an exported `App` method — `internal/app/bindings_test.go` fails if the committed bindings no longer match the Go methods.
 
 ```powershell
@@ -145,7 +155,7 @@ go test -race ./...
 gofmt -l .
 ```
 
-CI runs those on Linux and builds for Windows on every push and pull request, in `.github/workflows/test.yml`.
+CI runs those on Linux and builds for Windows on pushes to `main` and `v*` tags, pull requests, and manual workflow dispatches, in `.github/workflows/test.yml`.
 
 | Path | Contents |
 | --- | --- |
