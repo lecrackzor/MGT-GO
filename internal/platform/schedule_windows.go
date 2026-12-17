@@ -29,11 +29,20 @@ func SyncAutoStart(enabled bool) error {
 	now := time.Now()
 	triggers := PreOpenTriggers(now)
 	if launchedByScheduler() && scheduledTaskExists(autoStartTaskName) {
-		// This process is the running task. Replacing the task stops that run,
-		// which closes the window a moment after it appears. Skip when the
-		// installed definition already matches; a stale one is left for the
-		// next non-scheduled launch to refresh rather than terminating this
-		// session to fix itself.
+		if taskDefinitionMatches(autoStartTaskName, exe, "--scheduled-start", triggers) {
+			return nil
+		}
+		// This process is the running task, and replacing the task now stops
+		// that run, closing the window a moment after it appears. Defer the
+		// install until after this process exits so a stale executable or
+		// trigger definition is still fixed for the next scheduled launch.
+		xmlPath, err := writeAutoStartTask(exe, triggers)
+		if err != nil {
+			return nil
+		}
+		if !scheduleDeferredTaskInstall(autoStartTaskName, xmlPath, os.Getpid()) {
+			_ = os.Remove(xmlPath)
+		}
 		return nil
 	}
 	xmlPath, err := writeAutoStartTask(exe, triggers)
@@ -231,6 +240,29 @@ func scheduledTaskRunning(name string) bool {
 	}
 	text := strings.ToLower(string(out))
 	return strings.Contains(text, "status:") && strings.Contains(text, "running")
+}
+
+// psQuote escapes a value for a single-quoted PowerShell literal.
+func psQuote(value string) string { return strings.ReplaceAll(value, "'", "''") }
+
+// scheduleDeferredTaskInstall starts a detached PowerShell that waits for pid
+// to exit, replaces the task with xmlPath and removes the XML. It returns
+// whether the helper process started.
+func scheduleDeferredTaskInstall(name, xmlPath string, pid int) bool {
+	script := fmt.Sprintf(`$p = Get-Process -Id %d -ErrorAction SilentlyContinue
+if ($p) { $p.WaitForExit() }
+& schtasks /Create /F /TN '%s' /XML '%s' | Out-Null
+Remove-Item -LiteralPath '%s' -Force -ErrorAction SilentlyContinue`, pid, psQuote(name), psQuote(xmlPath), psQuote(xmlPath))
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000 | 0x00000200, // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+	}
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	_ = cmd.Process.Release()
+	return true
 }
 
 // taskDefinitionMatches reports whether the installed Windows task runs the
